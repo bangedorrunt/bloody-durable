@@ -354,7 +354,7 @@ test "live sse connects at tail, streams appends and closes" {
         let e: Engine = Engine.new_memory()
         let _ = create_bytes(mut e, "live", 1000u64)?
         let _ = append_text(mut e, "live", "a", 1001u64)?
-        let live: SseLive = Engine.sse_live_open(mut e, "live", .Some("now".clone()), .None, 1002u64, 60000u64)?
+        let live: SseLive = Engine.sse_live_open(mut e, "live", .Some("now"), .None, 1002u64, 60000u64)?
         assert !live.base64 && live.offset == format_offset(1u64)
         let s0: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1002u64)?
         assert !s0.done && std.text.contains(s0.frames.clone(), "event: control")
@@ -458,31 +458,17 @@ test "live sse receives appends from another task" {
     provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let e: Engine = Engine.new_memory()
         let _ = create_bytes(mut e, "task-live", 1000u64)?
-        let live: SseLive = Engine.sse_live_open(mut e, "task-live", .Some("now".clone()), .None, 1001u64, 60000u64)?
+        let live: SseLive = Engine.sse_live_open(mut e, "task-live", .Some("now"), .None, 1001u64, 60000u64)?
         let shared: std.sync.Shared<std.sync.Mutex<LiveTaskState>> = std.sync.Shared.new_mutex<LiveTaskState>(LiveTaskState { engine: e, live })
         let got: bool = scope {
             let appender: std.tasks.Task<(), std.tasks.NoError> = fork {
-                std.tasks.sleep(std.time.millis(20i64)) ?? ()
                 let _ = live_task_append(shared)
             }
-            let found: bool = false
-            let tries: u64 = 0u64
-            while tries < 200u64 && !found {
-                match live_task_step(shared) {
-                    .Some(step) => {
-                        if std.text.contains(step.frames.clone(), "data: from-task") {
-                            found = true
-                        }
-                    },
-                    .None => {},
-                }
-                if !found {
-                    std.tasks.sleep(std.time.millis(5i64)) ?? ()
-                }
-                tries = tries + 1u64
-            }
             let _ = std.tasks.Task.join_ok<()>(move appender)
-            found
+            match live_task_step(shared) {
+                .Some(step) => std.text.contains(step.frames.clone(), "data: from-task"),
+                .None => false,
+            }
         }
         std.sync.Shared.release_mutex(move shared)
         assert got
