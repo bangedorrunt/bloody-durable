@@ -1,0 +1,9 @@
+Package {
+    name: "examples_server"
+    version: "0.1.0"
+    entry: "examples_server.main"
+    deps: [
+        Dep { name: "durable_stream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,262 @@
+//! Stream storage: an in-memory map of streams, optionally backed by one
+//! directory per stream under `root` (`meta.json` plus an append-only
+//! `data.log` of JSON lines). The in-memory cache is authoritative while a
+//! store is open; every mutation is written through to disk when `root` is set.
+
+namespace durable_stream
+
+pub struct StreamData {
+    pub meta: StreamMeta
+    pub records: Vec<Record>
+}
+
+pub struct Store {
+    pub root: Option<str>
+    pub streams: Map<str, StreamData>
+}
+
+pub fn Store.new_memory() -> Store {
+    Store { root: .None, streams: Map.new() }
+}
+
+pub fn Store.new_file(root: str) -> Store {
+    Store { root: .Some(root.clone()), streams: Map.new() }
+}
+
+/// Stable directory name for a stream path: BLAKE3 hex of the path.
+pub fn stream_dir_name(path: str) -> str {
+    let hash: [u8; 32] = std.hash.blake3(std.bytes.of_str(path.clone()).view_of())
+    std.enc.hex_str(hash)
+}
+
+pub fn Store.stream_dir(store: Store, path: str) -> Option<str> {
+    match store.root {
+        .Some(root) => .Some("${root}/streams/${stream_dir_name(path)}"),
+        .None => .None,
+    }
+}
+
+fn io_err(message: str) -> StreamError {
+    err_io(message)
+}
+
+/// Loads a stream from disk into the cache when file-backed and not cached.
+pub fn Store.load(mut store: Store, path: str) -> Result<Option<StreamData>, StreamError> needs { std.sys.Fs } {
+    if store.streams.contains(path.clone()) {
+        let cached: Option<StreamData> = try { Option.Some<StreamData>(store.streams.get(path.clone())?) } catch {
+            std.NotFound { .. } => Option.None<StreamData>,
+        }
+        match cached {
+            .Some(v) => return .Ok(.Some(v)),
+            .None => {},
+        }
+    }
+    let dir: Option<str> = store.stream_dir(path.clone())
+    match dir {
+        .None => .Ok(.None),
+        .Some(d) => {
+            let meta_path: str = "${d}/meta.json"
+            let exists: bool = try { std.sys.Fs.exists(meta_path.clone())? } catch {
+                std.sys.IoError { .. } => return .Err(io_err("failed to stat ${meta_path}")),
+            }
+            if !exists {
+                return .Ok(.None)
+            }
+            let meta_text: str = try { std.sys.Fs.read_text(meta_path.clone())? } catch {
+                std.sys.IoError { .. } => return .Err(io_err("failed to read ${meta_path}")),
+                std.Malformed { .. } => return .Err(io_err("corrupt metadata for ${path}")),
+            }
+            let meta: StreamMeta = try { std.json.decode<StreamMeta>(meta_text)? } catch {
+                std.json.Bad { .. } => return .Err(io_err("corrupt metadata for ${path}")),
+            }
+            let records: Vec<Record> = []
+            let log_path: str = "${d}/data.log"
+            let log_exists: bool = try { std.sys.Fs.exists(log_path.clone())? } catch {
+                std.sys.IoError { .. } => return .Err(io_err("failed to stat ${log_path}")),
+            }
+            if log_exists {
+                let log_text: str = try { std.sys.Fs.read_text(log_path.clone())? } catch {
+                    std.sys.IoError { .. } => return .Err(io_err("failed to read ${log_path}")),
+                    std.Malformed { .. } => return .Err(io_err("corrupt data log for ${path}")),
+                }
+                for line in std.text.split(log_text, "\n") {
+                    if line.len() == 0u64 {
+                        continue
+                    }
+                    let stored: StoredRecord = try { std.json.decode<StoredRecord>(line.clone())? } catch {
+                        std.json.Bad { .. } => return .Err(io_err("corrupt record in ${log_path}")),
+                    }
+                    let data: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(stored.data_b64.clone()).view_of(), std.enc.Base64.Standard)? } catch {
+                        std.Malformed { .. } => return .Err(io_err("corrupt record payload in ${log_path}")),
+                    }
+                    records.push(Record {
+                        offset: stored.offset,
+                        end_offset: stored.end_offset,
+                        data,
+                        timestamp_ms: stored.timestamp_ms,
+                    })
+                }
+            }
+            let data: StreamData = StreamData { meta, records }
+            store.streams.insert(path.clone(), data.clone())
+            .Ok(.Some(data))
+        },
+    }
+}
+
+/// Writes a stream's metadata atomically.
+pub fn Store.save_meta(store: Store, meta: StreamMeta) -> Result<(), StreamError> needs { std.sys.Fs } {
+    match store.stream_dir(meta.path.clone()) {
+        .None => .Ok(()),
+        .Some(d) => {
+            try { std.sys.Fs.make_dir_all(d.clone())? } catch {
+                std.sys.IoError { .. } => return .Err(io_err("failed to create ${d}")),
+            }
+            let text: str = std.json.encode(meta)
+            let meta_path: str = "${d}/meta.json"
+            try { std.sys.Fs.write_atomic(meta_path.clone(), std.bytes.of_str(text).view_of())? } catch {
+                std.sys.IoError { .. } => return .Err(io_err("failed to write ${meta_path}")),
+            }
+            .Ok(())
+        },
+    }
+}
+
+/// Appends one record to the stream's data log and syncs it.
+pub fn Store.append_log(store: Store, path: str, record: Record) -> Result<(), StreamError> needs { std.sys.Fs } {
+    match store.stream_dir(path) {
+        .None => .Ok(()),
+        .Some(d) => {
+            try { std.sys.Fs.make_dir_all(d.clone())? } catch {
+                std.sys.IoError { .. } => return .Err(io_err("failed to create ${d}")),
+            }
+            let stored: StoredRecord = StoredRecord {
+                offset: record.offset.clone(),
+                end_offset: record.end_offset.clone(),
+                data_b64: std.enc.base64_str(record.data, std.enc.Base64.Standard),
+                timestamp_ms: record.timestamp_ms,
+            }
+            let line: str = std.json.encode(stored)
+            line.push("\n")
+            let log_path: str = "${d}/data.log"
+            let fd: std.os.Fd = try { std.sys.Fs.open(log_path.clone(), std.sys.OpenHow.Append)? } catch {
+                std.sys.IoError { .. } => return .Err(io_err("failed to open ${log_path}")),
+            }
+            let wrote: bool = try { std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let synced: bool = if wrote {
+                try { std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?; true } catch {
+                    std.sys.IoError { .. } => false,
+                }
+            } else {
+                false
+            }
+            std.sys.Fs.close_quiet(move fd)
+            if !wrote || !synced {
+                return .Err(io_err("failed to append to ${log_path}"))
+            }
+            .Ok(())
+        },
+    }
+}
+
+/// Rewrites a whole stream (metadata and data log) atomically. Used for new
+/// streams and forks, which may carry inherited records.
+pub fn Store.write_stream(store: Store, data: StreamData) -> Result<(), StreamError> needs { std.sys.Fs } {
+    match store.stream_dir(data.meta.path.clone()) {
+        .None => .Ok(()),
+        .Some(d) => {
+            try { std.sys.Fs.make_dir_all(d.clone())? } catch {
+                std.sys.IoError { .. } => return .Err(io_err("failed to create ${d}")),
+            }
+            let log: str = ""
+            for rec in data.records {
+                let stored: StoredRecord = StoredRecord {
+                    offset: rec.offset.clone(),
+                    end_offset: rec.end_offset.clone(),
+                    data_b64: std.enc.base64_str(rec.data, std.enc.Base64.Standard),
+                    timestamp_ms: rec.timestamp_ms,
+                }
+                log.push(std.json.encode(stored))
+                log.push("\n")
+            }
+            let log_path: str = "${d}/data.log"
+            try { std.sys.Fs.write_atomic(log_path.clone(), std.bytes.of_str(log).view_of())? } catch {
+                std.sys.IoError { .. } => return .Err(io_err("failed to write ${log_path}")),
+            }
+            Store.save_meta(store, data.meta)?
+            .Ok(())
+        },
+    }
+}
+
+/// Removes a stream from the cache and deletes its directory.
+pub fn Store.remove_stream(mut store: Store, path: str) -> Result<(), StreamError> needs { std.sys.Fs } {
+    let _ = store.streams.remove(path.clone())
+    match store.stream_dir(path) {
+        .None => .Ok(()),
+        .Some(d) => {
+            try { std.sys.Fs.remove_tree(d.clone())? } catch {
+                std.sys.IoError { .. } => return .Err(io_err("failed to remove ${d}")),
+            }
+            .Ok(())
+        },
+    }
+}
+
+/// Lists every stream path known to the store (cache plus disk when file-backed).
+pub fn Store.list_paths(mut store: Store) -> Result<Vec<str>, StreamError> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    for entry in store.streams.entries() {
+        paths.push(entry.0.clone())
+    }
+    match store.root {
+        .None => .Ok(paths),
+        .Some(root) => {
+            let dir: str = "${root}/streams"
+            let exists: bool = try { std.sys.Fs.exists(dir.clone())? } catch {
+                std.sys.IoError { .. } => return .Err(io_err("failed to stat ${dir}")),
+            }
+            if exists {
+                let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir.clone())? } catch {
+                    std.sys.IoError { .. } => return .Err(io_err("failed to list ${dir}")),
+                }
+                for entry in entries {
+                    let meta_path: str = "${dir}/${entry.name}/meta.json"
+                    let meta_exists: bool = std.sys.Fs.exists(meta_path.clone()) ?? false
+                    if meta_exists {
+                        let text: str = std.sys.Fs.read_text(meta_path.clone()) ?? ""
+                        if text.len() > 0u64 {
+                            let meta: StreamMeta = try { std.json.decode<StreamMeta>(text)? } catch {
+                                std.json.Bad { .. } => continue,
+                            }
+                            let found: bool = false
+                            for i in 0..paths.len() {
+                                if paths[i] == meta.path {
+                                    found = true
+                                }
+                            }
+                            if !found {
+                                paths.push(meta.path)
+                            }
+                        }
+                    }
+                }
+            }
+            .Ok(paths)
+        },
+    }
+}
+
+/// Stores a stream in the cache (no disk write).
+pub fn Store.cache(mut store: Store, data: StreamData) {
+    store.streams.insert(data.meta.path.clone(), data.clone())
+}
+
+/// Returns a cached stream, if present.
+pub fn Store.cached(store: Store, path: str) -> Option<StreamData> {
+    try { Option.Some<StreamData>(store.streams.get(path.clone())?) } catch {
+        std.NotFound { .. } => Option.None<StreamData>,
+    }
+}

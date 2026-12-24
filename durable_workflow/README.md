@@ -1,0 +1,164 @@
+# durable_workflow
+
+A Rivet-workflows-shaped API in pure Blood on top of `durable_execution` and
+`durable_stream`: workflow definitions, a registry with external actions,
+`run(ctx)` handlers with journaled steps, durable sleeps, signals, persisted
+state, version/input pinning, LIFO saga rollback, history and joins.
+
+No Rust, C, or FFI.
+
+## What it does
+
+- **Definitions**: `workflow_def(name, initial_state)` with `with_version`,
+  `with_max_attempts`, `with_retry` (defaults: version `"1"`, 4 attempts,
+  exponential 100 ms..30 s).
+- **Registry**: `setup(defs, actions)`, `register`, `register_action`, `get`,
+  `has`, `names`, `actions_for`, `find_action`; `run_registered` dispatches by
+  name.
+- **Context (`WfCtx`)**: `step`, `try_step`, `step_retry`, `action`, `sleep`,
+  `wait_for`, `signal`, `state`, `set_state`, `rollback_checkpoint`,
+  `compensate`, `attempt`, `run_key`, `steps`.
+- **Replay**: every step is a journaled effect keyed by `(run_key, step)`;
+  a retry replays recorded outputs without calling the effect again, replays
+  recorded failures as failures, and fails the run on input divergence.
+- **Pinning**: the first attempt records `__version` and `__input`; a later
+  pass with a different definition version or input fails with
+  `version_mismatch` / `input_divergence`.
+- **Statuses**: `Pending`, `Running`, `Sleeping`, `Completed`, `Failed`,
+  `Cancelled`, `RollingBack`, `Unknown` (`WorkflowStatus.as_str`,
+  `is_terminal`).
+- **Sleep and signals**: `sleep(until_ms)` parks and returns `true`; call the
+  runner again at/after the deadline. `wait_for(name, until_ms)` parks until a
+  signal arrives (or the deadline), then returns the payload.
+- **Saga**: `rollback_checkpoint(name, input)` records a checkpoint;
+  `run_workflow_saga` compensates checkpoints in LIFO order on terminal
+  failure through `compensator(name, input)`, journaling each compensation so
+  a resumed rollback never repeats one. Rollback failure reports
+  `rollback_failed`.
+- **Actions**: `ctx.action(name, input, f)` runs a journaled action step;
+  `invoke_action` runs a registered action as a standalone journaled effect.
+- **History and queries**: `query_workflow`, `workflow_history` (status,
+  state, input, version, non-reserved steps), `cancel_workflow`,
+  `signal_workflow`, `join_workflows`.
+
+## Layout
+
+| File | Role |
+| --- | --- |
+| `types.blood` | `WorkflowDef`, `ActionDef`, `Registry`, statuses, results, history |
+| `ctx.blood` | `WfCtx` wrapping `durable_execution.RunCtx` |
+| `engine.blood` | `run_workflow`, `run_workflow_saga`, `run_registered`, `invoke_action`, queries, cancel, signal, history, join |
+| `workflow_tests.blood` | Workflow behavior tests (14) |
+| `verify_tests.blood` | `pkg/verify` replay model, mutation gate, property tests (5) |
+| `bench.blood` | Benchmarks (6) |
+
+## Quick start
+
+```blood
+fn step_ok(input: str) -> Result<str, str> {
+    .Ok("out:${input}")
+}
+
+fn hello(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+    let a: str = ctx.step("greet", "world", step_ok)?
+    let b: str = ctx.step("shout", a.clone(), step_ok)?
+    .Ok("${a}|${b}")
+}
+
+let e: durable_execution.Engine = durable_execution.Engine.new_memory()
+let def: durable_workflow.WorkflowDef = durable_workflow.workflow_def("hello".clone(), "".clone())
+let res: durable_workflow.WorkflowResult = durable_workflow.run_workflow(
+    mut e, def, "wf-1".clone(), "in".clone(), 1000u64, hello)?
+```
+
+A handler that sleeps or waits returns a `WorkflowResult` with
+`status == .Sleeping` and `until_ms`; call `run_workflow` again at/after that
+time (or after `signal_workflow`) to resume. `run_workflow` is idempotent for
+a completed run: it returns the recorded result without re-running the
+handler.
+
+Saga example:
+
+```blood
+fn reserve(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+    let _ = ctx.rollback_checkpoint("reserve", "seat-1")?
+    let _ = ctx.rollback_checkpoint("charge", "42")?
+    .Err("payment declined".clone())
+}
+
+fn compensator(name: str, input: str) -> Result<str, str> {
+    .Ok("undo:${name}:${input}")
+}
+
+let res: durable_workflow.WorkflowResult = durable_workflow.run_workflow_saga(
+    mut e, def, "wf-saga".clone(), "in".clone(), 1000u64, reserve, compensator)?
+```
+
+A complete runnable demo is in
+[`examples/workflow_demo.blood`](../examples/workflow_demo.blood).
+
+## Verification
+
+`blood test durable_workflow` runs 19 tests:
+
+- **Workflow tests (14)**: run and complete, retry replay without re-calling
+  steps, sleep park/resume, `wait_for` signal wake and payload resume, state
+  persistence across retries, `try_step` failure-as-data, version mismatch,
+  input divergence, LIFO saga compensation, rollback failure reporting,
+  journaled action replay, registry registration/dispatch, cancel of a
+  sleeping run, join evaluation.
+- **Verify tests (5)**: `WfSpec` replay model with conformance SUT over the
+  real `run_workflow` / `run_workflow_saga`:
+  - exhaustive safety + conformance over the workflow replay protocol
+    (steps, sleep, wake, divergence, version, rollback, failed, signal,
+    cancel);
+  - 10 planted bugs caught by `verify.breaks` (`replay_calls_step`,
+    `sleep_does_not_park`, `wake_does_not_resume`, `divergence_runs_handler`,
+    `version_mismatch_runs_handler`, `rollback_wrong_order`, `rollback_skips`,
+    `failed_not_terminal`, `signal_not_consumed`, `cancel_not_terminal`);
+  - property tests: definition defaults/overrides, registry register/lookup
+    round-trip, history steps match recorded non-reserved effects.
+
+## Benchmarks
+
+`blood bench -k bench_` (Blood 0.0.21, `-O3`, Apple arm64; median ns/iter):
+
+| Benchmark | ns/iter | p95 ns/iter | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `bench_registry_lookup` | 40.79 | 41.44 | 2.0 MiB |
+| `bench_join_workflows` | 333.9 | 339.1 | 2.6 MiB |
+| `bench_workflow_history` | 496.2 | 499.7 | 2.5 MiB |
+| `bench_workflow_saga_rollback` | 2789.6 | 3273.6 | 23.9 MiB |
+| `bench_workflow_run` | 3388.2 | 3421.8 | 6.6 MiB |
+| `bench_workflow_replay` | 4280.3 | 4315.3 | 4.7 MiB |
+
+Run/replay/saga benchmarks reset the in-memory engine every 4096 iterations
+so peak RSS reflects steady-state work.
+
+## Using it from another package
+
+```blood
+Dep {
+    name: "durable_workflow"
+    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", branch: "main", path: "durable_workflow" }
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+}
+```
+
+It depends on `durable_execution` and `durable_stream` (and through them
+`http`); see the root README for the workspace grants those packages need.
+From a local checkout use `.Path { path: "../bloody-durable/durable_workflow" }`.
+
+## Limits and notes
+
+- Handlers are plain Blood functions `fn(mut WfCtx) -> Result<str, str>`;
+  there are no closures or dynamic dispatch in the workflow context.
+- `run_workflow` is a single worker pass: it starts or re-attaches, claims,
+  replays, and returns `Sleeping` when the handler parks. A scheduler drives
+  due runs with `durable_execution.tick` or by calling `run_workflow` again.
+- Reserved effect names (`__state`, `__input`, `__version`, `__output`,
+  `__error`, `__rollback`) are hidden from `WorkflowHistory.steps`.
+- Rollback checkpoints are recorded as `rollback:<name>` steps; compensations
+  as `compensate:<name>` steps.
+- `invoke_action` uses a separate run key `action:<workflow>:<key>` so action
+  effects do not collide with workflow steps.

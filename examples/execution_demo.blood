@@ -1,0 +1,52 @@
+//! durable_execution demo: journaled steps, retries, parks, signals, cron and recovery.
+
+namespace examples
+
+fn step_upper(input: str) -> Result<str, str> {
+    .Ok("${input}!")
+}
+
+fn demo_handler(mut ctx: durable_execution.RunCtx) -> Result<str, str> {
+    let a: str = ctx.step("greet", "hello", step_upper)?
+    let b: str = ctx.step("shout", a.clone(), step_upper)?
+    .Ok("${a}|${b}")
+}
+
+fn demo_approval(mut ctx: durable_execution.RunCtx) -> Result<str, str> {
+    let a: str = ctx.step("prep", "order", step_upper)?
+    match ctx.await_signal("approve", 5000u64) {
+        .Some(v) => .Ok("${a}:${v}"),
+        .None => .Ok("waiting"),
+    }
+}
+
+pub fn execution_demo() -> Result<(), durable_execution.EngineError> needs { std.sys.Fs, std.sys.Stdio } {
+    let e: durable_execution.Engine = durable_execution.Engine.new_memory()
+    let opts: durable_execution.StartOptions = durable_execution.StartOptions.default()
+    let policy: durable_execution.BackoffPolicy = .Fixed { delay_ms: 100u64 }
+    let rep: durable_execution.RunReport = durable_execution.execute_run(mut e, "demo/run-1", 1000u64, opts.clone(), policy, demo_handler)?
+    std.sys.Stdio.eprintln("run ${rep.key}: ${rep.output} (attempts=${rep.attempts})")
+    let parked: durable_execution.RunReport = durable_execution.execute_run(mut e, "demo/approval", 1000u64, opts.clone(), policy, demo_approval)?
+    std.sys.Stdio.eprintln("approval outcome=${parked.outcome} until=${parked.until_ms}")
+    let _ = durable_execution.Engine.signal(mut e, "demo/approval", "approve", "yes", 1100u64)?
+    let resumed: durable_execution.RunReport = durable_execution.execute_run(mut e, "demo/approval", 1100u64, opts.clone(), policy, demo_approval)?
+    std.sys.Stdio.eprintln("approval resumed: ${resumed.output}")
+    match durable_execution.parse_cron("*/15 9-17 * * MON-FRI") {
+        .Ok(schedule) => {
+            match durable_execution.next_after_ms(schedule, 1700000000000u64) {
+                .Some(t) => {
+                    std.sys.Stdio.eprintln("next cron tick: ${t}")
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("no cron tick")
+                },
+            }
+        },
+        .Err(err) => {
+            std.sys.Stdio.eprintln("cron error: ${err}")
+        },
+    }
+    let effects: Vec<durable_execution.EffectRecord> = durable_execution.Engine.effects_for(e, "demo/run-1")
+    std.sys.Stdio.eprintln("recorded effects: ${effects.len()}")
+    .Ok(())
+}

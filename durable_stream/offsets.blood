@@ -1,0 +1,107 @@
+//! Opaque, lexicographically sortable stream offsets (protocol section 8).
+//!
+//! Offsets are 20-digit zero-padded decimal positions: byte positions for byte
+//! streams and message indices for JSON streams. They are opaque to clients,
+//! strictly increasing, URL-safe, and never equal the reserved sentinels `-1`
+//! or `now`.
+
+namespace durable_stream
+
+pub const OFFSET_BEGIN: str = "-1"
+pub const OFFSET_NOW: str = "now"
+pub const OFFSET_WIDTH: u64 = 20u64
+pub const OFFSET_MAX_LEN: u64 = 256u64
+
+/// Formats a non-negative position as a fixed-width, lexicographically sortable offset.
+pub fn format_offset(n: u64) -> str {
+    let digits: str = ""
+    digits.push_u64(n)
+    let out: str = ""
+    let pad: u64 = if digits.len() < OFFSET_WIDTH { OFFSET_WIDTH - digits.len() } else { 0u64 }
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(digits)
+    out
+}
+
+/// Parses a concrete offset token back to its position. Sentinels and malformed
+/// tokens answer `None`.
+pub fn parse_offset(offset: str) -> Option<u64> {
+    if offset.len() == 0u64 || offset.len() > OFFSET_MAX_LEN {
+        return .None
+    }
+    if offset == OFFSET_BEGIN || offset == OFFSET_NOW {
+        return .None
+    }
+    let n: u64 = try { std.num.parse_u64(offset.clone())? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(n)
+}
+
+/// Whether `offset` is a syntactically valid concrete offset token: non-empty,
+/// under 256 characters, no `, & = ? /`, and not a reserved sentinel.
+pub fn is_valid_offset_token(offset: str) -> bool {
+    if offset.len() == 0u64 || offset.len() > OFFSET_MAX_LEN {
+        return false
+    }
+    if offset == OFFSET_BEGIN || offset == OFFSET_NOW {
+        return false
+    }
+    for i in 0..offset.len() {
+        let b: u8 = offset.byte(i)
+        if b == ',' || b == '&' || b == '=' || b == '?' || b == '/' {
+            return false
+        }
+    }
+    true
+}
+
+/// Lexicographic comparison of two offsets.
+pub fn compare_offsets(a: str, b: str) -> std.Ordering {
+    std.text.cmp(a, b)
+}
+
+/// Whether `a` is strictly before `b` lexicographically.
+pub fn offset_lt(a: str, b: str) -> bool {
+    std.text.cmp(a, b) is .Less
+}
+
+/// Whether `a` is at or before `b` lexicographically.
+pub fn offset_le(a: str, b: str) -> bool {
+    std.text.cmp(a, b) is .Less || std.text.cmp(a, b) is .Equal
+}
+
+/// Whether `offset` is the beginning sentinel (`-1`).
+pub fn is_begin_sentinel(offset: str) -> bool {
+    offset == OFFSET_BEGIN
+}
+
+/// Whether `offset` is the tail sentinel (`now`).
+pub fn is_now_sentinel(offset: str) -> bool {
+    offset == OFFSET_NOW
+}
+
+/// Adds `delta` to a concrete offset, saturating at the maximum position.
+pub fn offset_add(offset: str, delta: u64) -> Option<str> {
+    match parse_offset(offset) {
+        .Some(n) => {
+            let sum: Option<u64> = try { Option.Some<u64>(n.checked_add(delta)?) } catch {
+                std.Overflow { .. } => Option.None<u64>,
+            }
+            match sum {
+                .Some(v) => .Some(format_offset(v)),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// The offset immediately after a record ending at `end_offset` is `end_offset`
+/// itself; this helper exists to make call sites read clearly.
+pub fn offset_after_record(record: Record) -> str {
+    record.end_offset.clone()
+}

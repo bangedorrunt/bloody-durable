@@ -1,0 +1,429 @@
+//! Pure 5-field cron timing (UTC, minute resolution, no clock and no I/O).
+//!
+//! Fields are `minute hour day-of-month month day-of-week`. Lists, ranges,
+//! steps (`*/15`, `1-5/2`, `5/10`) and month / weekday names are accepted.
+//! Numeric day-of-week `0` and `7` are both Sunday. When both day-of-month
+//! and day-of-week are restricted, either may match (vixie OR rule).
+
+namespace durable_execution
+
+pub const MINUTE_MS: u64 = 60000u64
+pub const MINUTES_PER_DAY: u64 = 1440u64
+pub const SEARCH_HORIZON_MINUTES: u64 = 366u64 * 24u64 * 60u64
+
+@derive(std.Eq, std.Show, Copy)
+pub enum CronPolicy {
+    Latest
+    Skip { grace_ms: u64 }
+}
+
+/// One planned cron firing: the durable start key plus its tick.
+@derive(std.Json, std.Eq, std.Show)
+pub struct CronFire {
+    pub key: str
+    pub tick_ms: u64
+}
+
+fn cron_err(code: str, message: str) -> CronError {
+    CronError { code: code.clone(), message: message.clone() }
+}
+
+fn field_err(field: str, value: str, reason: str) -> CronError {
+    CronError { code: "field", message: "invalid ${field} field ${value}: ${reason}" }
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+fn parse_u64_token(token: str) -> Option<u64> {
+    if token.len() == 0u64 {
+        return .None
+    }
+    let n: u64 = 0u64
+    for i in 0..token.len() {
+        let b: u8 = token.byte(i)
+        if !is_digit(b) {
+            return .None
+        }
+        n = n * 10u64 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+fn field_min(field: str) -> u64 {
+    match field {
+        "minute" => 0u64,
+        "hour" => 0u64,
+        "day-of-month" => 1u64,
+        "month" => 1u64,
+        _ => 0u64,
+    }
+}
+
+fn field_max(field: str) -> u64 {
+    match field {
+        "minute" => 59u64,
+        "hour" => 23u64,
+        "day-of-month" => 31u64,
+        "month" => 12u64,
+        _ => 7u64,
+    }
+}
+
+fn field_sunday_wrap(field: str) -> bool {
+    field == "day-of-week"
+}
+
+fn month_name(token: str) -> Option<u64> {
+    let upper: str = std.text.ascii_upper_str(token.clone())
+    match upper {
+        "JAN" => .Some(1u64),
+        "FEB" => .Some(2u64),
+        "MAR" => .Some(3u64),
+        "APR" => .Some(4u64),
+        "MAY" => .Some(5u64),
+        "JUN" => .Some(6u64),
+        "JUL" => .Some(7u64),
+        "AUG" => .Some(8u64),
+        "SEP" => .Some(9u64),
+        "OCT" => .Some(10u64),
+        "NOV" => .Some(11u64),
+        "DEC" => .Some(12u64),
+        _ => .None,
+    }
+}
+
+fn dow_name(token: str) -> Option<u64> {
+    let upper: str = std.text.ascii_upper_str(token.clone())
+    match upper {
+        "SUN" => .Some(0u64),
+        "MON" => .Some(1u64),
+        "TUE" => .Some(2u64),
+        "WED" => .Some(3u64),
+        "THU" => .Some(4u64),
+        "FRI" => .Some(5u64),
+        "SAT" => .Some(6u64),
+        _ => .None,
+    }
+}
+
+fn parse_field_value(token: str, field: str) -> Result<u64, CronError> {
+    if token.len() == 0u64 {
+        return .Err(field_err(field.clone(), token, "empty value"))
+    }
+    let min: u64 = field_min(field.clone())
+    let max: u64 = field_max(field.clone())
+    match parse_u64_token(token.clone()) {
+        .Some(v) => {
+            if v < min || v > max {
+                return .Err(field_err(field.clone(), token, "value out of range"))
+            }
+            .Ok(v)
+        },
+        .None => {
+            let named: Option<u64> = if field == "month" {
+                month_name(token.clone())
+            } else if field == "day-of-week" {
+                dow_name(token.clone())
+            } else {
+                .None
+            }
+            match named {
+                .Some(v) => .Ok(v),
+                .None => .Err(field_err(field.clone(), token, "unknown name")),
+            }
+        },
+    }
+}
+
+fn parse_field(text: str, field: str) -> Result<(u64, bool), CronError> {
+    let bits: u64 = 0u64
+    let restricted: bool = text != "*" && !std.text.starts_with(text.clone(), "*/")
+    let min: u64 = field_min(field.clone())
+    let max: u64 = field_max(field.clone())
+    let items: Vec<str> = std.text.split(text.clone(), ",")
+    for i in 0..items.len() {
+        let item: str = items[i].clone()
+        if item.len() == 0u64 {
+            return .Err(field_err(field.clone(), text.clone(), "empty list item"))
+        }
+        let parts: Vec<str> = std.text.split(item.clone(), "/")
+        if parts.len() > 2u64 {
+            return .Err(field_err(field.clone(), text.clone(), "more than one '/'"))
+        }
+        let base: str = parts[0].clone()
+        let step: u64 = if parts.len() == 2u64 {
+            match parse_u64_token(parts[1].clone()) {
+                .Some(s) => {
+                    if s == 0u64 {
+                        return .Err(field_err(field.clone(), text.clone(), "step must be at least 1"))
+                    }
+                    s
+                },
+                .None => return .Err(field_err(field.clone(), text.clone(), "step is not a number")),
+            }
+        } else {
+            1u64
+        }
+        let start: u64 = 0u64
+        let end: u64 = 0u64
+        if base == "*" {
+            start = min
+            end = max
+        } else {
+            let range: Vec<str> = std.text.split(base.clone(), "-")
+            if range.len() > 2u64 {
+                return .Err(field_err(field.clone(), text.clone(), "malformed range"))
+            }
+            if range.len() == 2u64 {
+                start = parse_field_value(range[0].clone(), field.clone())?
+                end = parse_field_value(range[1].clone(), field.clone())?
+            } else {
+                start = parse_field_value(base.clone(), field.clone())?
+                end = if step > 1u64 { max } else { start }
+            }
+        }
+        if start > end {
+            return .Err(field_err(field.clone(), text.clone(), "range start is after range end"))
+        }
+        let value: u64 = start
+        loop {
+            let bit: u64 = if field_sunday_wrap(field.clone()) && value == 7u64 { 0u64 } else { value }
+            bits = bits | (1u64 << bit)
+            if value > end {
+                break
+            }
+            if step > end - value {
+                break
+            }
+            value = value + step
+        }
+    }
+    .Ok((bits, restricted))
+}
+
+/// Parses a 5-field cron expression.
+pub fn parse_cron(expression: str) -> Result<CronSchedule, CronError> {
+    let fields: Vec<str> = std.text.split_whitespace(expression.clone())
+    if fields.len() != 5u64 {
+        return .Err(cron_err("field_count", "cron expression must have 5 fields, got ${fields.len()}"))
+    }
+    let (minutes, _) = parse_field(fields[0].clone(), "minute")?
+    let (hours, _) = parse_field(fields[1].clone(), "hour")?
+    let (days_of_month, dom_restricted) = parse_field(fields[2].clone(), "day-of-month")?
+    let (months, _) = parse_field(fields[3].clone(), "month")?
+    let (days_of_week, dow_restricted) = parse_field(fields[4].clone(), "day-of-week")?
+    .Ok(CronSchedule { minutes, hours, days_of_month, months, days_of_week, dom_restricted, dow_restricted })
+}
+
+/// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+pub fn cron_civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z: u64 = days + 719468u64
+    let era: u64 = z / 146097u64
+    let doe: u64 = z % 146097u64
+    let yoe: u64 = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let year: u64 = yoe + era * 400u64
+    let doy: u64 = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp: u64 = (5u64 * doy + 2u64) / 153u64
+    let day: u64 = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let month: u64 = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let y: u64 = if month <= 2u64 { year + 1u64 } else { year }
+    (y, month, day)
+}
+
+/// 0 = Sunday. 1970-01-01 was Thursday.
+pub fn weekday_from_days(days: u64) -> u64 {
+    (days + 4u64) % 7u64
+}
+
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y: i64 = if month <= 2i64 { year - 1i64 } else { year }
+    let era: i64 = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+fn day_matches(s: CronSchedule, day_index: u64) -> bool {
+    let (_, month, day) = cron_civil_from_days(day_index)
+    if s.months & (1u64 << month) == 0u64 {
+        return false
+    }
+    let dom_match: bool = s.days_of_month & (1u64 << day) != 0u64
+    let dow_match: bool = s.days_of_week & (1u64 << weekday_from_days(day_index)) != 0u64
+    if s.dom_restricted && s.dow_restricted {
+        dom_match || dow_match
+    } else {
+        dom_match && dow_match
+    }
+}
+
+fn hour_matches(s: CronSchedule, hour: u64) -> bool {
+    s.hours & (1u64 << hour) != 0u64
+}
+
+fn previous_hour_end(day: u64, hour_start: u64) -> Option<u64> {
+    if hour_start == 0u64 {
+        if day == 0u64 {
+            return .None
+        }
+        .Some(day * MINUTES_PER_DAY - 1u64)
+    } else {
+        .Some(hour_start - 1u64)
+    }
+}
+
+/// Next tick strictly after `from_ms`, in Unix milliseconds. Returns `None`
+/// when the expression names no tick inside the search horizon.
+pub fn next_after_ms(s: CronSchedule, from_ms: u64) -> Option<u64> {
+    let start: u64 = from_ms / MINUTE_MS + 1u64
+    let end: u64 = start + SEARCH_HORIZON_MINUTES
+    let minute: u64 = start
+    while minute <= end {
+        let day: u64 = minute / MINUTES_PER_DAY
+        if !day_matches(s, day) {
+            minute = (day + 1u64) * MINUTES_PER_DAY
+            continue
+        }
+        let minute_of_day: u64 = minute % MINUTES_PER_DAY
+        let hour: u64 = minute_of_day / 60u64
+        let minute_in_hour: u64 = minute_of_day % 60u64
+        if !hour_matches(s, hour) {
+            minute = minute + (60u64 - minute_in_hour)
+            continue
+        }
+        let allowed: u64 = s.minutes & (18446744073709551615u64 << minute_in_hour)
+        if allowed == 0u64 {
+            minute = minute + (60u64 - minute_in_hour)
+            continue
+        }
+        let candidate: u64 = minute - minute_in_hour + allowed.trailing_zeros()
+        if candidate > end {
+            return .None
+        }
+        return .Some(candidate * MINUTE_MS)
+    }
+    .None
+}
+
+/// Latest tick strictly after `last_ms` and at or before `now_ms`.
+pub fn latest_at_or_before_ms(s: CronSchedule, last_ms: u64, now_ms: u64) -> Option<u64> {
+    if now_ms < last_ms {
+        return .None
+    }
+    let start0: u64 = last_ms / MINUTE_MS + 1u64
+    let now_minute: u64 = now_ms / MINUTE_MS
+    if start0 > now_minute {
+        return .None
+    }
+    let horizon_start: u64 = if now_minute > SEARCH_HORIZON_MINUTES { now_minute - SEARCH_HORIZON_MINUTES } else { 0u64 }
+    let start: u64 = if start0 > horizon_start { start0 } else { horizon_start }
+    let minute: u64 = now_minute
+    loop {
+        if minute < start {
+            return .None
+        }
+        let day: u64 = minute / MINUTES_PER_DAY
+        if !day_matches(s, day) {
+            if day == 0u64 {
+                return .None
+            }
+            minute = day * MINUTES_PER_DAY - 1u64
+            continue
+        }
+        let minute_of_day: u64 = minute % MINUTES_PER_DAY
+        let hour: u64 = minute_of_day / 60u64
+        let minute_in_hour: u64 = minute_of_day % 60u64
+        let hour_start: u64 = minute - minute_in_hour
+        if !hour_matches(s, hour) {
+            match previous_hour_end(day, hour_start) {
+                .Some(prev) => {
+                    minute = prev
+                    continue
+                },
+                .None => return .None,
+            }
+        }
+        let mask: u64 = if minute_in_hour >= 63u64 {
+            18446744073709551615u64
+        } else {
+            (1u64 << (minute_in_hour + 1u64)) - 1u64
+        }
+        let allowed: u64 = s.minutes & mask
+        if allowed == 0u64 {
+            match previous_hour_end(day, hour_start) {
+                .Some(prev) => {
+                    minute = prev
+                    continue
+                },
+                .None => return .None,
+            }
+        }
+        let candidate: u64 = hour_start + (63u64 - allowed.leading_zeros())
+        if candidate < start {
+            return .None
+        }
+        return .Some(candidate * MINUTE_MS)
+    }
+}
+
+/// The run key for one cron firing. Starting the same key again re-attaches
+/// (`Already`) instead of dispatching the effect twice.
+pub fn fire_key(name: str, tick_ms: u64) -> str {
+    "cron:${name}:${tick_ms}"
+}
+
+/// Deterministic child-run key: parent run, step name, attempt number.
+pub fn child_key(parent: str, step: str, attempt: u64) -> str {
+    "${parent}:${step}:${attempt}"
+}
+
+/// Deterministic step key inside one run.
+pub fn step_key(run_key: str, step: str) -> str {
+    "${run_key}:${step}"
+}
+
+/// Latest-tick policy: the one tick to run after downtime. A new schedule
+/// (`None`) anchors at `now - 60s`.
+pub fn plan_latest_tick(s: CronSchedule, name: str, last_fired_ms: Option<u64>, now_ms: u64) -> Option<CronFire> {
+    let anchor: u64 = match last_fired_ms {
+        .Some(v) => v,
+        .None => if now_ms > MINUTE_MS { now_ms - MINUTE_MS } else { 0u64 },
+    }
+    match latest_at_or_before_ms(s, anchor, now_ms) {
+        .Some(tick_ms) => .Some(CronFire { key: fire_key(name, tick_ms), tick_ms }),
+        .None => .None,
+    }
+}
+
+/// Skip policy: run the next tick only while it is still fresh.
+pub fn plan_skip_tick(s: CronSchedule, name: str, grace_ms: u64, last_fired_ms: Option<u64>, now_ms: u64) -> Option<CronFire> {
+    let anchor: u64 = match last_fired_ms {
+        .Some(v) => v,
+        .None => if now_ms > MINUTE_MS { now_ms - MINUTE_MS } else { 0u64 },
+    }
+    match next_after_ms(s, anchor) {
+        .Some(tick_ms) => {
+            if tick_ms > now_ms {
+                return .None
+            }
+            if now_ms - tick_ms > grace_ms {
+                return .None
+            }
+            .Some(CronFire { key: fire_key(name, tick_ms), tick_ms })
+        },
+        .None => .None,
+    }
+}
+
+/// Unified tick planner: Latest delegates to `plan_latest_tick`, Skip to
+/// `plan_skip_tick`.
+pub fn plan_cron_tick(name: str, s: CronSchedule, policy: CronPolicy, last_fired_ms: Option<u64>, now_ms: u64) -> Option<CronFire> {
+    match policy {
+        .Latest => plan_latest_tick(s, name, last_fired_ms, now_ms),
+        .Skip { grace_ms } => plan_skip_tick(s, name, grace_ms, last_fired_ms, now_ms),
+    }
+}

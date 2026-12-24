@@ -1,0 +1,318 @@
+//! Core types for the Durable Streams protocol engine: errors, stream metadata,
+//! records, options and outcomes. Everything here is plain data so the engine can
+//! run in memory, over files, or behind the HTTP server.
+
+namespace durable_stream
+
+/// A protocol or storage failure. `status` is the HTTP status the server maps it
+/// to; `code` is a stable machine-readable token.
+@derive(std.Eq, std.Show)
+pub struct StreamError {
+    pub code: str
+    pub message: str
+    pub status: u16
+}
+
+pub fn StreamError.new(code: str, message: str, status: u16) -> StreamError {
+    StreamError { code: code.clone(), message: message.clone(), status }
+}
+
+pub fn err_not_found(path: str) -> StreamError {
+    StreamError { code: "not_found", message: "stream not found: ${path}", status: 404 }
+}
+
+pub fn err_gone(path: str) -> StreamError {
+    StreamError { code: "gone", message: "stream is deleted: ${path}", status: 410 }
+}
+
+pub fn err_conflict(code: str, message: str) -> StreamError {
+    StreamError { code: code.clone(), message: message.clone(), status: 409 }
+}
+
+pub fn err_bad_request(code: str, message: str) -> StreamError {
+    StreamError { code: code.clone(), message: message.clone(), status: 400 }
+}
+
+pub fn err_forbidden(code: str, message: str) -> StreamError {
+    StreamError { code: code.clone(), message: message.clone(), status: 403 }
+}
+
+pub fn err_io(message: str) -> StreamError {
+    StreamError { code: "io_error", message: message.clone(), status: 500 }
+}
+
+/// How a stream's payload is framed. `Json` streams preserve message boundaries
+/// and flatten one array level on append (protocol section 9.1).
+@derive(std.Eq, std.Show, Copy)
+pub enum ContentMode {
+    Bytes
+    Json
+}
+
+/// The media type of a Content-Type value: trimmed, lowercased, without parameters.
+pub fn media_type(content_type: str) -> str {
+    let trimmed: str = std.text.trim(content_type.clone())
+    let parts: Vec<str> = std.text.split(trimmed, ";")
+    let first: str = if parts.len() > 0u64 { parts[0].clone() } else { trimmed }
+    std.text.ascii_lower_str(std.text.trim(first))
+}
+
+pub fn content_mode(content_type: str) -> ContentMode {
+    if media_type(content_type) == "application/json" {
+        .Json
+    } else {
+        .Bytes
+    }
+}
+
+pub fn is_json_content_type(content_type: str) -> bool {
+    content_mode(content_type) is .Json
+}
+
+/// Whether a content type is text-like for SSE (sent as UTF-8 text, not base64).
+pub fn is_text_content_type(content_type: str) -> bool {
+    let mt: str = media_type(content_type)
+    std.text.starts_with(mt, "text/") || mt == "application/json"
+}
+
+/// Idempotent producer state for one producer id on one stream.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProducerState {
+    pub id: str
+    pub epoch: u64
+    pub last_seq: i64
+    pub last_offset: str
+}
+
+/// The producer tuple that closed a stream, for duplicate-close detection.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ClosedBy {
+    pub producer_id: str
+    pub epoch: u64
+    pub seq: u64
+}
+
+/// Metadata for one stream. `tail` is the next offset (the stream's current end).
+@derive(std.Json, std.Eq, std.Show)
+pub struct StreamMeta {
+    pub path: str
+    pub id: str
+    pub content_type: str
+    pub closed: bool
+    @std.Json(default: true) pub ttl_seconds: Option<u64>
+    @std.Json(default: true) pub expires_at_ms: Option<u64>
+    @std.Json(default: true) pub fork_from: Option<str>
+    @std.Json(default: true) pub fork_offset: Option<str>
+    pub fork_sub_offset: u64
+    pub deleted: bool
+    pub refcount: u64
+    pub created_at_ms: u64
+    pub last_activity_ms: u64
+    pub tail: str
+    @std.Json(default: true) pub seq: Option<str>
+    @std.Json(default: true) pub producers: Vec<ProducerState>
+    @std.Json(default: true) pub closed_by: Option<ClosedBy>
+}
+
+/// One stored record: a byte chunk or one JSON message.
+@derive(std.Eq, std.Show)
+pub struct Record {
+    pub offset: str
+    pub end_offset: str
+    pub data: Vec<u8>
+    pub timestamp_ms: u64
+}
+
+/// Persisted record shape (base64 payload so JSON lines stay text-safe).
+@derive(std.Json, std.Eq, std.Show)
+pub struct StoredRecord {
+    pub offset: str
+    pub end_offset: str
+    pub data_b64: str
+    pub timestamp_ms: u64
+}
+
+/// Options for `PUT` stream creation.
+pub struct CreateOptions {
+    pub content_type: Option<str> = .None
+    pub ttl_seconds: Option<u64> = .None
+    pub expires_at_ms: Option<u64> = .None
+    pub closed: bool = false
+    pub fork_from: Option<str> = .None
+    pub fork_offset: Option<str> = .None
+    pub fork_sub_offset: Option<u64> = .None
+    pub body: Vec<u8> = []
+}
+
+pub fn CreateOptions.empty() -> CreateOptions {
+    CreateOptions {
+        content_type: .None,
+        ttl_seconds: .None,
+        expires_at_ms: .None,
+        closed: false,
+        fork_from: .None,
+        fork_offset: .None,
+        fork_sub_offset: .None,
+        body: [],
+    }
+}
+
+/// Options for `POST` append / close.
+pub struct AppendOptions {
+    pub content_type: Option<str> = .None
+    pub seq: Option<str> = .None
+    pub closed: bool = false
+    pub producer_id: Option<str> = .None
+    pub producer_epoch: Option<u64> = .None
+    pub producer_seq: Option<u64> = .None
+}
+
+pub fn AppendOptions.empty() -> AppendOptions {
+    AppendOptions {
+        content_type: .None,
+        seq: .None,
+        closed: false,
+        producer_id: .None,
+        producer_epoch: .None,
+        producer_seq: .None,
+    }
+}
+
+/// Read mode for `GET`.
+@derive(std.Eq, std.Show, Copy)
+pub enum LiveMode {
+    CatchUp
+    LongPoll
+    Sse
+}
+
+/// Options for `GET` reads.
+pub struct ReadOptions {
+    pub offset: Option<str> = .None
+    pub live: LiveMode = .CatchUp
+    pub cursor: Option<str> = .None
+    pub if_none_match: Option<str> = .None
+    pub timeout_ms: u64 = 25000
+}
+
+pub fn ReadOptions.catch_up(offset: Option<str>) -> ReadOptions {
+    ReadOptions { offset: offset.clone(), live: .CatchUp, cursor: .None, if_none_match: .None, timeout_ms: 25000 }
+}
+
+pub fn ReadOptions.long_poll(offset: Option<str>, cursor: Option<str>, timeout_ms: u64) -> ReadOptions {
+    ReadOptions { offset: offset.clone(), live: .LongPoll, cursor: cursor.clone(), if_none_match: .None, timeout_ms }
+}
+
+pub fn ReadOptions.sse(offset: Option<str>, cursor: Option<str>) -> ReadOptions {
+    ReadOptions { offset: offset.clone(), live: .Sse, cursor: cursor.clone(), if_none_match: .None, timeout_ms: 25000 }
+}
+
+/// Result of `PUT` create: `201` created, `200` idempotent match.
+@derive(std.Eq, std.Show)
+pub struct CreateOutcome {
+    pub status: u16
+    pub created: bool
+    pub meta: StreamMeta
+}
+
+/// Result of `POST` append or close.
+@derive(std.Eq, std.Show)
+pub struct AppendOutcome {
+    pub status: u16
+    pub next_offset: str
+    pub closed: bool
+    pub duplicate: bool
+    pub producer_epoch: Option<u64>
+    pub producer_seq: Option<u64>
+    pub expected_seq: Option<u64>
+    pub received_seq: Option<u64>
+}
+
+/// Result of a catch-up `GET` read.
+@derive(std.Eq, std.Show)
+pub struct ReadOutcome {
+    pub status: u16
+    pub body: Vec<u8>
+    pub next_offset: str
+    pub up_to_date: bool
+    pub closed: bool
+    pub etag: Option<str>
+    pub content_type: str
+    pub cursor: Option<str>
+    pub not_modified: bool
+}
+
+/// A single SSE event ready to serialize.
+@derive(std.Eq, std.Show)
+pub struct SseEvent {
+    pub event: str
+    pub data: str
+}
+
+/// A subscription stream link: explicit or glob-matched.
+@derive(std.Json, std.Eq, std.Show)
+pub struct StreamLink {
+    pub path: str
+    pub link_type: str
+    @std.Json(default: true) pub acked_offset: Option<str>
+    @std.Json(default: true) pub tail_offset: Option<str>
+    @std.Json(default: true) pub has_pending: bool
+}
+
+/// A subscription's delivery configuration.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WebhookConfig {
+    pub url: str
+}
+
+/// A durable subscription (protocol section 6).
+@derive(std.Json, std.Eq, std.Show)
+pub struct Subscription {
+    pub id: str
+    pub sub_type: str
+    pub pattern: Option<str>
+    pub explicit_streams: Vec<str>
+    pub webhook_url: Option<str>
+    pub wake_stream: Option<str>
+    pub lease_ttl_ms: u64
+    pub description: str
+    pub created_at_ms: u64
+    pub config_hash: str
+    pub links: Vec<StreamLink>
+    pub generation: u64
+    pub wake_id: Option<str>
+    pub wake_token: Option<str>
+    pub holder: Option<str>
+    pub lease_deadline_ms: Option<u64>
+    pub wake_in_flight: bool
+    pub wake_snapshot: Vec<StreamLink>
+    pub deleted: bool
+    pub status: str
+    pub next_attempt_at_ms: Option<u64>
+    pub retry_attempt: u64
+    pub wake_stream_offset: Option<str>
+}
+
+/// Result of a pull-wake claim.
+@derive(std.Eq, std.Show)
+pub struct ClaimOutcome {
+    pub status: u16
+    pub wake_id: str
+    pub generation: u64
+    pub token: str
+    pub streams: Vec<StreamLink>
+    pub lease_ttl_ms: u64
+    pub error_code: str
+    pub current_holder: Option<str>
+}
+
+/// Result of an ack/callback/release.
+@derive(std.Eq, std.Show)
+pub struct AckOutcome {
+    pub ok: bool
+    pub next_wake: bool
+    pub fenced: bool
+    pub error_code: str
+    pub current_holder: Option<str>
+    pub generation: u64
+}

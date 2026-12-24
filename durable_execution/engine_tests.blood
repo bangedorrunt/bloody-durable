@@ -1,0 +1,431 @@
+namespace durable_execution
+
+fn start_default(mut e: Engine, key: str, now_ms: u64) -> StartOutcome needs { std.sys.Fs } fails { EngineError } {
+    Engine.start(mut e, key, now_ms)?
+}
+
+fn start_opts(mut e: Engine, key: str, now_ms: u64, max_attempts: u64, lease_ms: u64, owner: str) -> StartOutcome needs { std.sys.Fs } fails { EngineError } {
+    Engine.start_with(mut e, key, now_ms, StartOptions { max_attempts, lease_ms, owner: owner.clone() })?
+}
+
+test "start is idempotent and query absent is NotFound" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let absent: Result<RunStatus, EngineError> = Engine.query(e, "missing")
+        assert absent is .Err(err) && err.code == "not_found"
+        let first: StartOutcome = start_default(mut e, "run-1", 1000u64)?
+        assert first is .Started { generation: 1u64 }
+        let again: StartOutcome = start_default(mut e, "run-1", 2000u64)?
+        assert again is .Already { status: st } && st.phase is .Running && st.generation == 1u64
+        let status: RunStatus = Engine.query(e, "run-1")?
+        assert status.phase is .Running && status.generation == 1u64 && status.until_ms is .None
+    }
+}
+
+test "start_with honors custom options and lease" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let out: StartOutcome = start_opts(mut e, "run-opts", 1000u64, 3u64, 5000u64, "worker-a")?
+        assert out is .Started { generation: 1u64 }
+        let row: JournalRow = match Journal.get_row(e.journal, "run-opts") { .Some(r) => r, .None => return }
+        assert row.max_attempts == 3u64 && row.attempts == 0u64
+        assert row.owner is .Some(o) && o == "worker-a"
+        assert row.lease_deadline is .Some(d) && d == 6000i64
+        assert row.state is .InFlight
+    }
+}
+
+test "park and wake resume, wake_checked reports overdue and park generation" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = start_default(mut e, "run-park", 0u64)?
+        let not_parked: WakeOutcome = Engine.wake_checked(mut e, "run-park", 0u64)?
+        assert not_parked is .NotParked { phase: .Running }
+        let parked: ParkOutcome = Engine.park_until(mut e, "run-park", 1000u64, 60u64, 0u64, .None)?
+        assert parked is .Wait { until_ms: 1000u64, wait_ms: 1000u64 }
+        let st: RunStatus = Engine.query(e, "run-park")?
+        assert st.phase is .Parked && st.until_ms == .Some(1000u64)
+        let parked_rows: Vec<ParkedRow> = Engine.parked(e)
+        assert parked_rows.len() == 1u64 && parked_rows[0].park_generation == 1u64
+        let woke: WakeOutcome = Engine.wake_checked(mut e, "run-park", 1200u64)?
+        assert woke is .Woken { overdue_ms: 200u64, park_generation: 1u64 }
+        let st2: RunStatus = Engine.query(e, "run-park")?
+        assert st2.phase is .Running && st2.until_ms is .None
+        assert Engine.parked(e).len() == 0u64
+    }
+}
+
+test "park ceiling refuses and past deadline resumes now" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = start_default(mut e, "run-ceil", 0u64)?
+        let refused: ParkOutcome = Engine.park_until(mut e, "run-ceil", 1000000u64, 100u64, 0u64, .Some(60u64))?
+        assert refused is .RefusedOverCeiling { asked_secs: 100u64, ceiling_secs: 60u64 }
+        let st: RunStatus = Engine.query(e, "run-ceil")?
+        assert st.phase is .Running
+        let now: ParkOutcome = Engine.park_until(mut e, "run-ceil", 500u64, 60u64, 1000u64, .None)?
+        assert now is .ResumeNow { overdue_ms: 500u64 }
+        let st2: RunStatus = Engine.query(e, "run-ceil")?
+        assert st2.phase is .Running
+    }
+}
+
+test "re-parking to same instant keeps generation, different instant bumps" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = start_default(mut e, "run-repark", 0u64)?
+        let _ = Engine.park_until(mut e, "run-repark", 1000u64, 60u64, 0u64, .None)?
+        let _ = Engine.park_until(mut e, "run-repark", 1000u64, 60u64, 100u64, .None)?
+        assert Engine.parked(e)[0].park_generation == 1u64
+        let _ = Engine.park_until(mut e, "run-repark", 2000u64, 60u64, 200u64, .None)?
+        assert Engine.parked(e)[0].park_generation == 2u64
+    }
+}
+
+test "cancel is terminal and idempotent" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = start_default(mut e, "run-cancel", 0u64)?
+        let _ = Engine.park_until(mut e, "run-cancel", 1000u64, 60u64, 0u64, .None)?
+        Engine.cancel(mut e, "run-cancel", 10u64)?
+        let st: RunStatus = Engine.query(e, "run-cancel")?
+        assert st.phase is .Cancelled && st.phase.is_terminal()
+        assert Engine.parked(e).len() == 0u64
+        Engine.cancel(mut e, "run-cancel", 20u64)?
+        let st2: RunStatus = Engine.query(e, "run-cancel")?
+        assert st2.phase is .Cancelled
+        let missing: Result<(), EngineError> = Engine.cancel(mut e, "nope", 0u64)
+        assert missing is .Err(err) && err.code == "not_found"
+    }
+}
+
+test "cancel settled run is terminal error" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let out: StartOutcome = start_default(mut e, "run-done", 0u64)?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        let _ = Engine.settle(mut e, "run-done", gen, .Settled)?
+        let res: Result<(), EngineError> = Engine.cancel(mut e, "run-done", 10u64)
+        assert res is .Err(err) && err.code == "terminal"
+    }
+}
+
+test "claim fences stale generation and live lease" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let out: StartOutcome = start_opts(mut e, "run-claim", 0u64, 8u64, 10000u64, "owner-a")?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        assert gen == 1u64
+        let stale: ClaimOutcome = Engine.claim_checked(mut e, "run-claim", "zombie", 20000i64, 100i64, 0u64)?
+        assert stale is .Rejected { rejection: .StaleGeneration { expected: 0u64, actual: 1u64 } }
+        let live: ClaimOutcome = Engine.claim_checked(mut e, "run-claim", "zombie", 20000i64, 100i64, gen)?
+        assert live is .Rejected { rejection: .LeaseLive { owner: o, lease_deadline: d } } && o == "owner-a" && d == 10000i64
+        let same: ClaimOutcome = Engine.claim_checked(mut e, "run-claim", "owner-a", 20000i64, 100i64, gen)?
+        assert same is .Claimed { row } && row.generation == 2u64 && row.owner == .Some("owner-a")
+        let old: ClaimOutcome = Engine.claim_checked(mut e, "run-claim", "owner-a", 30000i64, 200i64, gen)?
+        assert old is .Rejected { rejection: .StaleGeneration { expected: 1u64, actual: 2u64 } }
+        let missing: ClaimOutcome = Engine.claim_checked(mut e, "nope", "w", 1000i64, 0i64, 0u64)?
+        assert missing is .Rejected { rejection: .NotFound }
+    }
+}
+
+test "claim after lease expiry steals and bumps generation" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let out: StartOutcome = start_opts(mut e, "run-steal", 0u64, 8u64, 1000u64, "owner-a")?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        let stolen: ClaimOutcome = Engine.claim_checked(mut e, "run-steal", "owner-b", 5000i64, 2000i64, gen)?
+        assert stolen is .Claimed { row } && row.generation == 2u64 && row.owner == .Some("owner-b")
+    }
+}
+
+test "settle transitions, terminal and illegal edges" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let out: StartOutcome = start_default(mut e, "run-settle", 0u64)?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        let stale: SettleOutcome = Engine.settle_checked(mut e, "run-settle", 99u64, .Settled)?
+        assert stale is .Rejected { rejection: .StaleGeneration { expected: 99u64, actual: 1u64 } }
+        let illegal: SettleOutcome = Engine.settle_checked(mut e, "run-settle", gen, .Prepared)?
+        assert illegal is .Rejected { rejection: .IllegalTransition { from: .InFlight, to: .Prepared } }
+        let ok: SettleOutcome = Engine.settle_checked(mut e, "run-settle", gen, .Settled)?
+        assert ok is .Settled { row } && row.state is .Settled
+        let st: RunStatus = Engine.query(e, "run-settle")?
+        assert st.phase is .Settled
+        let terminal: SettleOutcome = Engine.settle_checked(mut e, "run-settle", gen, .Failed)?
+        assert terminal is .Rejected { rejection: .Terminal { state: .Settled } }
+        let missing: SettleOutcome = Engine.settle_checked(mut e, "nope", 0u64, .Settled)?
+        assert missing is .Rejected { rejection: .NotFound }
+    }
+}
+
+test "attempt counts and dead-letters past max_attempts" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let out: StartOutcome = start_opts(mut e, "run-attempt", 0u64, 2u64, 0u64, "w")?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        let a1: Option<JournalRow> = Engine.attempt(mut e, "run-attempt", gen)?
+        assert a1 is .Some(r) && r.attempts == 1u64 && r.state is .InFlight
+        let a2: Option<JournalRow> = Engine.attempt(mut e, "run-attempt", gen)?
+        assert a2 is .Some(r) && r.attempts == 2u64 && r.state is .InFlight
+        let a3: Option<JournalRow> = Engine.attempt(mut e, "run-attempt", gen)?
+        assert a3 is .Some(r) && r.attempts == 3u64 && r.state is .Failed
+        let st: RunStatus = Engine.query(e, "run-attempt")?
+        assert st.phase is .Failed
+        let stale: Option<JournalRow> = Engine.attempt(mut e, "run-attempt", 99u64)?
+        assert stale is .None
+    }
+}
+
+test "mark_unknown and reconcile through ReconcilePending" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let out: StartOutcome = start_default(mut e, "run-unk", 0u64)?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        Engine.mark_unknown(mut e, "run-unk")?
+        let st: RunStatus = Engine.query(e, "run-unk")?
+        assert st.phase is .Unknown
+        let parked: Result<ParkOutcome, EngineError> = Engine.park_until(mut e, "run-unk", 1000u64, 60u64, 0u64, .None)
+        assert parked is .Err(err) && err.code == "uncertain"
+        let wrong_gen: Option<JournalRow> = Engine.reconcile(mut e, "run-unk", 99u64, .Settled)?
+        assert wrong_gen is .None
+        let rec: Option<JournalRow> = Engine.reconcile(mut e, "run-unk", gen, .Settled)?
+        assert rec is .Some(r) && r.state is .Settled
+        let st2: RunStatus = Engine.query(e, "run-unk")?
+        assert st2.phase is .Settled
+        let again: Option<JournalRow> = Engine.reconcile(mut e, "run-unk", gen, .Failed)?
+        assert again is .None
+    }
+}
+
+test "expire_lease refuses live lease and moves expired lease to Unknown" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = start_opts(mut e, "run-live", 0u64, 8u64, 10000u64, "w")?
+        let live: Option<JournalRow> = Engine.expire_lease(mut e, "run-live", 5000u64)?
+        assert live is .None
+        let st: RunStatus = Engine.query(e, "run-live")?
+        assert st.phase is .Running
+        let out: StartOutcome = start_default(mut e, "run-dead", 0u64)?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        let _ = Engine.park_until(mut e, "run-dead", 1000u64, 60u64, 0u64, .None)?
+        let expired: Option<JournalRow> = Engine.expire_lease(mut e, "run-dead", 0u64)?
+        assert expired is .Some(r) && r.state is .Unknown
+        let st2: RunStatus = Engine.query(e, "run-dead")?
+        assert st2.phase is .Unknown
+        assert Engine.parked(e).len() == 0u64
+        let rec: Option<JournalRow> = Engine.reconcile(mut e, "run-dead", gen, .Settled)?
+        assert rec is .Some(r) && r.state is .Settled
+        let st3: RunStatus = Engine.query(e, "run-dead")?
+        assert st3.phase is .Settled
+    }
+}
+
+test "heartbeat renews, fences stale, rejects foreign and expired, reports cancelled" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let out: StartOutcome = start_opts(mut e, "run-hb", 0u64, 8u64, 1000u64, "w")?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        let renewed: HeartbeatOutcome = Engine.heartbeat(mut e, "run-hb", gen, "w", 5000u64, 500i64)?
+        assert renewed is .Renewed { lease_deadline: 5500i64, row } && row.generation == gen
+        let stale: HeartbeatOutcome = Engine.heartbeat(mut e, "run-hb", 99u64, "w", 5000u64, 600i64)?
+        assert stale is .Rejected { rejection: .StaleGeneration { expected: 99u64, actual: 1u64 } }
+        let foreign: HeartbeatOutcome = Engine.heartbeat(mut e, "run-hb", gen, "other", 5000u64, 600i64)?
+        assert foreign is .Rejected { rejection: .NotOwner { owner: o } } && o is .Some(v) && v == "w"
+        let expired: HeartbeatOutcome = Engine.heartbeat(mut e, "run-hb", gen, "w", 5000u64, 6000i64)?
+        assert expired is .Rejected { rejection: .LeaseExpired { lease_deadline: d } } && d is .Some(v) && v == 5500i64
+        let zero: Result<HeartbeatOutcome, EngineError> = Engine.heartbeat(mut e, "run-hb", gen, "w", 0u64, 600i64)
+        assert zero is .Err(err) && err.code == "journal"
+        Engine.cancel(mut e, "run-hb", 700u64)?
+        let cancelled: HeartbeatOutcome = Engine.heartbeat(mut e, "run-hb", gen, "w", 5000u64, 700i64)?
+        assert cancelled is .Cancelled
+    }
+}
+
+test "signals latch, dedupe, wake parked runs and await consumes" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = start_default(mut e, "run-sig", 0u64)?
+        let latched: SignalOutcome = Engine.signal(mut e, "run-sig", "approve", "yes", 100u64)?
+        assert latched is .Latched { wake: .None }
+        let dup: SignalOutcome = Engine.signal(mut e, "run-sig", "approve", "again", 110u64)?
+        assert dup is .Duplicate
+        let taken: Vec<SignalRow> = Engine.take_signals(mut e, "run-sig")?
+        assert taken.len() == 1u64 && taken[0].payload == "yes" && taken[0].seq == 1u64
+        let dup2: SignalOutcome = Engine.signal(mut e, "run-sig", "approve", "third", 120u64)?
+        assert dup2 is .Duplicate
+        let _ = Engine.park_until(mut e, "run-sig", 1000u64, 60u64, 0u64, .None)?
+        let woke: SignalOutcome = Engine.signal(mut e, "run-sig", "go", "now", 200u64)?
+        assert woke is .Latched { wake: .Some(.Woken { overdue_ms: 0u64, park_generation: 1u64 }) }
+        let st: RunStatus = Engine.query(e, "run-sig")?
+        assert st.phase is .Running
+        let taken2: Vec<SignalRow> = Engine.take_signals(mut e, "run-sig")?
+        assert taken2.len() == 1u64 && taken2[0].signal_id == "go" && taken2[0].seq == 2u64
+    }
+}
+
+test "await_signal returns pending without parking, else parks" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = start_default(mut e, "run-await", 0u64)?
+        let _ = Engine.signal(mut e, "run-await", "s1", "p1", 10u64)?
+        let first: AwaitOutcome = Engine.await_signal(mut e, "run-await", 1000u64, 60u64, 20u64, .None)?
+        assert first is .Signalled { signals } && signals.len() == 1u64 && signals[0].payload == "p1"
+        let st: RunStatus = Engine.query(e, "run-await")?
+        assert st.phase is .Running
+        let second: AwaitOutcome = Engine.await_signal(mut e, "run-await", 1000u64, 60u64, 30u64, .None)?
+        assert second is .Parked { outcome: .Wait { until_ms: 1000u64, wait_ms: 970u64 } }
+        let st2: RunStatus = Engine.query(e, "run-await")?
+        assert st2.phase is .Parked
+    }
+}
+
+test "start_guarded records digest and rejects changed re-render" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let opts: StartOptions = StartOptions.default()
+        let fresh: GuardedStart = Engine.start_guarded(mut e, "run-g", 0u64, opts.clone(), "digest-a")?
+        assert fresh is .Started { generation: 1u64 }
+        let same: GuardedStart = Engine.start_guarded(mut e, "run-g", 10u64, opts.clone(), "digest-a")?
+        assert same is .Already { status } && status.phase is .Running
+        let mismatch: GuardedStart = Engine.start_guarded(mut e, "run-g", 20u64, opts.clone(), "digest-b")?
+        assert mismatch is .Mismatch { prepared: p, redigest: r } && p == "digest-a" && r == "digest-b"
+        let st: RunStatus = Engine.query(e, "run-g")?
+        assert st.generation == 1u64
+        let crashed: GuardedStart = Engine.start_guarded(mut e, "run-crashed", 0u64, opts.clone(), "digest-x")?
+        assert crashed is .Started { generation: 1u64 }
+        let _ = Engine.settle(mut e, "run-crashed", 1u64, .Settled)?
+        let changed: GuardedStart = Engine.start_guarded(mut e, "run-crashed", 30u64, opts.clone(), "digest-y")?
+        assert changed is .Mismatch { .. }
+    }
+}
+
+test "continue_as_new closes previous epoch and is idempotent" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let opts: StartOptions = StartOptions.default()
+        let out: StartOutcome = Engine.start_with(mut e, "loop", 0u64, opts.clone())?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        let cont: ContinueOutcome = Engine.continue_as_new(mut e, "loop", gen, "loop:epoch:1", 100u64, opts.clone())?
+        assert cont is .Continued { started: .Started { generation: 1u64 }, closed } && closed.state is .Settled
+        let st: RunStatus = Engine.query(e, "loop")?
+        assert st.phase is .Settled
+        let next: RunStatus = Engine.query(e, "loop:epoch:1")?
+        assert next.phase is .Running
+        let rerun: ContinueOutcome = Engine.continue_as_new(mut e, "loop", gen, "loop:epoch:1", 200u64, opts.clone())?
+        assert rerun is .Continued { started: .Already { status }, closed } && status.phase is .Running && closed.state is .Settled
+        let stale: ContinueOutcome = Engine.continue_as_new(mut e, "loop", 99u64, "loop:epoch:2", 300u64, opts.clone())?
+        assert stale is .Rejected { rejection: .Terminal { state: .Settled } }
+        let missing: ContinueOutcome = Engine.continue_as_new(mut e, "absent", 0u64, "x", 0u64, opts.clone())?
+        assert missing is .Rejected { rejection: .NotFound }
+    }
+}
+
+test "cancel_children reports cancelled, already terminal and missing" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = start_default(mut e, "c1", 0u64)?
+        let out: StartOutcome = start_default(mut e, "c2", 0u64)?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        let _ = Engine.settle(mut e, "c2", gen, .Settled)?
+        let _ = start_default(mut e, "c3", 0u64)?
+        let _ = Engine.park_until(mut e, "c3", 1000u64, 60u64, 0u64, .None)?
+        let keys: Vec<str> = ["c1", "c2", "c3", "c4"]
+        let report: CancelReport = Engine.cancel_children(mut e, keys, 10u64)?
+        assert report.cancelled.len() == 2u64 && report.cancelled[0] == "c1" && report.cancelled[1] == "c3"
+        assert report.already_terminal.len() == 1u64 && report.already_terminal[0] == "c2"
+        assert report.missing.len() == 1u64 && report.missing[0] == "c4"
+        let again: CancelReport = Engine.cancel_children(mut e, keys, 20u64)?
+        assert again.cancelled.len() == 0u64 && again.already_terminal.len() == 3u64 && again.missing.len() == 1u64
+    }
+}
+
+test "drain_due wakes due parks in order and clears stale parks" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = start_default(mut e, "d-b", 0u64)?
+        let _ = start_default(mut e, "d-a", 0u64)?
+        let _ = start_default(mut e, "d-c", 0u64)?
+        let _ = Engine.park_until(mut e, "d-b", 1000u64, 60u64, 0u64, .None)?
+        let _ = Engine.park_until(mut e, "d-a", 1000u64, 60u64, 0u64, .None)?
+        let _ = Engine.park_until(mut e, "d-c", 5000u64, 60u64, 0u64, .None)?
+        let due: Vec<WakeIntent> = Engine.drain_due(mut e, 1000u64)?
+        assert due.len() == 2u64 && due[0].key == "d-a" && due[1].key == "d-b"
+        assert due[0].overdue_ms == 0u64 && due[1].overdue_ms == 0u64
+        let st: RunStatus = Engine.query(e, "d-a")?
+        assert st.phase is .Running
+        let st_c: RunStatus = Engine.query(e, "d-c")?
+        assert st_c.phase is .Parked
+        let later: Vec<WakeIntent> = Engine.drain_due(mut e, 6000u64)?
+        assert later.len() == 1u64 && later[0].key == "d-c" && later[0].overdue_ms == 1000u64
+    }
+}
+
+test "file-backed engine persists runs, journal and effects across reopen" {
+    provide { std.sys.MemFs } {
+        let root: str = "/data/engine"
+        let e: Engine = Engine.new_file(root.clone())
+        let out: StartOutcome = start_opts(mut e, "persist", 1000u64, 4u64, 0u64, "w")?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        let _ = Engine.attempt(mut e, "persist", gen)?
+        let rec: EffectRecord = EffectRecord {
+            key: effect_key("persist", "step-a"),
+            run_key: "persist",
+            step: "step-a",
+            input_hash: input_hash("in"),
+            status: "completed",
+            output: "out",
+            error: "",
+            attempts: 1u64,
+            recorded_at_ms: 1100u64,
+        }
+        Engine.record_effect(mut e, rec, 1100u64)?
+        let _ = Engine.park_until(mut e, "persist", 5000u64, 60u64, 1200u64, .None)?
+        let reopened: Engine = Engine.new_file(root.clone())
+        Engine.load(mut reopened)?
+        let st: RunStatus = Engine.query(reopened, "persist")?
+        assert st.phase is .Parked && st.generation == gen && st.until_ms == .Some(5000u64)
+        let row: JournalRow = match Journal.get_row(reopened.journal, "persist") { .Some(r) => r, .None => return }
+        assert row.attempts == 1u64 && row.state is .InFlight
+        let eff: EffectRecord = match Engine.get_effect(reopened, "persist", "step-a") { .Some(r) => r, .None => return }
+        assert eff.output == "out"
+        let events: Vec<JournalEvent> = Engine.events_for(reopened, "persist")
+        assert events.len() >= 3u64
+        let _ = Engine.wake(mut reopened, "persist", 5000u64)?
+        let st2: RunStatus = Engine.query(reopened, "persist")?
+        assert st2.phase is .Running
+    }
+}
+
+test "journal recovers from durable_stream streams when snapshots are gone" {
+    provide { std.sys.MemFs } {
+        let root: str = "/data/recover"
+        let e: Engine = Engine.new_file(root.clone())
+        let out: StartOutcome = start_opts(mut e, "rec", 100u64, 4u64, 0u64, "w")?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        let rec: EffectRecord = EffectRecord {
+            key: effect_key("rec", "s"),
+            run_key: "rec",
+            step: "s",
+            input_hash: input_hash("i"),
+            status: "completed",
+            output: "o",
+            error: "",
+            attempts: 1u64,
+            recorded_at_ms: 200u64,
+        }
+        Engine.record_effect(mut e, rec, 200u64)?
+        let _ = Engine.settle(mut e, "rec", gen, .Settled)?
+        let _ = std.sys.Fs.remove("${root}/journal.json".clone()) ?? ()
+        let _ = std.sys.Fs.remove("${root}/engine.json".clone()) ?? ()
+        let reopened: Engine = Engine.new_file(root.clone())
+        Engine.load(mut reopened)?
+        let row: JournalRow = match Journal.get_row(reopened.journal, "rec") { .Some(r) => r, .None => return }
+        assert row.state is .Settled && row.generation == gen
+        let eff: EffectRecord = match Engine.get_effect(reopened, "rec", "s") { .Some(r) => r, .None => return }
+        assert eff.output == "o"
+        let st: RunStatus = Engine.query(reopened, "rec")?
+        assert st.phase is .Settled
+    }
+}
+

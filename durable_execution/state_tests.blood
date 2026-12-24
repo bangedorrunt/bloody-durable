@@ -1,0 +1,184 @@
+namespace durable_execution
+
+fn all_states() -> Vec<EffectState> {
+    [.Prepared, .InFlight, .Accepted, .Settled, .Failed, .Unknown, .ReconcilePending, .Cancelled, .Parked]
+}
+
+test "golden transition table has exactly 18 edges" {
+    let states: Vec<EffectState> = all_states()
+    let count: u64 = 0u64
+    for i in 0..states.len() {
+        for j in 0..states.len() {
+            if can_transition(states[i], states[j]) {
+                count = count + 1u64
+            }
+        }
+    }
+    assert count == 18u64
+    assert can_transition(.Prepared, .InFlight)
+    assert can_transition(.Prepared, .Failed)
+    assert can_transition(.Prepared, .Cancelled)
+    assert can_transition(.InFlight, .Accepted)
+    assert can_transition(.InFlight, .Settled)
+    assert can_transition(.InFlight, .Failed)
+    assert can_transition(.InFlight, .Unknown)
+    assert can_transition(.InFlight, .Cancelled)
+    assert can_transition(.Accepted, .Settled)
+    assert can_transition(.Accepted, .Failed)
+    assert can_transition(.Accepted, .Unknown)
+    assert can_transition(.Accepted, .Cancelled)
+    assert can_transition(.Unknown, .ReconcilePending)
+    assert can_transition(.Unknown, .Cancelled)
+    assert can_transition(.ReconcilePending, .Settled)
+    assert can_transition(.ReconcilePending, .Failed)
+    assert can_transition(.ReconcilePending, .Unknown)
+    assert can_transition(.ReconcilePending, .Cancelled)
+    assert !can_transition(.Parked, .InFlight)
+    assert !can_transition(.InFlight, .Parked)
+    assert !can_transition(.Settled, .Failed)
+    assert !can_transition(.Failed, .Settled)
+    assert !can_transition(.Cancelled, .Settled)
+    assert !can_transition(.Prepared, .Settled)
+    assert transition(.InFlight, .Settled) == .Some(.Settled)
+    assert transition(.Settled, .InFlight) is .None
+    assert terminal_success(.Settled) == .Some(true)
+    assert terminal_success(.Failed) == .Some(false)
+    assert terminal_success(.Unknown) is .None
+    assert terminal_success(.Parked) is .None
+}
+
+test "state names round-trip" {
+    let states: Vec<EffectState> = all_states()
+    for i in 0..states.len() {
+        let name: str = EffectState.as_str(states[i])
+        let back: Option<EffectState> = parse_effect_state(name)
+        assert back == .Some(states[i])
+    }
+    let phases: Vec<RunPhase> = [.Running, .Parked, .Cancelled, .Settled, .Failed, .Unknown]
+    for i in 0..phases.len() {
+        let name: str = RunPhase.as_str(phases[i])
+        assert parse_run_phase(name) == .Some(phases[i])
+    }
+    assert parse_run_phase("bogus") is .None
+    assert parse_effect_state("bogus") is .None
+}
+
+test "plan_park ceiling, resume now and wait" {
+    assert plan_park(1000u64, 60u64, 0u64, .None) == .Wait { until_ms: 1000u64, wait_ms: 1000u64 }
+    assert plan_park(1000u64, 0u64, 0u64, .None) == .Wait { until_ms: 1000u64, wait_ms: 1000u64 }
+    assert plan_park(1000u64, 60u64, 1000u64, .None) == .ResumeNow { overdue_ms: 0u64 }
+    assert plan_park(1000u64, 60u64, 1500u64, .None) == .ResumeNow { overdue_ms: 500u64 }
+    assert plan_park(1000000u64, 100u64, 0u64, .Some(60u64)) == .RefusedOverCeiling { asked_secs: 100u64, ceiling_secs: 60u64 }
+    assert plan_park(100000000u64, 0u64, 0u64, .Some(60u64)) == .RefusedOverCeiling { asked_secs: 100000u64, ceiling_secs: 60u64 }
+    assert plan_park(5000u64, 2u64, 0u64, .None) == .Wait { until_ms: 5000u64, wait_ms: 2000u64 }
+    assert plan_park(1000u64, 60u64, 0u64, .Some(86400u64)) == .Wait { until_ms: 1000u64, wait_ms: 1000u64 }
+}
+
+test "plan_attempt reconcile table" {
+    let idem: ProviderCapability = ProviderCapability { supports_idempotency_key: true, supports_reconcile_query: false }
+    let query: ProviderCapability = ProviderCapability { supports_idempotency_key: false, supports_reconcile_query: true }
+    let none: ProviderCapability = ProviderCapability { supports_idempotency_key: false, supports_reconcile_query: false }
+    assert plan_attempt(.None, idem) is .DispatchNew
+    assert plan_attempt(.Some(EffectView { state: .Prepared, attempt: 0i64, lease_live: false }), idem) is .DispatchNew
+    assert plan_attempt(.Some(EffectView { state: .Parked, attempt: 0i64, lease_live: false }), idem) is .ResumeParked { attempt: 1i64 }
+    assert plan_attempt(.Some(EffectView { state: .Parked, attempt: 3i64, lease_live: false }), idem) is .ResumeParked { attempt: 3i64 }
+    assert plan_attempt(.Some(EffectView { state: .InFlight, attempt: 1i64, lease_live: true }), idem) is .RefuseBlindRetry { .. }
+    assert plan_attempt(.Some(EffectView { state: .InFlight, attempt: 1i64, lease_live: false }), query) is .ReconcileFirst { .. }
+    assert plan_attempt(.Some(EffectView { state: .Accepted, attempt: 2i64, lease_live: false }), idem) is .RetrySameKey { attempt: 3i64 }
+    assert plan_attempt(.Some(EffectView { state: .Unknown, attempt: 2i64, lease_live: false }), none) is .RefuseBlindRetry { .. }
+    assert plan_attempt(.Some(EffectView { state: .ReconcilePending, attempt: 1i64, lease_live: false }), idem) is .RefuseBlindRetry { .. }
+    assert plan_attempt(.Some(EffectView { state: .Settled, attempt: 1i64, lease_live: false }), idem) is .DuplicateTerminal
+    assert plan_attempt(.Some(EffectView { state: .Failed, attempt: 1i64, lease_live: false }), idem) is .DuplicateTerminal
+    assert plan_attempt(.Some(EffectView { state: .Cancelled, attempt: 1i64, lease_live: false }), idem) is .DuplicateTerminal
+}
+
+test "claim, heartbeat and settle fences" {
+    assert check_claim(.Settled, .None, .None, "w", 0i64, 1u64, 1u64) is .Err(.Terminal { state: .Settled })
+    assert check_claim(.InFlight, .None, .None, "w", 0i64, 1u64, 2u64) is .Err(.StaleGeneration { expected: 1u64, actual: 2u64 })
+    assert check_claim(.InFlight, .Some("a"), .Some(100i64), "b", 50i64, 1u64, 1u64) is .Err(.LeaseLive { owner: o, lease_deadline: d }) && o == "a" && d == 100i64
+    assert check_claim(.InFlight, .Some("a"), .Some(100i64), "b", 100i64, 1u64, 1u64) is .Ok(())
+    assert check_claim(.InFlight, .Some("a"), .Some(100i64), "a", 50i64, 1u64, 1u64) is .Ok(())
+    assert check_heartbeat(.Settled, .None, .None, "w", 0i64, 1u64, 1u64) is .Err(.Terminal { state: .Settled })
+    assert check_heartbeat(.InFlight, .Some("w"), .Some(100i64), "w", 50i64, 1u64, 2u64) is .Err(.StaleGeneration { expected: 1u64, actual: 2u64 })
+    assert check_heartbeat(.Prepared, .Some("w"), .Some(100i64), "w", 50i64, 1u64, 1u64) is .Err(.NotRunning { state: .Prepared })
+    assert check_heartbeat(.InFlight, .Some("a"), .Some(100i64), "w", 50i64, 1u64, 1u64) is .Err(.NotOwner { owner: o }) && o is .Some(v) && v == "a"
+    assert check_heartbeat(.InFlight, .Some("w"), .Some(100i64), "w", 100i64, 1u64, 1u64) is .Err(.LeaseExpired { lease_deadline: d }) && d is .Some(v) && v == 100i64
+    assert check_heartbeat(.Accepted, .Some("w"), .Some(100i64), "w", 50i64, 1u64, 1u64) is .Ok(())
+    assert check_settle(.None, 0u64, 0u64, .Settled) is .Err(.NotFound)
+    assert check_settle(.Some(.Settled), 1u64, 1u64, .Failed) is .Err(.Terminal { state: .Settled })
+    assert check_settle(.Some(.InFlight), 2u64, 1u64, .Settled) is .Err(.StaleGeneration { expected: 1u64, actual: 2u64 })
+    assert check_settle(.Some(.InFlight), 1u64, 1u64, .Prepared) is .Err(.IllegalTransition { from: .InFlight, to: .Prepared })
+    assert check_settle(.Some(.InFlight), 1u64, 1u64, .Settled) is .Ok(())
+    assert may_settle(.Some("tok"), "tok") && !may_settle(.Some("tok"), "other") && !may_settle(.None, "tok") && !may_settle(.Some(""), "")
+}
+
+test "backoff and retry planning" {
+    let fixed: BackoffPolicy = .Fixed { delay_ms: 250u64 }
+    assert backoff_delay_ms(fixed, 1u64) == 250u64
+    assert backoff_delay_ms(fixed, 9u64) == 250u64
+    let exp: BackoffPolicy = .Exponential { base_ms: 100u64, factor: 2u64, cap_ms: 1000u64 }
+    assert backoff_delay_ms(exp, 1u64) == 100u64
+    assert backoff_delay_ms(exp, 2u64) == 200u64
+    assert backoff_delay_ms(exp, 3u64) == 400u64
+    assert backoff_delay_ms(exp, 4u64) == 800u64
+    assert backoff_delay_ms(exp, 5u64) == 1000u64
+    assert backoff_delay_ms(exp, 100u64) == 1000u64
+    let flat: BackoffPolicy = .Exponential { base_ms: 100u64, factor: 1u64, cap_ms: 1000u64 }
+    assert backoff_delay_ms(flat, 5u64) == 100u64
+    assert plan_retry(1u64, 3u64, fixed, 1000u64) == .Backoff { attempt: 1u64, delay_ms: 250u64, until_ms: 1250u64 }
+    assert plan_retry(3u64, 3u64, fixed, 1000u64) == .Backoff { attempt: 3u64, delay_ms: 250u64, until_ms: 1250u64 }
+    assert plan_retry(4u64, 3u64, fixed, 1000u64) == .Exhausted { attempts: 4u64, max_attempts: 3u64 }
+    assert plan_retry(0u64, 3u64, exp, 0u64) == .Backoff { attempt: 0u64, delay_ms: 100u64, until_ms: 100u64 }
+}
+
+test "saga rollback is LIFO over completed steps and idempotent" {
+    let c: SagaCoordinator = SagaCoordinator.new("run-1")
+    SagaCoordinator.record_completed(mut c, "a")
+    SagaCoordinator.record_completed(mut c, "b")
+    SagaCoordinator.record_failed(mut c, "c")
+    SagaCoordinator.record_completed(mut c, "d")
+    SagaCoordinator.record_skipped(mut c, "e")
+    assert SagaCoordinator.has_step(c, "a") && !SagaCoordinator.has_step(c, "z")
+    let plan: SagaPlan = SagaCoordinator.rollback_plan(c)
+    assert !plan.all_compensated && plan.compensations.len() == 3u64
+    assert plan.compensations[0] == "run-1:compensate:d"
+    assert plan.compensations[1] == "run-1:compensate:b"
+    assert plan.compensations[2] == "run-1:compensate:a"
+    assert SagaCoordinator.mark_compensated(mut c, "run-1:compensate:d")
+    assert !SagaCoordinator.mark_compensated(mut c, "run-1:compensate:d")
+    assert !SagaCoordinator.mark_compensated(mut c, "run-1:compensate:c")
+    let plan2: SagaPlan = SagaCoordinator.rollback_plan(c)
+    assert plan2.compensations.len() == 2u64 && plan2.compensations[0] == "run-1:compensate:b"
+    assert SagaCoordinator.mark_compensated(mut c, "run-1:compensate:b")
+    assert SagaCoordinator.mark_compensated(mut c, "run-1:compensate:a")
+    let plan3: SagaPlan = SagaCoordinator.rollback_plan(c)
+    assert plan3.all_compensated && plan3.compensations.len() == 0u64
+    assert compensate_key("r", "s") == "r:compensate:s"
+}
+
+test "plan_join fail-fast and pending" {
+    let all: Vec<(str, RunPhase)> = [("a", .Settled), ("b", .Settled)]
+    assert plan_join(all) is .AllSettled
+    assert plan_join([]) is .AllSettled
+    let pending: Vec<(str, RunPhase)> = [("a", .Settled), ("b", .Running), ("c", .Parked)]
+    assert plan_join(pending) is .Pending { remaining } && remaining.len() == 2u64 && remaining[0] == "b" && remaining[1] == "c"
+    let failed: Vec<(str, RunPhase)> = [("a", .Running), ("b", .Failed), ("c", .Cancelled), ("d", .Unknown)]
+    assert plan_join(failed) is .Failed { failed: f, cancelled: c, unknown: u } && f.len() == 1u64 && f[0] == "b" && c[0] == "c" && u[0] == "d"
+}
+
+test "due_wakes orders by until, key, park generation" {
+    let rows: Vec<ParkedRow> = [
+        ParkedRow { key: "b", until_ms: 1000u64, park_generation: 1u64 },
+        ParkedRow { key: "a", until_ms: 1000u64, park_generation: 2u64 },
+        ParkedRow { key: "a", until_ms: 1000u64, park_generation: 1u64 },
+        ParkedRow { key: "c", until_ms: 500u64, park_generation: 1u64 },
+        ParkedRow { key: "z", until_ms: 5000u64, park_generation: 1u64 },
+    ]
+    let due: Vec<WakeIntent> = due_wakes(rows, 1000u64)
+    assert due.len() == 4u64
+    assert due[0].key == "c" && due[0].overdue_ms == 500u64
+    assert due[1].key == "a" && due[1].park_generation == 1u64
+    assert due[2].key == "a" && due[2].park_generation == 2u64
+    assert due[3].key == "b" && due[3].overdue_ms == 0u64
+    assert rollover_key("base", 3u64) == "base:epoch:3"
+}

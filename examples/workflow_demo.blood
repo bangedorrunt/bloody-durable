@@ -1,0 +1,59 @@
+//! durable_workflow demo: registry, steps, retries, signals, saga rollback and history.
+
+namespace examples
+
+fn step_ok(input: str) -> Result<str, str> {
+    .Ok("out:${input}")
+}
+
+fn wf_hello(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+    let a: str = ctx.step("greet", "world", step_ok)?
+    let b: str = ctx.step("shout", a.clone(), step_ok)?
+    .Ok("${a}|${b}")
+}
+
+fn wf_approval(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+    let a: str = ctx.step("prep", "order", step_ok)?
+    match ctx.wait_for("approve", 5000u64) {
+        .Some(v) => .Ok("${a}:${v}"),
+        .None => .Ok("waiting"),
+    }
+}
+
+fn wf_saga(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+    let _ = ctx.rollback_checkpoint("reserve", "seat-1")?
+    let _ = ctx.rollback_checkpoint("charge", "42")?
+    .Err("payment declined")
+}
+
+fn compensator(name: str, input: str) -> Result<str, str> {
+    .Ok("undo:${name}:${input}")
+}
+
+pub fn workflow_demo() -> Result<(), durable_execution.EngineError> needs { std.sys.Fs, std.sys.Stdio } {
+    let e: durable_execution.Engine = durable_execution.Engine.new_memory()
+    let defs: Vec<durable_workflow.WorkflowDef> = [
+        durable_workflow.workflow_def("hello", ""),
+        durable_workflow.workflow_def("approval", ""),
+        durable_workflow.WorkflowDef.with_max_attempts(durable_workflow.workflow_def("saga", ""), 1u64),
+    ]
+    let actions: Vec<durable_workflow.ActionDef> = [
+        durable_workflow.action_def("greet", "hello", "say hello"),
+    ]
+    let reg: durable_workflow.Registry = durable_workflow.setup(defs, actions)
+    std.sys.Stdio.eprintln("registered workflows: ${reg.names()}")
+    let res: durable_workflow.WorkflowResult = durable_workflow.run_registered(mut e, reg.clone(), "hello", "wf-1", "in", 1000u64, wf_hello)?
+    std.sys.Stdio.eprintln("workflow ${res.status}: ${res.output} steps=${res.steps.len()}")
+    let parked: durable_workflow.WorkflowResult = durable_workflow.run_registered(mut e, reg.clone(), "approval", "wf-2", "in", 1000u64, wf_approval)?
+    std.sys.Stdio.eprintln("approval: ${durable_workflow.WorkflowStatus.as_str(parked.status)} until=${parked.until_ms}")
+    let _ = durable_workflow.signal_workflow(mut e, "wf-2", "approve", "yes", 1100u64)?
+    let resumed: durable_workflow.WorkflowResult = durable_workflow.run_registered(mut e, reg.clone(), "approval", "wf-2", "in", 1100u64, wf_approval)?
+    std.sys.Stdio.eprintln("approval resumed: ${resumed.output}")
+    let saga_def: durable_workflow.WorkflowDef = durable_workflow.WorkflowDef.with_max_attempts(durable_workflow.workflow_def("saga", ""), 1u64)
+    let _ = durable_workflow.run_workflow_saga(mut e, saga_def.clone(), "wf-3", "in", 1000u64, wf_saga, compensator)?
+    let saga: durable_workflow.WorkflowResult = durable_workflow.run_workflow_saga(mut e, saga_def, "wf-3", "in", 1100u64, wf_saga, compensator)?
+    std.sys.Stdio.eprintln("saga: ${durable_workflow.WorkflowStatus.as_str(saga.status)} error=${saga.error}")
+    let hist: durable_workflow.WorkflowHistory = durable_workflow.workflow_history(e, "wf-1")?
+    std.sys.Stdio.eprintln("history steps: ${hist.steps.len()} version=${hist.version}")
+    .Ok(())
+}

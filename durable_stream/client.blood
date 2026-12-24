@@ -1,0 +1,538 @@
+//! HTTP client surface for Durable Streams, built on `pkg/http`'s `http.Client`
+//! service. Works against the `DurableStreamsApp` server or any conforming
+//! Durable Streams server.
+
+namespace durable_stream
+
+pub struct Client {
+    pub base_url: str
+}
+
+pub fn Client.new(base_url: str) -> Client {
+    Client { base_url: base_url.clone() }
+}
+
+pub fn Client.url(c: Client, path: str) -> str {
+    let base: str = c.base_url.clone()
+    while std.text.ends_with(base.clone(), "/") {
+        base = base[..base.len() - 1u64].clone()
+    }
+    if std.text.starts_with(path.clone(), "/") {
+        "${base}${path}"
+    } else {
+        "${base}/${path}"
+    }
+}
+
+fn build_request(method: http.Method, url: str, headers: Vec<(str, str)>, move body: Vec<u8>) -> http.ClientRequest {
+    let hs: http.ClientHeaders = http.ClientHeaders.new()
+    for i in 0..headers.len() {
+        let name: str = headers[i].0.clone()
+        let value: str = headers[i].1.clone()
+        let _ = hs.set(name, value) ?? ()
+    }
+    let req_body: http.ClientBody = if body.len() == 0u64 {
+        http.ClientBody.Empty
+    } else {
+        http.ClientBody.Bytes { data: body }
+    }
+    http.ClientRequest {
+        method,
+        url: url.clone(),
+        headers: hs,
+        body: req_body,
+        timeout: http.ClientTimeout.default(),
+        max_response_bytes: http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES,
+    }
+}
+
+fn execute(req: http.ClientRequest) -> Result<http.ClientResponse, StreamError> needs { http.Call } {
+    try { .Ok(http.Call.execute(req)?) } catch {
+        _ => .Err(StreamError { code: "transport", message: "HTTP request failed", status: 502u16 }),
+    }
+}
+
+fn error_from_response(resp: http.ClientResponse) -> StreamError {
+    let text: str = std.text.from_utf8_lossy(resp.body)
+    let parsed: Option<std.json.Value> = try { Option.Some<std.json.Value>(std.json.Value.parse(text.clone())?) } catch {
+        std.json.Bad { .. } => Option.None<std.json.Value>,
+    }
+    match parsed {
+        .Some(v) => match v.get_view("error") {
+            .Some(err) => {
+                let code: str = match err.get_view("code") {
+                    .Some(c) => match c {
+                        .Str { value } => value.clone(),
+                        _ => "http_error",
+                    },
+                    .None => "http_error",
+                }
+                let message: str = match err.get_view("message") {
+                    .Some(m) => match m {
+                        .Str { value } => value.clone(),
+                        _ => "request failed",
+                    },
+                    .None => "request failed",
+                }
+                StreamError { code, message, status: resp.status }
+            },
+            .None => StreamError { code: "http_error", message: "request failed", status: resp.status },
+        },
+        .None => StreamError { code: "http_error", message: "request failed", status: resp.status },
+    }
+}
+
+fn header_u64(resp: http.ClientResponse, name: str) -> Option<u64> {
+    match resp.headers.get(name) {
+        .Some(v) => parse_strict_u64(v),
+        .None => .None,
+    }
+}
+
+fn resp_header_true(resp: http.ClientResponse, name: str) -> bool {
+    match resp.headers.get(name) {
+        .Some(v) => std.text.ascii_lower_str(std.text.trim(v)) == "true",
+        .None => false,
+    }
+}
+
+fn create_headers(opts: CreateOptions) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    match opts.content_type {
+        .Some(ct) => headers.push(("Content-Type", ct.clone())),
+        .None => {},
+    }
+    match opts.ttl_seconds {
+        .Some(ttl) => headers.push(("Stream-TTL", "${ttl}")),
+        .None => {},
+    }
+    match opts.expires_at_ms {
+        .Some(exp) => headers.push(("Stream-Expires-At", format_rfc3339_ms(exp))),
+        .None => {},
+    }
+    if opts.closed {
+        headers.push(("Stream-Closed", "true"))
+    }
+    match opts.fork_from {
+        .Some(src) => headers.push(("Stream-Forked-From", src.clone())),
+        .None => {},
+    }
+    match opts.fork_offset {
+        .Some(off) => headers.push(("Stream-Fork-Offset", off.clone())),
+        .None => {},
+    }
+    match opts.fork_sub_offset {
+        .Some(sub) => headers.push(("Stream-Fork-Sub-Offset", "${sub}")),
+        .None => {},
+    }
+    headers
+}
+
+/// `PUT` create or fork a stream.
+pub fn Client.create(c: Client, path: str, opts: CreateOptions) -> Result<CreateOutcome, StreamError> needs { http.Call } {
+    let url: str = Client.url(c, path.clone())
+    let req: http.ClientRequest = build_request(http.Method.Put, url, create_headers(opts.clone()), opts.body.clone())
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status != 201u16 && resp.status != 200u16 {
+        return .Err(error_from_response(resp))
+    }
+    let content_type: str = resp.headers.get("Content-Type") ?? DEFAULT_CONTENT_TYPE.clone()
+    let tail: str = resp.headers.get("Stream-Next-Offset") ?? format_offset(0u64)
+    let closed: bool = resp_header_true(resp, "Stream-Closed")
+    let meta: StreamMeta = StreamMeta {
+        path: path.clone(),
+        id: stream_id_for(path),
+        content_type,
+        closed,
+        ttl_seconds: header_u64(resp, "Stream-TTL"),
+        expires_at_ms: match resp.headers.get("Stream-Expires-At") {
+            .Some(v) => parse_rfc3339_ms(v),
+            .None => .None,
+        },
+        fork_from: opts.fork_from.clone(),
+        fork_offset: opts.fork_offset.clone(),
+        fork_sub_offset: opts.fork_sub_offset ?? 0u64,
+        deleted: false,
+        refcount: 0u64,
+        created_at_ms: 0u64,
+        last_activity_ms: 0u64,
+        tail,
+        seq: .None,
+        producers: [],
+        closed_by: .None,
+    }
+    .Ok(CreateOutcome { status: resp.status, created: resp.status == 201u16, meta })
+}
+
+fn append_headers(opts: AppendOptions) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    match opts.content_type {
+        .Some(ct) => headers.push(("Content-Type", ct.clone())),
+        .None => {},
+    }
+    match opts.seq {
+        .Some(s) => headers.push(("Stream-Seq", s.clone())),
+        .None => {},
+    }
+    if opts.closed {
+        headers.push(("Stream-Closed", "true"))
+    }
+    match opts.producer_id {
+        .Some(id) => headers.push(("Producer-Id", id.clone())),
+        .None => {},
+    }
+    match opts.producer_epoch {
+        .Some(e) => headers.push(("Producer-Epoch", "${e}")),
+        .None => {},
+    }
+    match opts.producer_seq {
+        .Some(s) => headers.push(("Producer-Seq", "${s}")),
+        .None => {},
+    }
+    headers
+}
+
+fn parse_append_outcome(resp: http.ClientResponse) -> AppendOutcome {
+    AppendOutcome {
+        status: resp.status,
+        next_offset: resp.headers.get("Stream-Next-Offset") ?? format_offset(0u64),
+        closed: resp_header_true(resp, "Stream-Closed"),
+        duplicate: resp.status == 204u16,
+        producer_epoch: header_u64(resp, "Producer-Epoch"),
+        producer_seq: header_u64(resp, "Producer-Seq"),
+        expected_seq: header_u64(resp, "Producer-Expected-Seq"),
+        received_seq: header_u64(resp, "Producer-Received-Seq"),
+    }
+}
+
+/// `POST` append bytes or JSON messages.
+pub fn Client.append(c: Client, path: str, body: Vec<u8>, opts: AppendOptions) -> Result<AppendOutcome, StreamError> needs { http.Call } {
+    let url: str = Client.url(c, path)
+    let req: http.ClientRequest = build_request(http.Method.Post, url, append_headers(opts), body.clone())
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status == 200u16 || resp.status == 204u16 || resp.status == 409u16 || resp.status == 403u16 {
+        return .Ok(parse_append_outcome(resp))
+    }
+    .Err(error_from_response(resp))
+}
+
+/// `POST` close-only (idempotent).
+pub fn Client.close(c: Client, path: str) -> Result<AppendOutcome, StreamError> needs { http.Call } {
+    Client.append(c, path, [], AppendOptions { closed: true, ..AppendOptions.empty() })
+}
+
+/// `HEAD` stream metadata.
+pub fn Client.head(c: Client, path: str) -> Result<StreamMeta, StreamError> needs { http.Call } {
+    let url: str = Client.url(c, path.clone())
+    let req: http.ClientRequest = build_request(http.Method.Head, url, [], [])
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status != 200u16 {
+        return .Err(error_from_response(resp))
+    }
+    let content_type: str = resp.headers.get("Content-Type") ?? DEFAULT_CONTENT_TYPE.clone()
+    let tail: str = resp.headers.get("Stream-Next-Offset") ?? format_offset(0u64)
+    let closed: bool = resp_header_true(resp, "Stream-Closed")
+    let expires_at_ms: Option<u64> = match resp.headers.get("Stream-Expires-At") {
+        .Some(v) => parse_rfc3339_ms(v),
+        .None => .None,
+    }
+    .Ok(StreamMeta {
+        path: path.clone(),
+        id: stream_id_for(path),
+        content_type,
+        closed,
+        ttl_seconds: header_u64(resp, "Stream-TTL"),
+        expires_at_ms,
+        fork_from: .None,
+        fork_offset: .None,
+        fork_sub_offset: 0u64,
+        deleted: false,
+        refcount: 0u64,
+        created_at_ms: 0u64,
+        last_activity_ms: 0u64,
+        tail,
+        seq: .None,
+        producers: [],
+        closed_by: .None,
+    })
+}
+
+fn read_query(opts: ReadOptions) -> str {
+    let q: str = ""
+    match opts.offset {
+        .Some(off) => {
+            q.push("offset=")
+            q.push(off)
+        },
+        .None => {},
+    }
+    match opts.live {
+        .CatchUp => {},
+        .LongPoll => {
+            if q.len() > 0u64 {
+                q.push("&")
+            }
+            q.push("live=long-poll")
+        },
+        .Sse => {
+            if q.len() > 0u64 {
+                q.push("&")
+            }
+            q.push("live=sse")
+        },
+    }
+    match opts.cursor {
+        .Some(cur) => {
+            if q.len() > 0u64 {
+                q.push("&")
+            }
+            q.push("cursor=")
+            q.push(cur)
+        },
+        .None => {},
+    }
+    if opts.live is .LongPoll {
+        if q.len() > 0u64 {
+            q.push("&")
+        }
+        q.push("timeout_ms=")
+        q.push_u64(opts.timeout_ms)
+    }
+    q
+}
+
+fn parse_read_outcome(move resp: http.ClientResponse) -> ReadOutcome {
+    let content_type: str = resp.headers.get("Content-Type") ?? "application/octet-stream"
+    let next_offset: str = resp.headers.get("Stream-Next-Offset") ?? format_offset(0u64)
+    let up_to_date: bool = resp_header_true(resp, "Stream-Up-To-Date")
+    let closed: bool = resp_header_true(resp, "Stream-Closed")
+    let etag: Option<str> = resp.headers.get("ETag")
+    let cursor: Option<str> = resp.headers.get("Stream-Cursor")
+    ReadOutcome {
+        status: resp.status,
+        body: resp.body,
+        next_offset,
+        up_to_date,
+        closed,
+        etag,
+        content_type,
+        cursor,
+        not_modified: resp.status == 304u16,
+    }
+}
+
+/// `GET` catch-up or long-poll read.
+pub fn Client.read(c: Client, path: str, opts: ReadOptions) -> Result<ReadOutcome, StreamError> needs { http.Call } {
+    let url: str = Client.url(c, path)
+    let query: str = read_query(opts.clone())
+    let full: str = if query.len() > 0u64 { "${url}?${query}" } else { url }
+    let headers: Vec<(str, str)> = []
+    match opts.if_none_match {
+        .Some(tag) => headers.push(("If-None-Match", tag.clone())),
+        .None => {},
+    }
+    let req: http.ClientRequest = build_request(http.Method.Get, full, headers, [])
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status == 200u16 || resp.status == 204u16 || resp.status == 304u16 {
+        return .Ok(parse_read_outcome(move resp))
+    }
+    .Err(error_from_response(resp))
+}
+
+fn apply_sse_control(move outcome: ReadOutcome, sse_body: str) -> ReadOutcome {
+    let lines: Vec<str> = std.text.split(sse_body, "\n")
+    let in_control: bool = false
+    for i in 0..lines.len() {
+        let line: str = lines[i].clone()
+        if line == "event: control" {
+            in_control = true
+            continue
+        }
+        if in_control && std.text.starts_with(line.clone(), "data: ") {
+            let payload: str = line[6..].clone()
+            let parsed: Option<std.json.Value> = try { Option.Some<std.json.Value>(std.json.Value.parse(payload)?) } catch {
+                std.json.Bad { .. } => Option.None<std.json.Value>,
+            }
+            match parsed {
+                .Some(v) => {
+                    match v.get_view("streamNextOffset") {
+                        .Some(x) => match x {
+                            .Str { value } => outcome.next_offset = value.clone(),
+                            _ => {},
+                        },
+                        .None => {},
+                    }
+                    match v.get_view("upToDate") {
+                        .Some(x) => match x {
+                            .Bool { value } => outcome.up_to_date = value,
+                            _ => {},
+                        },
+                        .None => {},
+                    }
+                    match v.get_view("streamClosed") {
+                        .Some(x) => match x {
+                            .Bool { value } => outcome.closed = value,
+                            _ => {},
+                        },
+                        .None => {},
+                    }
+                    match v.get_view("streamCursor") {
+                        .Some(x) => match x {
+                            .Str { value } => outcome.cursor = .Some(value.clone()),
+                            _ => {},
+                        },
+                        .None => {},
+                    }
+                },
+                .None => {},
+            }
+            break
+        }
+    }
+    outcome
+}
+
+/// `GET` SSE read; returns the outcome, the raw SSE body, and whether data
+/// events are base64-encoded.
+pub fn Client.sse(c: Client, path: str, offset: Option<str>, cursor: Option<str>) -> Result<(ReadOutcome, str, bool), StreamError> needs { http.Call } {
+    let opts: ReadOptions = ReadOptions { offset: offset.clone(), live: .Sse, cursor: cursor.clone(), if_none_match: .None, timeout_ms: 0u64 }
+    let url: str = Client.url(c, path)
+    let query: str = read_query(opts)
+    let full: str = if query.len() > 0u64 { "${url}?${query}" } else { url }
+    let req: http.ClientRequest = build_request(http.Method.Get, full, [], [])
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status != 200u16 {
+        return .Err(error_from_response(resp))
+    }
+    let b64: bool = match resp.headers.get("stream-sse-data-encoding") {
+        .Some(v) => std.text.ascii_lower_str(std.text.trim(v)) == "base64",
+        .None => false,
+    }
+    let body_text: str = std.text.from_utf8_lossy(resp.body)
+    let raw_outcome: ReadOutcome = parse_read_outcome(move resp)
+    let outcome: ReadOutcome = apply_sse_control(move raw_outcome, body_text.clone())
+    .Ok((outcome, body_text, b64))
+}
+
+/// `DELETE` a stream.
+pub fn Client.delete(c: Client, path: str) -> Result<(), StreamError> needs { http.Call } {
+    let url: str = Client.url(c, path)
+    let req: http.ClientRequest = build_request(http.Method.Delete, url, [], [])
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status == 204u16 {
+        return .Ok(())
+    }
+    .Err(error_from_response(resp))
+}
+
+fn ds_url(c: Client, suffix: str) -> str {
+    Client.url(c, "__ds/${suffix}")
+}
+
+/// `PUT __ds/subscriptions/:id`; returns status (201/200) and response JSON.
+pub fn Client.put_subscription(c: Client, id: str, config_json: str) -> Result<(u16, str), StreamError> needs { http.Call } {
+    let url: str = ds_url(c, "subscriptions/${id}")
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    let req: http.ClientRequest = build_request(http.Method.Put, url, headers, std.bytes.of_str(config_json))
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status == 201u16 || resp.status == 200u16 {
+        return .Ok((resp.status, std.text.from_utf8_lossy(resp.body)))
+    }
+    .Err(error_from_response(resp))
+}
+
+pub fn Client.get_subscription(c: Client, id: str) -> Result<str, StreamError> needs { http.Call } {
+    let url: str = ds_url(c, "subscriptions/${id}")
+    let req: http.ClientRequest = build_request(http.Method.Get, url, [], [])
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status == 200u16 {
+        return .Ok(std.text.from_utf8_lossy(resp.body))
+    }
+    .Err(error_from_response(resp))
+}
+
+pub fn Client.delete_subscription(c: Client, id: str) -> Result<(), StreamError> needs { http.Call } {
+    let url: str = ds_url(c, "subscriptions/${id}")
+    let req: http.ClientRequest = build_request(http.Method.Delete, url, [], [])
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status == 204u16 {
+        return .Ok(())
+    }
+    .Err(error_from_response(resp))
+}
+
+pub fn Client.add_subscription_streams(c: Client, id: str, streams_json: str) -> Result<(), StreamError> needs { http.Call } {
+    let url: str = ds_url(c, "subscriptions/${id}/streams")
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    let req: http.ClientRequest = build_request(http.Method.Post, url, headers, std.bytes.of_str(streams_json))
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status == 204u16 {
+        return .Ok(())
+    }
+    .Err(error_from_response(resp))
+}
+
+pub fn Client.remove_subscription_stream(c: Client, id: str, stream_path: str) -> Result<(), StreamError> needs { http.Call } {
+    let url: str = ds_url(c, "subscriptions/${id}/streams/${stream_path}")
+    let req: http.ClientRequest = build_request(http.Method.Delete, url, [], [])
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status == 204u16 {
+        return .Ok(())
+    }
+    .Err(error_from_response(resp))
+}
+
+pub fn Client.jwks(c: Client) -> Result<str, StreamError> needs { http.Call } {
+    let url: str = ds_url(c, "jwks.json")
+    let req: http.ClientRequest = build_request(http.Method.Get, url, [], [])
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status == 200u16 {
+        return .Ok(std.text.from_utf8_lossy(resp.body))
+    }
+    .Err(error_from_response(resp))
+}
+
+pub fn Client.claim(c: Client, id: str, worker: str) -> Result<(u16, str), StreamError> needs { http.Call } {
+    let url: str = ds_url(c, "subscriptions/${id}/claim")
+    let body: str = "{\"worker\":\"${worker}\"}"
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
+    let req: http.ClientRequest = build_request(http.Method.Post, url, headers, std.bytes.of_str(body))
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status == 200u16 || resp.status == 409u16 {
+        return .Ok((resp.status, std.text.from_utf8_lossy(resp.body)))
+    }
+    .Err(error_from_response(resp))
+}
+
+pub fn Client.ack(c: Client, id: str, token: str, body_json: str) -> Result<(u16, str), StreamError> needs { http.Call } {
+    let url: str = ds_url(c, "subscriptions/${id}/ack")
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Authorization", "Bearer ${token}")]
+    let req: http.ClientRequest = build_request(http.Method.Post, url, headers, std.bytes.of_str(body_json))
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status == 200u16 || resp.status == 409u16 {
+        return .Ok((resp.status, std.text.from_utf8_lossy(resp.body)))
+    }
+    .Err(error_from_response(resp))
+}
+
+pub fn Client.callback(c: Client, id: str, token: str, body_json: str) -> Result<(u16, str), StreamError> needs { http.Call } {
+    let url: str = ds_url(c, "subscriptions/${id}/callback")
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Authorization", "Bearer ${token}")]
+    let req: http.ClientRequest = build_request(http.Method.Post, url, headers, std.bytes.of_str(body_json))
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status == 200u16 || resp.status == 409u16 {
+        return .Ok((resp.status, std.text.from_utf8_lossy(resp.body)))
+    }
+    .Err(error_from_response(resp))
+}
+
+pub fn Client.release(c: Client, id: str, token: str, body_json: str) -> Result<(u16, str), StreamError> needs { http.Call } {
+    let url: str = ds_url(c, "subscriptions/${id}/release")
+    let headers: Vec<(str, str)> = [("Content-Type", "application/json"), ("Authorization", "Bearer ${token}")]
+    let req: http.ClientRequest = build_request(http.Method.Post, url, headers, std.bytes.of_str(body_json))
+    let resp: http.ClientResponse = execute(req)?
+    if resp.status == 204u16 || resp.status == 409u16 {
+        return .Ok((resp.status, std.text.from_utf8_lossy(resp.body)))
+    }
+    .Err(error_from_response(resp))
+}

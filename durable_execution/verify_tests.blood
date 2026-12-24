@@ -1,0 +1,1881 @@
+//! pkg/verify models for durable_execution: an effect-fence model with a
+//! conformance SUT over the real `Engine`, a park/signal model with a SUT
+//! over the real `Engine`, an idempotent-effect replay model with a SUT over
+//! `run_effect`, planted-bug mutation gates (`verify.breaks`), honest
+//! survives, and property tests for backoff, park, cron, saga and join.
+
+namespace durable_execution
+
+// ── Effect fence model ───────────────────────────────────────────────────────
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum FencePhase {
+    Absent
+    Running
+    Parked
+    Cancelled
+    Settled
+    Failed
+    Unknown
+}
+
+fn fence_terminal(p: FencePhase) -> bool {
+    p is .Cancelled | .Settled | .Failed
+}
+
+fn fence_live(p: FencePhase) -> bool {
+    p is .Running | .Parked
+}
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct FenceState {
+    pub phase: FencePhase
+    pub generation: u8
+    pub attempts: u8
+    pub lease_live: bool
+    pub owner: u8
+    pub last_phase_before: FencePhase
+    pub last_gen_before: u8
+    pub last_attempts_before: u8
+    pub last_stale: bool
+    pub last_terminal: bool
+    pub last_lease_refused: bool
+    pub last_claim_bumped: bool
+    pub last_heartbeat_ok: bool
+    pub last_heartbeat_gen_before: u8
+    pub last_attempt_exhausted: bool
+    pub last_expire_ok: bool
+    pub last_reconcile_ok: bool
+    pub last_reconcile_to: u8
+    pub last_cancel_ok: bool
+}
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum FenceAct {
+    Start
+    Claim { owner: u8, expected_gen: u8, live: bool }
+    Attempt { gen: u8 }
+    Settle { gen: u8, to: u8 }
+    Heartbeat { gen: u8, owner: u8, live: bool }
+    ExpireLease { expired: bool }
+    MarkUnknown
+    Reconcile { gen: u8, to: u8 }
+    Cancel
+}
+
+@derive(std.Eq, Copy)
+pub enum FenceBug {
+    None
+    AllowTerminalMutation
+    SkipStaleFence
+    SkipLeaseFence
+    HeartbeatMovesFence
+    SkipExhaustion
+    ExpireStaysRunning
+    ReconcileWrongOutcome
+    CancelNotTerminal
+}
+
+@derive(Copy)
+pub struct FenceSpec {
+    pub bug: FenceBug
+}
+
+fn fence_clear(s: FenceState) -> FenceState {
+    FenceState {
+        last_phase_before: s.phase,
+        last_gen_before: s.generation,
+        last_attempts_before: s.attempts,
+        last_stale: false,
+        last_terminal: false,
+        last_lease_refused: false,
+        last_claim_bumped: false,
+        last_heartbeat_ok: false,
+        last_heartbeat_gen_before: s.generation,
+        last_attempt_exhausted: false,
+        last_expire_ok: false,
+        last_reconcile_ok: false,
+        last_reconcile_to: 0u8,
+        last_cancel_ok: false,
+        ..s
+    }
+}
+
+impl verify.Model<FenceState, FenceAct> for FenceSpec {
+    fn init(_m: Self, mut out: Vec<FenceState>) {
+        out.push(FenceState {
+            phase: FencePhase.Absent,
+            generation: 0u8,
+            attempts: 0u8,
+            lease_live: false,
+            owner: 0u8,
+            last_phase_before: FencePhase.Absent,
+            last_gen_before: 0u8,
+            last_attempts_before: 0u8,
+            last_stale: false,
+            last_terminal: false,
+            last_lease_refused: false,
+            last_claim_bumped: false,
+            last_heartbeat_ok: false,
+            last_heartbeat_gen_before: 0u8,
+            last_attempt_exhausted: false,
+            last_expire_ok: false,
+            last_reconcile_ok: false,
+            last_reconcile_to: 0u8,
+            last_cancel_ok: false,
+        })
+    }
+
+    fn actions(_m: Self, s: FenceState, mut out: Vec<FenceAct>) {
+        if s.phase is .Absent {
+            out.push(FenceAct.Start)
+            return
+        }
+        out.push(FenceAct.Start)
+        out.push(FenceAct.Cancel)
+        if fence_terminal(s.phase) {
+            out.push(FenceAct.Claim { owner: 1u8, expected_gen: s.generation, live: true })
+            if s.attempts < 4u8 {
+                out.push(FenceAct.Attempt { gen: s.generation })
+            }
+            out.push(FenceAct.Settle { gen: s.generation, to: 0u8 })
+            out.push(FenceAct.Heartbeat { gen: s.generation, owner: s.owner, live: true })
+            out.push(FenceAct.MarkUnknown)
+            return
+        }
+        if fence_live(s.phase) && s.generation < 3u8 {
+            for owner in 0u8..2u8 {
+                for live in [true, false] {
+                    out.push(FenceAct.Claim { owner, expected_gen: s.generation, live })
+                    if s.generation > 0u8 {
+                        out.push(FenceAct.Claim { owner, expected_gen: s.generation - 1u8, live })
+                    }
+                }
+            }
+        }
+        if s.attempts < 4u8 {
+            out.push(FenceAct.Attempt { gen: s.generation })
+            if s.generation > 0u8 {
+                out.push(FenceAct.Attempt { gen: s.generation - 1u8 })
+            }
+        }
+        for to in 0u8..2u8 {
+            out.push(FenceAct.Settle { gen: s.generation, to })
+            if s.generation > 0u8 {
+                out.push(FenceAct.Settle { gen: s.generation - 1u8, to })
+            }
+        }
+        if fence_live(s.phase) {
+            for owner in 0u8..2u8 {
+                for live in [true, false] {
+                    out.push(FenceAct.Heartbeat { gen: s.generation, owner, live })
+                    if s.generation > 0u8 {
+                        out.push(FenceAct.Heartbeat { gen: s.generation - 1u8, owner, live })
+                    }
+                }
+            }
+            out.push(FenceAct.ExpireLease { expired: true })
+            out.push(FenceAct.ExpireLease { expired: false })
+        }
+        if fence_live(s.phase) || s.phase is .Unknown {
+            out.push(FenceAct.MarkUnknown)
+        }
+        if s.phase is .Unknown {
+            for to in 0u8..2u8 {
+                out.push(FenceAct.Reconcile { gen: s.generation, to })
+                if s.generation > 0u8 {
+                    out.push(FenceAct.Reconcile { gen: s.generation - 1u8, to })
+                }
+            }
+        }
+    }
+
+    fn step(m: Self, s: FenceState, a: FenceAct) -> Option<FenceState> {
+        let n: FenceState = fence_clear(s)
+        match a {
+            FenceAct.Start => {
+                if s.phase is .Absent {
+                    n.phase = .Running
+                    n.generation = 1u8
+                    n.attempts = 0u8
+                    n.lease_live = false
+                    n.owner = 0u8
+                }
+            },
+            FenceAct.Claim { owner, expected_gen, live } => {
+                if fence_terminal(s.phase) {
+                    n.last_terminal = true
+                    if m.bug is .AllowTerminalMutation {
+                        n.generation = s.generation + 1u8
+                        n.owner = owner
+                        n.lease_live = live
+                        n.last_claim_bumped = true
+                    }
+                } else if expected_gen != s.generation {
+                    n.last_stale = true
+                    if m.bug is .SkipStaleFence {
+                        n.generation = s.generation + 1u8
+                        n.owner = owner
+                        n.lease_live = live
+                        n.last_claim_bumped = true
+                    }
+                } else if s.lease_live && owner != s.owner {
+                    n.last_lease_refused = true
+                    if m.bug is .SkipLeaseFence {
+                        n.generation = s.generation + 1u8
+                        n.owner = owner
+                        n.lease_live = live
+                        n.last_claim_bumped = true
+                    }
+                } else {
+                    n.generation = s.generation + 1u8
+                    n.owner = owner
+                    n.lease_live = live
+                    n.last_claim_bumped = true
+                }
+            },
+            FenceAct.Attempt { gen } => {
+                if fence_terminal(s.phase) {
+                    n.last_terminal = true
+                    if m.bug is .AllowTerminalMutation {
+                        n.attempts = s.attempts + 1u8
+                    }
+                } else if gen != s.generation {
+                    n.last_stale = true
+                    if m.bug is .SkipStaleFence {
+                        n.attempts = s.attempts + 1u8
+                    }
+                } else {
+                    n.attempts = s.attempts + 1u8
+                    if n.attempts > 2u8 {
+                        n.last_attempt_exhausted = true
+                        if !(m.bug is .SkipExhaustion) {
+                            n.phase = .Failed
+                            n.lease_live = false
+                        }
+                    }
+                }
+            },
+            FenceAct.Settle { gen, to } => {
+                let target: FencePhase = if to == 0u8 { .Settled } else { .Failed }
+                if fence_terminal(s.phase) {
+                    n.last_terminal = true
+                    if m.bug is .AllowTerminalMutation {
+                        n.phase = target
+                    }
+                } else if gen != s.generation {
+                    n.last_stale = true
+                    if m.bug is .SkipStaleFence {
+                        n.phase = target
+                        n.lease_live = false
+                    }
+                } else if s.phase is .Unknown {
+                    n.phase = s.phase
+                } else {
+                    n.phase = target
+                    n.lease_live = false
+                }
+            },
+            FenceAct.Heartbeat { gen, owner, live } => {
+                if !live {
+                    n.lease_live = false
+                }
+                if fence_terminal(s.phase) {
+                    n.last_terminal = true
+                    if m.bug is .AllowTerminalMutation {
+                        n.last_heartbeat_ok = true
+                        n.generation = s.generation + 1u8
+                    }
+                } else if gen != s.generation {
+                    n.last_stale = true
+                    if m.bug is .SkipStaleFence {
+                        n.last_heartbeat_ok = true
+                        n.generation = s.generation + 1u8
+                    }
+                } else if !fence_live(s.phase) || owner != s.owner || !s.lease_live || !live {
+                    n.last_lease_refused = true
+                    if m.bug is .SkipLeaseFence {
+                        n.last_heartbeat_ok = true
+                        n.lease_live = live
+                    }
+                } else {
+                    n.last_heartbeat_ok = true
+                    n.last_heartbeat_gen_before = s.generation
+                    n.lease_live = true
+                    if m.bug is .HeartbeatMovesFence {
+                        n.generation = s.generation + 1u8
+                    }
+                }
+            },
+            FenceAct.ExpireLease { expired } => {
+                if fence_live(s.phase) && (expired || !s.lease_live) {
+                    n.last_expire_ok = true
+                    n.lease_live = false
+                    if !(m.bug is .ExpireStaysRunning) {
+                        n.phase = .Unknown
+                    }
+                }
+            },
+            FenceAct.MarkUnknown => {
+                if fence_terminal(s.phase) {
+                    n.last_terminal = true
+                    if m.bug is .AllowTerminalMutation {
+                        n.phase = .Unknown
+                    }
+                } else {
+                    n.phase = .Unknown
+                    n.lease_live = false
+                }
+            },
+            FenceAct.Reconcile { gen, to } => {
+                let target: FencePhase = if to == 0u8 { .Settled } else { .Failed }
+                if gen != s.generation {
+                    n.last_stale = true
+                    if m.bug is .SkipStaleFence && s.phase is .Unknown {
+                        n.phase = target
+                        n.last_reconcile_ok = true
+                        n.last_reconcile_to = to
+                    }
+                } else if s.phase is .Unknown {
+                    n.last_reconcile_ok = true
+                    n.last_reconcile_to = to
+                    if m.bug is .ReconcileWrongOutcome {
+                        n.phase = if to == 0u8 { .Failed } else { .Settled }
+                    } else {
+                        n.phase = target
+                    }
+                }
+            },
+            FenceAct.Cancel => {
+                if s.phase is .Settled | .Failed {
+                    n.last_terminal = true
+                    if m.bug is .AllowTerminalMutation {
+                        n.phase = .Cancelled
+                        n.last_cancel_ok = true
+                    }
+                } else if s.phase is .Cancelled {
+                    n.phase = s.phase
+                } else {
+                    n.last_cancel_ok = true
+                    n.lease_live = false
+                    if m.bug is .CancelNotTerminal {
+                        n.phase = .Running
+                    } else {
+                        n.phase = .Cancelled
+                    }
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: FenceState, mut broken: Vec<verify.FailureId>) {
+        if fence_terminal(s.last_phase_before) && s.phase != s.last_phase_before {
+            broken.push(verify.FailureId.invariant("terminal", verify.FailureKind.Custom("terminal_immutable")))
+        }
+        if s.last_terminal && (s.generation != s.last_gen_before || s.phase != s.last_phase_before || s.attempts != s.last_attempts_before) {
+            broken.push(verify.FailureId.invariant("terminal", verify.FailureKind.Custom("terminal_refused")))
+        }
+        if s.generation < s.last_gen_before {
+            broken.push(verify.FailureId.invariant("generation", verify.FailureKind.Custom("generation_monotonic")))
+        }
+        if s.last_claim_bumped && s.generation != s.last_gen_before + 1u8 {
+            broken.push(verify.FailureId.invariant("claim", verify.FailureKind.Custom("claim_bumps")))
+        }
+        if s.last_stale && (s.generation != s.last_gen_before || s.phase != s.last_phase_before || s.attempts != s.last_attempts_before) {
+            broken.push(verify.FailureId.invariant("stale", verify.FailureKind.Custom("stale_refused")))
+        }
+        if s.last_lease_refused && (s.generation != s.last_gen_before || s.phase != s.last_phase_before || s.last_heartbeat_ok) {
+            broken.push(verify.FailureId.invariant("lease", verify.FailureKind.Custom("lease_fence")))
+        }
+        if s.last_heartbeat_ok && s.generation != s.last_heartbeat_gen_before {
+            broken.push(verify.FailureId.invariant("heartbeat", verify.FailureKind.Custom("heartbeat_fence")))
+        }
+        if s.last_attempt_exhausted && !(s.phase is .Failed) {
+            broken.push(verify.FailureId.invariant("exhaustion", verify.FailureKind.Custom("exhaustion")))
+        }
+        if s.last_expire_ok && !(s.phase is .Unknown) {
+            broken.push(verify.FailureId.invariant("expire", verify.FailureKind.Custom("expire_unknown")))
+        }
+        if s.last_reconcile_ok {
+            let right: bool = if s.last_reconcile_to == 0u8 { s.phase is .Settled } else { s.phase is .Failed }
+            if !right {
+                broken.push(verify.FailureId.invariant("reconcile", verify.FailureKind.Custom("reconcile_outcome")))
+            }
+        }
+        if s.last_cancel_ok && !(s.phase is .Cancelled) {
+            broken.push(verify.FailureId.invariant("cancel", verify.FailureKind.Custom("cancel_terminal")))
+        }
+    }
+}
+
+impl verify.Named<FenceAct> for FenceSpec {
+    fn action_name(_m: Self, a: FenceAct) -> str {
+        match a {
+            FenceAct.Start => "start",
+            FenceAct.Claim { owner, expected_gen, live } => "claim(${owner},${expected_gen},${live})",
+            FenceAct.Attempt { gen } => "attempt(${gen})",
+            FenceAct.Settle { gen, to } => "settle(${gen},${to})",
+            FenceAct.Heartbeat { gen, owner, live } => "heartbeat(${gen},${owner},${live})",
+            FenceAct.ExpireLease { expired } => "expire(${expired})",
+            FenceAct.MarkUnknown => "mark_unknown",
+            FenceAct.Reconcile { gen, to } => "reconcile(${gen},${to})",
+            FenceAct.Cancel => "cancel",
+        }
+    }
+}
+
+/// Conformance SUT over the real `Engine`.
+pub struct FenceSut {
+    pub engine: Engine
+    pub key: str
+    pub now_ms: u64
+    pub generation: u64
+    pub attempts: u64
+    pub owner: u8
+    pub lease_live: bool
+    pub last_phase_before: FencePhase
+    pub last_gen_before: u8
+    pub last_attempts_before: u8
+    pub last_stale: bool
+    pub last_terminal: bool
+    pub last_lease_refused: bool
+    pub last_claim_bumped: bool
+    pub last_heartbeat_ok: bool
+    pub last_heartbeat_gen_before: u8
+    pub last_attempt_exhausted: bool
+    pub last_expire_ok: bool
+    pub last_reconcile_ok: bool
+    pub last_reconcile_to: u8
+    pub last_cancel_ok: bool
+}
+
+pub fn FenceSut.fresh() -> FenceSut {
+    FenceSut {
+        engine: Engine.new_memory(),
+        key: "fence-run",
+        now_ms: 1000u64,
+        generation: 0u64,
+        attempts: 0u64,
+        owner: 0u8,
+        lease_live: false,
+        last_phase_before: FencePhase.Absent,
+        last_gen_before: 0u8,
+        last_attempts_before: 0u8,
+        last_stale: false,
+        last_terminal: false,
+        last_lease_refused: false,
+        last_claim_bumped: false,
+        last_heartbeat_ok: false,
+        last_heartbeat_gen_before: 0u8,
+        last_attempt_exhausted: false,
+        last_expire_ok: false,
+        last_reconcile_ok: false,
+        last_reconcile_to: 0u8,
+        last_cancel_ok: false,
+    }
+}
+
+fn fence_phase_of_engine(sut: FenceSut) -> FencePhase needs { std.sys.Fs } {
+    match Engine.query(sut.engine, sut.key.clone()) {
+        .Ok(st) => match st.phase {
+            .Running => .Running,
+            .Parked => .Parked,
+            .Cancelled => .Cancelled,
+            .Settled => .Settled,
+            .Failed => .Failed,
+            .Unknown => .Unknown,
+        },
+        .Err(_) => .Absent,
+    }
+}
+
+fn fence_observe(sut: FenceSut) -> FenceState needs { std.sys.Fs } {
+    let phase: FencePhase = fence_phase_of_engine(sut)
+    let gen: u8 = match Engine.query(sut.engine, sut.key.clone()) {
+        .Ok(st) => if st.generation > 255u64 { 255u8 } else { st.generation.to_u8() },
+        .Err(_) => 0u8,
+    }
+    let att: u8 = match Journal.get_row(sut.engine.journal, sut.key.clone()) {
+        .Some(row) => if row.attempts > 255u64 { 255u8 } else { row.attempts.to_u8() },
+        .None => 0u8,
+    }
+    let lease_live: bool = match Journal.get_row(sut.engine.journal, sut.key.clone()) {
+        .Some(row) => {
+            match row.lease_deadline {
+                .Some(d) => d > sut.now_ms.to_i64() && fence_live(phase),
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+    let owner: u8 = match Journal.get_row(sut.engine.journal, sut.key.clone()) {
+        .Some(row) => {
+            match row.owner {
+                .Some(o) => if o == "worker" { 1u8 } else { 0u8 },
+                .None => 0u8,
+            }
+        },
+        .None => 0u8,
+    }
+    FenceState {
+        phase,
+        generation: gen,
+        attempts: att,
+        lease_live,
+        owner,
+        last_phase_before: sut.last_phase_before,
+        last_gen_before: sut.last_gen_before,
+        last_attempts_before: sut.last_attempts_before,
+        last_stale: sut.last_stale,
+        last_terminal: sut.last_terminal,
+        last_lease_refused: sut.last_lease_refused,
+        last_claim_bumped: sut.last_claim_bumped,
+        last_heartbeat_ok: sut.last_heartbeat_ok,
+        last_heartbeat_gen_before: sut.last_heartbeat_gen_before,
+        last_attempt_exhausted: sut.last_attempt_exhausted,
+        last_expire_ok: sut.last_expire_ok,
+        last_reconcile_ok: sut.last_reconcile_ok,
+        last_reconcile_to: sut.last_reconcile_to,
+        last_cancel_ok: sut.last_cancel_ok,
+    }
+}
+
+fn fence_sut_clear(mut sut: FenceSut) {
+    sut.last_stale = false
+    sut.last_terminal = false
+    sut.last_lease_refused = false
+    sut.last_claim_bumped = false
+    sut.last_heartbeat_ok = false
+    sut.last_attempt_exhausted = false
+    sut.last_expire_ok = false
+    sut.last_reconcile_ok = false
+    sut.last_reconcile_to = 0u8
+    sut.last_cancel_ok = false
+}
+
+fn owner_str(owner: u8) -> str {
+    if owner == 1u8 { "worker" } else { "engine" }
+}
+
+fn apply_fence(mut sut: FenceSut, a: FenceAct) -> () needs { std.sys.Fs } fails { verify.Refused } {
+    let before: FenceState = fence_observe(sut)
+    sut.last_phase_before = before.phase
+    sut.last_gen_before = before.generation
+    sut.last_attempts_before = before.attempts
+    sut.last_heartbeat_gen_before = before.generation
+    fence_sut_clear(mut sut)
+    let now: i64 = sut.now_ms.to_i64()
+    match a {
+        FenceAct.Start => {
+            let sopts: StartOptions = StartOptions { max_attempts: 2u64, lease_ms: 0u64, owner: "engine" }
+            match Engine.start_with(mut sut.engine, sut.key.clone(), sut.now_ms, sopts) {
+                .Ok(.Started { generation }) => {
+                    sut.generation = generation
+                    sut.attempts = 0u64
+                    sut.owner = 0u8
+                    sut.lease_live = false
+                },
+                .Ok(.Already { .. }) => {},
+                .Err(_) => fail verify.Refused {},
+            }
+        },
+        FenceAct.Claim { owner, expected_gen, live } => {
+            let deadline: i64 = if live { now + 1000i64 } else { now - 1i64 }
+            match Engine.claim_checked(mut sut.engine, sut.key.clone(), owner_str(owner), deadline, now, expected_gen.to_u64()) {
+                .Ok(.Claimed { row }) => {
+                    sut.generation = row.generation
+                    sut.owner = owner
+                    sut.lease_live = live
+                    sut.last_claim_bumped = true
+                },
+                .Ok(.Rejected { rejection }) => {
+                    match rejection {
+                        .StaleGeneration { .. } => sut.last_stale = true,
+                        .LeaseLive { .. } => sut.last_lease_refused = true,
+                        .Terminal { .. } => sut.last_terminal = true,
+                        .NotFound => fail verify.Refused {},
+                    }
+                },
+                .Err(_) => fail verify.Refused {},
+            }
+        },
+        FenceAct.Attempt { gen } => {
+            match Engine.attempt(mut sut.engine, sut.key.clone(), gen.to_u64()) {
+                .Ok(.Some(row)) => {
+                    sut.attempts = row.attempts
+                    if row.state is .Failed {
+                        sut.last_attempt_exhausted = true
+                        sut.lease_live = false
+                    }
+                },
+                .Ok(.None) => {
+                    if fence_terminal(before.phase) {
+                        sut.last_terminal = true
+                    } else {
+                        sut.last_stale = true
+                    }
+                },
+                .Err(_) => fail verify.Refused {},
+            }
+        },
+        FenceAct.Settle { gen, to } => {
+            let target: EffectState = if to == 0u8 { .Settled } else { .Failed }
+            match Engine.settle_checked(mut sut.engine, sut.key.clone(), gen.to_u64(), target) {
+                .Ok(.Settled { .. }) => {
+                    sut.lease_live = false
+                },
+                .Ok(.Rejected { rejection }) => {
+                    match rejection {
+                        .Terminal { .. } => sut.last_terminal = true,
+                        .StaleGeneration { .. } => sut.last_stale = true,
+                        .IllegalTransition { .. } => {},
+                        .NotFound => fail verify.Refused {},
+                    }
+                },
+                .Err(_) => fail verify.Refused {},
+            }
+        },
+        FenceAct.Heartbeat { gen, owner, live } => {
+            if !live {
+                sut.now_ms = sut.now_ms + 5000u64
+            }
+            let hb_now: i64 = sut.now_ms.to_i64()
+            match Engine.heartbeat(mut sut.engine, sut.key.clone(), gen.to_u64(), owner_str(owner), 1000u64, hb_now) {
+                .Ok(.Renewed { .. }) => {
+                    sut.last_heartbeat_ok = true
+                    sut.last_heartbeat_gen_before = before.generation
+                    sut.lease_live = true
+                },
+                .Ok(.Cancelled) => {
+                    sut.last_terminal = true
+                },
+                .Ok(.Rejected { rejection }) => {
+                    match rejection {
+                        .Terminal { .. } => sut.last_terminal = true,
+                        .StaleGeneration { .. } => sut.last_stale = true,
+                        .NotRunning { .. } | .NotOwner { .. } | .LeaseExpired { .. } => sut.last_lease_refused = true,
+                        .NotFound => fail verify.Refused {},
+                    }
+                },
+                .Err(_) => fail verify.Refused {},
+            }
+        },
+        FenceAct.ExpireLease { expired } => {
+            if expired {
+                sut.now_ms = sut.now_ms + 5000u64
+            }
+            match Engine.expire_lease(mut sut.engine, sut.key.clone(), sut.now_ms) {
+                .Ok(.Some(_)) => {
+                    sut.last_expire_ok = true
+                    sut.lease_live = false
+                },
+                .Ok(.None) => {},
+                .Err(_) => fail verify.Refused {},
+            }
+        },
+        FenceAct.MarkUnknown => {
+            match Engine.mark_unknown(mut sut.engine, sut.key.clone()) {
+                .Ok(_) => {
+                    sut.lease_live = false
+                },
+                .Err(err) => {
+                    if err.code == "terminal" {
+                        sut.last_terminal = true
+                    } else {
+                        fail verify.Refused {}
+                    }
+                },
+            }
+        },
+        FenceAct.Reconcile { gen, to } => {
+            let target: EffectState = if to == 0u8 { .Settled } else { .Failed }
+            match Engine.reconcile(mut sut.engine, sut.key.clone(), gen.to_u64(), target) {
+                .Ok(.Some(_)) => {
+                    sut.last_reconcile_ok = true
+                    sut.last_reconcile_to = to
+                    sut.lease_live = false
+                },
+                .Ok(.None) => {
+                    if gen != before.generation {
+                        sut.last_stale = true
+                    }
+                },
+                .Err(_) => fail verify.Refused {},
+            }
+        },
+        FenceAct.Cancel => {
+            match Engine.cancel(mut sut.engine, sut.key.clone(), sut.now_ms) {
+                .Ok(_) => {
+                    if !(before.phase is .Cancelled) {
+                        sut.last_cancel_ok = true
+                    }
+                    sut.lease_live = false
+                },
+                .Err(err) => {
+                    if err.code == "terminal" {
+                        sut.last_terminal = true
+                    } else {
+                        fail verify.Refused {}
+                    }
+                },
+            }
+        },
+    }
+}
+
+impl verify.Sut<FenceState, FenceAct> for FenceSut {
+    fn reset(mut sut: Self) {
+        sut.engine = Engine.new_memory()
+        sut.now_ms = 1000u64
+        sut.generation = 0u64
+        sut.attempts = 0u64
+        sut.owner = 0u8
+        sut.lease_live = false
+        sut.last_phase_before = FencePhase.Absent
+        sut.last_gen_before = 0u8
+        sut.last_attempts_before = 0u8
+        sut.last_heartbeat_gen_before = 0u8
+        fence_sut_clear(mut sut)
+    }
+
+    fn apply(mut sut: Self, a: FenceAct) fails { verify.Refused } {
+        provide { std.sys.MemFs } {
+            apply_fence(mut sut, a)?
+        }
+    }
+
+    fn observe(sut: Self) -> FenceState {
+        provide { std.sys.MemFs } {
+            fence_observe(sut)
+        }
+    }
+}
+
+// ── Park and signal model ────────────────────────────────────────────────────
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum ParkPhase {
+    Absent
+    Running
+    Parked
+    Cancelled
+    Settled
+    Failed
+    Unknown
+}
+
+fn park_terminal(p: ParkPhase) -> bool {
+    p is .Cancelled | .Settled | .Failed
+}
+
+fn park_live(p: ParkPhase) -> bool {
+    p is .Running | .Parked
+}
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct ParkState {
+    pub phase: ParkPhase
+    pub park_generation: u8
+    pub until_ms: u8
+    pub pending: u8
+    pub latched: u8
+    pub last_phase_before: ParkPhase
+    pub last_park_gen_before: u8
+    pub last_until_before: u8
+    pub last_pending_before: u8
+    pub last_latched_before: u8
+    pub last_woken: bool
+    pub last_not_parked: bool
+    pub last_park_wait: bool
+    pub last_resume_now: bool
+    pub last_refused: bool
+    pub last_signal_latched: bool
+    pub last_signal_woke: bool
+    pub last_duplicate: bool
+    pub last_take_called: bool
+    pub last_taken: u8
+    pub last_cancel_ok: bool
+    pub last_settle_ok: bool
+}
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum ParkAct {
+    Start
+    Park { until: u8, now: u8, max_wait_secs: u8 }
+    Wake { now: u8 }
+    Signal { id: u8, now: u8 }
+    TakeSignals
+    Cancel
+    Settle
+}
+
+@derive(std.Eq, Copy)
+pub enum ParkBug {
+    None
+    ParkOnTerminal
+    WakeNotParked
+    ParkGenAlwaysBumps
+    SignalNoWake
+    SignalNoDedupe
+    CancelKeepsSignals
+    TakeKeepsPending
+}
+
+@derive(Copy)
+pub struct ParkSpec {
+    pub bug: ParkBug
+}
+
+fn park_clear(s: ParkState) -> ParkState {
+    ParkState {
+        last_phase_before: s.phase,
+        last_park_gen_before: s.park_generation,
+        last_until_before: s.until_ms,
+        last_pending_before: s.pending,
+        last_latched_before: s.latched,
+        last_woken: false,
+        last_not_parked: false,
+        last_park_wait: false,
+        last_resume_now: false,
+        last_refused: false,
+        last_signal_latched: false,
+        last_signal_woke: false,
+        last_duplicate: false,
+        last_take_called: false,
+        last_taken: 0u8,
+        last_cancel_ok: false,
+        last_settle_ok: false,
+        ..s
+    }
+}
+
+impl verify.Model<ParkState, ParkAct> for ParkSpec {
+    fn init(_m: Self, mut out: Vec<ParkState>) {
+        out.push(ParkState {
+            phase: ParkPhase.Absent,
+            park_generation: 0u8,
+            until_ms: 0u8,
+            pending: 0u8,
+            latched: 0u8,
+            last_phase_before: ParkPhase.Absent,
+            last_park_gen_before: 0u8,
+            last_until_before: 0u8,
+            last_pending_before: 0u8,
+            last_latched_before: 0u8,
+            last_woken: false,
+            last_not_parked: false,
+            last_park_wait: false,
+            last_resume_now: false,
+            last_refused: false,
+            last_signal_latched: false,
+            last_signal_woke: false,
+            last_duplicate: false,
+            last_take_called: false,
+            last_taken: 0u8,
+            last_cancel_ok: false,
+            last_settle_ok: false,
+        })
+    }
+
+    fn actions(_m: Self, s: ParkState, mut out: Vec<ParkAct>) {
+        if s.phase is .Absent {
+            out.push(ParkAct.Start)
+            return
+        }
+        out.push(ParkAct.Start)
+        out.push(ParkAct.Cancel)
+        out.push(ParkAct.TakeSignals)
+        if s.pending < 4u8 {
+            for id in 0u8..2u8 {
+                out.push(ParkAct.Signal { id, now: 0u8 })
+                out.push(ParkAct.Signal { id, now: 200u8 })
+            }
+        }
+        if park_live(s.phase) && s.park_generation < 3u8 {
+            for until in [0u8, 200u8] {
+                for now in [0u8, 100u8] {
+                    out.push(ParkAct.Park { until, now, max_wait_secs: 60u8 })
+                }
+            }
+            out.push(ParkAct.Park { until: 200u8, now: 0u8, max_wait_secs: 100u8 })
+            out.push(ParkAct.Wake { now: 0u8 })
+            out.push(ParkAct.Wake { now: 200u8 })
+            out.push(ParkAct.Settle)
+        } else if park_terminal(s.phase) {
+            if s.park_generation < 3u8 {
+                out.push(ParkAct.Park { until: 200u8, now: 0u8, max_wait_secs: 60u8 })
+            }
+            out.push(ParkAct.Wake { now: 0u8 })
+            out.push(ParkAct.Settle)
+        } else {
+            if s.park_generation < 3u8 {
+                out.push(ParkAct.Park { until: 200u8, now: 0u8, max_wait_secs: 60u8 })
+            }
+            out.push(ParkAct.Wake { now: 0u8 })
+        }
+    }
+
+    fn step(m: Self, s: ParkState, a: ParkAct) -> Option<ParkState> {
+        let n: ParkState = park_clear(s)
+        match a {
+            ParkAct.Start => {
+                if s.phase is .Absent {
+                    n.phase = .Running
+                }
+            },
+            ParkAct.Park { until, now, max_wait_secs } => {
+                if park_terminal(s.phase) || s.phase is .Unknown {
+                    n.last_refused = true
+                    if m.bug is .ParkOnTerminal && park_terminal(s.phase) {
+                        n.phase = .Parked
+                        n.until_ms = until
+                        n.park_generation = s.park_generation + 1u8
+                        n.last_park_wait = true
+                    }
+                } else {
+                    let decision: ParkOutcome = plan_park(until.to_u64(), max_wait_secs.to_u64(), now.to_u64(), .None)
+                    match decision {
+                        .RefusedOverCeiling { .. } => {
+                            n.last_refused = true
+                        },
+                        .ResumeNow { .. } => {
+                            n.phase = .Running
+                            n.until_ms = 0u8
+                            n.park_generation = 0u8
+                            n.last_resume_now = true
+                        },
+                        .Wait { .. } => {
+                            let same: bool = s.phase is .Parked && s.until_ms == until
+                            n.phase = .Parked
+                            n.until_ms = until
+                            n.last_park_wait = true
+                            if same && !(m.bug is .ParkGenAlwaysBumps) {
+                                n.park_generation = s.park_generation
+                            } else {
+                                n.park_generation = s.park_generation + 1u8
+                            }
+                        },
+                    }
+                }
+            },
+            ParkAct.Wake { now } => {
+                let _ = now
+                if s.phase is .Parked {
+                    n.phase = .Running
+                    n.until_ms = 0u8
+                    n.park_generation = 0u8
+                    n.last_woken = true
+                } else if park_live(s.phase) {
+                    n.last_not_parked = true
+                    if m.bug is .WakeNotParked {
+                        n.phase = .Parked
+                    }
+                } else {
+                    n.last_refused = true
+                }
+            },
+            ParkAct.Signal { id, now } => {
+                let _ = now
+                if !park_live(s.phase) {
+                    n.last_refused = true
+                } else {
+                    let bit: u8 = 1u8 << id
+                    if s.latched & bit != 0u8 {
+                        n.last_duplicate = true
+                        if m.bug is .SignalNoDedupe {
+                            n.pending = s.pending + 1u8
+                        }
+                    } else {
+                        n.latched = s.latched | bit
+                        n.pending = s.pending + 1u8
+                        n.last_signal_latched = true
+                        if s.phase is .Parked {
+                            n.last_signal_woke = true
+                            if !(m.bug is .SignalNoWake) {
+                                n.phase = .Running
+                                n.until_ms = 0u8
+                                n.park_generation = 0u8
+                            }
+                        }
+                    }
+                }
+            },
+            ParkAct.TakeSignals => {
+                n.last_take_called = true
+                n.last_taken = s.pending
+                if !(m.bug is .TakeKeepsPending) {
+                    n.pending = 0u8
+                }
+            },
+            ParkAct.Cancel => {
+                if s.phase is .Settled | .Failed {
+                    n.last_refused = true
+                } else if s.phase is .Cancelled {
+                    n.phase = s.phase
+                } else {
+                    n.phase = .Cancelled
+                    n.until_ms = 0u8
+                    n.park_generation = 0u8
+                    n.last_cancel_ok = true
+                    if !(m.bug is .CancelKeepsSignals) {
+                        n.pending = 0u8
+                    }
+                }
+            },
+            ParkAct.Settle => {
+                if park_live(s.phase) {
+                    n.phase = .Settled
+                    n.until_ms = 0u8
+                    n.park_generation = 0u8
+                    n.pending = 0u8
+                    n.last_settle_ok = true
+                } else {
+                    n.last_refused = true
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: ParkState, mut broken: Vec<verify.FailureId>) {
+        if park_terminal(s.last_phase_before) && s.phase != s.last_phase_before {
+            broken.push(verify.FailureId.invariant("terminal", verify.FailureKind.Custom("terminal_immutable")))
+        }
+        if s.last_woken && !(s.phase is .Running) {
+            broken.push(verify.FailureId.invariant("wake", verify.FailureKind.Custom("wake_resumes")))
+        }
+        if s.last_not_parked && (s.phase != s.last_phase_before || s.until_ms != s.last_until_before) {
+            broken.push(verify.FailureId.invariant("wake", verify.FailureKind.Custom("not_parked_unchanged")))
+        }
+        if s.last_park_wait && !(s.phase is .Parked) {
+            broken.push(verify.FailureId.invariant("park", verify.FailureKind.Custom("park_wait")))
+        }
+        if s.last_park_wait {
+            let same: bool = s.last_phase_before is .Parked && s.last_until_before == s.until_ms
+            let want: u8 = if same { s.last_park_gen_before } else { s.last_park_gen_before + 1u8 }
+            if s.park_generation != want {
+                broken.push(verify.FailureId.invariant("park", verify.FailureKind.Custom("park_generation")))
+            }
+        }
+        if s.last_resume_now && !(s.phase is .Running) {
+            broken.push(verify.FailureId.invariant("park", verify.FailureKind.Custom("resume_now")))
+        }
+        if s.last_refused && (s.phase != s.last_phase_before || s.pending != s.last_pending_before || s.park_generation != s.last_park_gen_before) {
+            broken.push(verify.FailureId.invariant("refuse", verify.FailureKind.Custom("refused_unchanged")))
+        }
+        if s.last_signal_woke && !(s.phase is .Running) {
+            broken.push(verify.FailureId.invariant("signal", verify.FailureKind.Custom("signal_wakes")))
+        }
+        if s.last_signal_latched && s.pending != s.last_pending_before + 1u8 {
+            broken.push(verify.FailureId.invariant("signal", verify.FailureKind.Custom("signal_latches")))
+        }
+        if s.last_duplicate && (s.pending != s.last_pending_before || s.latched != s.last_latched_before) {
+            broken.push(verify.FailureId.invariant("signal", verify.FailureKind.Custom("signal_dedupe")))
+        }
+        if s.last_take_called && (s.pending != 0u8 || s.last_taken != s.last_pending_before) {
+            broken.push(verify.FailureId.invariant("take", verify.FailureKind.Custom("take_consumes")))
+        }
+        if s.last_cancel_ok && (!(s.phase is .Cancelled) || s.pending != 0u8) {
+            broken.push(verify.FailureId.invariant("cancel", verify.FailureKind.Custom("cancel_clears")))
+        }
+        if s.last_settle_ok && (!(s.phase is .Settled) || s.pending != 0u8) {
+            broken.push(verify.FailureId.invariant("settle", verify.FailureKind.Custom("settle_clears")))
+        }
+    }
+}
+
+impl verify.Named<ParkAct> for ParkSpec {
+    fn action_name(_m: Self, a: ParkAct) -> str {
+        match a {
+            ParkAct.Start => "start",
+            ParkAct.Park { until, now, max_wait_secs } => "park(${until},${now},${max_wait_secs})",
+            ParkAct.Wake { now } => "wake(${now})",
+            ParkAct.Signal { id, now } => "signal(${id},${now})",
+            ParkAct.TakeSignals => "take_signals",
+            ParkAct.Cancel => "cancel",
+            ParkAct.Settle => "settle",
+        }
+    }
+}
+
+/// Conformance SUT over the real `Engine`.
+pub struct ParkSut {
+    pub engine: Engine
+    pub key: str
+    pub now_ms: u64
+    pub latched: u8
+    pub last_phase_before: ParkPhase
+    pub last_park_gen_before: u8
+    pub last_until_before: u8
+    pub last_pending_before: u8
+    pub last_latched_before: u8
+    pub last_woken: bool
+    pub last_not_parked: bool
+    pub last_park_wait: bool
+    pub last_resume_now: bool
+    pub last_refused: bool
+    pub last_signal_latched: bool
+    pub last_signal_woke: bool
+    pub last_duplicate: bool
+    pub last_take_called: bool
+    pub last_taken: u8
+    pub last_cancel_ok: bool
+    pub last_settle_ok: bool
+}
+
+pub fn ParkSut.fresh() -> ParkSut {
+    ParkSut {
+        engine: Engine.new_memory(),
+        key: "park-run",
+        now_ms: 0u64,
+        latched: 0u8,
+        last_phase_before: ParkPhase.Absent,
+        last_park_gen_before: 0u8,
+        last_until_before: 0u8,
+        last_pending_before: 0u8,
+        last_latched_before: 0u8,
+        last_woken: false,
+        last_not_parked: false,
+        last_park_wait: false,
+        last_resume_now: false,
+        last_refused: false,
+        last_signal_latched: false,
+        last_signal_woke: false,
+        last_duplicate: false,
+        last_take_called: false,
+        last_taken: 0u8,
+        last_cancel_ok: false,
+        last_settle_ok: false,
+    }
+}
+
+fn park_phase_of_engine(sut: ParkSut) -> ParkPhase needs { std.sys.Fs } {
+    match Engine.query(sut.engine, sut.key.clone()) {
+        .Ok(st) => match st.phase {
+            .Running => .Running,
+            .Parked => .Parked,
+            .Cancelled => .Cancelled,
+            .Settled => .Settled,
+            .Failed => .Failed,
+            .Unknown => .Unknown,
+        },
+        .Err(_) => .Absent,
+    }
+}
+
+fn park_gen_of_engine(sut: ParkSut) -> u8 needs { std.sys.Fs } {
+    let parks: Vec<ParkedRow> = Engine.parked(sut.engine)
+    for i in 0..parks.len() {
+        if parks[i].key == sut.key {
+            return parks[i].park_generation.to_u8()
+        }
+    }
+    0u8
+}
+
+fn park_until_of_engine(sut: ParkSut) -> u8 needs { std.sys.Fs } {
+    match Engine.query(sut.engine, sut.key.clone()) {
+        .Ok(st) => match st.until_ms {
+            .Some(u) => u.to_u8(),
+            .None => 0u8,
+        },
+        .Err(_) => 0u8,
+    }
+}
+
+fn park_pending_of_engine(sut: ParkSut) -> u8 needs { std.sys.Fs } {
+    Engine.pending_signals(sut.engine, sut.key.clone()).len().to_u8()
+}
+
+fn park_observe(sut: ParkSut) -> ParkState needs { std.sys.Fs } {
+    ParkState {
+        phase: park_phase_of_engine(sut),
+        park_generation: park_gen_of_engine(sut),
+        until_ms: park_until_of_engine(sut),
+        pending: park_pending_of_engine(sut),
+        latched: sut.latched,
+        last_phase_before: sut.last_phase_before,
+        last_park_gen_before: sut.last_park_gen_before,
+        last_until_before: sut.last_until_before,
+        last_pending_before: sut.last_pending_before,
+        last_latched_before: sut.last_latched_before,
+        last_woken: sut.last_woken,
+        last_not_parked: sut.last_not_parked,
+        last_park_wait: sut.last_park_wait,
+        last_resume_now: sut.last_resume_now,
+        last_refused: sut.last_refused,
+        last_signal_latched: sut.last_signal_latched,
+        last_signal_woke: sut.last_signal_woke,
+        last_duplicate: sut.last_duplicate,
+        last_take_called: sut.last_take_called,
+        last_taken: sut.last_taken,
+        last_cancel_ok: sut.last_cancel_ok,
+        last_settle_ok: sut.last_settle_ok,
+    }
+}
+
+fn park_sut_clear(mut sut: ParkSut) {
+    sut.last_woken = false
+    sut.last_not_parked = false
+    sut.last_park_wait = false
+    sut.last_resume_now = false
+    sut.last_refused = false
+    sut.last_signal_latched = false
+    sut.last_signal_woke = false
+    sut.last_duplicate = false
+    sut.last_take_called = false
+    sut.last_taken = 0u8
+    sut.last_cancel_ok = false
+    sut.last_settle_ok = false
+}
+
+fn apply_park(mut sut: ParkSut, a: ParkAct) -> () needs { std.sys.Fs } fails { verify.Refused } {
+    let before: ParkState = park_observe(sut)
+    sut.last_phase_before = before.phase
+    sut.last_park_gen_before = before.park_generation
+    sut.last_until_before = before.until_ms
+    sut.last_pending_before = before.pending
+    sut.last_latched_before = before.latched
+    park_sut_clear(mut sut)
+    match a {
+        ParkAct.Start => {
+            match Engine.start(mut sut.engine, sut.key.clone(), sut.now_ms) {
+                .Ok(_) => {},
+                .Err(_) => fail verify.Refused {},
+            }
+        },
+        ParkAct.Park { until, now, max_wait_secs } => {
+            match Engine.park_until(mut sut.engine, sut.key.clone(), until.to_u64(), max_wait_secs.to_u64(), now.to_u64(), .None) {
+                .Ok(.Wait { .. }) => {
+                    sut.last_park_wait = true
+                },
+                .Ok(.ResumeNow { .. }) => {
+                    sut.last_resume_now = true
+                },
+                .Ok(.RefusedOverCeiling { .. }) => {
+                    sut.last_refused = true
+                },
+                .Err(err) => {
+                    if err.code == "terminal" || err.code == "uncertain" {
+                        sut.last_refused = true
+                    } else {
+                        fail verify.Refused {}
+                    }
+                },
+            }
+        },
+        ParkAct.Wake { now } => {
+            match Engine.wake_checked(mut sut.engine, sut.key.clone(), now.to_u64()) {
+                .Ok(.Woken { .. }) => {
+                    sut.last_woken = true
+                },
+                .Ok(.NotParked { .. }) => {
+                    sut.last_not_parked = true
+                },
+                .Err(err) => {
+                    if err.code == "terminal" || err.code == "uncertain" {
+                        sut.last_refused = true
+                    } else {
+                        fail verify.Refused {}
+                    }
+                },
+            }
+        },
+        ParkAct.Signal { id, now } => {
+            let sig_id: str = "sig-${id}"
+            match Engine.signal(mut sut.engine, sut.key.clone(), sig_id, "payload", now.to_u64()) {
+                .Ok(.Latched { wake }) => {
+                    let bit: u8 = 1u8 << id
+                    sut.latched = sut.latched | bit
+                    sut.last_signal_latched = true
+                    match wake {
+                        .Some(_) => {
+                            sut.last_signal_woke = true
+                        },
+                        .None => {},
+                    }
+                },
+                .Ok(.Duplicate) => {
+                    sut.last_duplicate = true
+                },
+                .Err(err) => {
+                    if err.code == "terminal" || err.code == "uncertain" {
+                        sut.last_refused = true
+                    } else {
+                        fail verify.Refused {}
+                    }
+                },
+            }
+        },
+        ParkAct.TakeSignals => {
+            match Engine.take_signals(mut sut.engine, sut.key.clone()) {
+                .Ok(signals) => {
+                    sut.last_take_called = true
+                    sut.last_taken = signals.len().to_u8()
+                },
+                .Err(_) => fail verify.Refused {},
+            }
+        },
+        ParkAct.Cancel => {
+            match Engine.cancel(mut sut.engine, sut.key.clone(), sut.now_ms) {
+                .Ok(_) => {
+                    if !(before.phase is .Cancelled) {
+                        sut.last_cancel_ok = true
+                    }
+                },
+                .Err(err) => {
+                    if err.code == "terminal" {
+                        sut.last_refused = true
+                    } else {
+                        fail verify.Refused {}
+                    }
+                },
+            }
+        },
+        ParkAct.Settle => {
+            let gen: u64 = match Engine.query(sut.engine, sut.key.clone()) {
+                .Ok(st) => st.generation,
+                .Err(_) => 0u64,
+            }
+            match Engine.settle_checked(mut sut.engine, sut.key.clone(), gen, .Settled) {
+                .Ok(.Settled { .. }) => {
+                    sut.last_settle_ok = true
+                },
+                .Ok(.Rejected { .. }) => {
+                    sut.last_refused = true
+                },
+                .Err(_) => fail verify.Refused {},
+            }
+        },
+    }
+}
+
+impl verify.Sut<ParkState, ParkAct> for ParkSut {
+    fn reset(mut sut: Self) {
+        sut.engine = Engine.new_memory()
+        sut.now_ms = 0u64
+        sut.latched = 0u8
+        sut.last_phase_before = ParkPhase.Absent
+        sut.last_park_gen_before = 0u8
+        sut.last_until_before = 0u8
+        sut.last_pending_before = 0u8
+        sut.last_latched_before = 0u8
+        park_sut_clear(mut sut)
+    }
+
+    fn apply(mut sut: Self, a: ParkAct) fails { verify.Refused } {
+        provide { std.sys.MemFs } {
+            apply_park(mut sut, a)?
+        }
+    }
+
+    fn observe(sut: Self) -> ParkState {
+        provide { std.sys.MemFs } {
+            park_observe(sut)
+        }
+    }
+}
+
+// ── Idempotent effect replay model ───────────────────────────────────────────
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct EffectModelState {
+    pub recorded: u8
+    pub input_hash: u8
+    pub records: u8,
+    pub last_result: u8,
+    pub last_called: bool,
+    pub last_replayed: bool,
+    pub last_diverged: bool,
+    pub last_status_before: u8,
+    pub last_hash_before: u8,
+    pub last_records_before: u8,
+}
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum EffectAct {
+    Run { input: u8 }
+}
+
+@derive(std.Eq, Copy)
+pub enum EffectBug {
+    None
+    ReplayCallsAgain
+    DivergenceCalls
+    FailedReplaysOk
+    RecordTwice
+}
+
+@derive(Copy)
+pub struct EffectSpec {
+    pub bug: EffectBug
+}
+
+fn effect_clear(s: EffectModelState) -> EffectModelState {
+    EffectModelState {
+        last_status_before: s.recorded,
+        last_hash_before: s.input_hash,
+        last_records_before: s.records,
+        last_called: false,
+        last_replayed: false,
+        last_diverged: false,
+        ..s
+    }
+}
+
+impl verify.Model<EffectModelState, EffectAct> for EffectSpec {
+    fn init(_m: Self, mut out: Vec<EffectModelState>) {
+        out.push(EffectModelState {
+            recorded: 0u8,
+            input_hash: 0u8,
+            records: 0u8,
+            last_result: 0u8,
+            last_called: false,
+            last_replayed: false,
+            last_diverged: false,
+            last_status_before: 0u8,
+            last_hash_before: 0u8,
+            last_records_before: 0u8,
+        })
+    }
+
+    fn actions(_m: Self, _s: EffectModelState, mut out: Vec<EffectAct>) {
+        out.push(EffectAct.Run { input: 0u8 })
+        out.push(EffectAct.Run { input: 1u8 })
+    }
+
+    fn step(m: Self, s: EffectModelState, a: EffectAct) -> Option<EffectModelState> {
+        let n: EffectModelState = effect_clear(s)
+        match a {
+            EffectAct.Run { input } => {
+                if s.recorded == 0u8 {
+                    n.last_called = true
+                    n.recorded = if input == 0u8 { 1u8 } else { 2u8 }
+                    n.input_hash = input
+                    n.last_result = if input == 0u8 { 0u8 } else { 1u8 }
+                    if m.bug is .RecordTwice {
+                        n.records = s.records + 2u8
+                    } else {
+                        n.records = s.records + 1u8
+                    }
+                } else if s.input_hash != input {
+                    n.last_diverged = true
+                    n.last_result = 2u8
+                    if m.bug is .DivergenceCalls {
+                        n.last_called = true
+                        n.records = s.records + 1u8
+                    }
+                } else {
+                    n.last_replayed = true
+                    if m.bug is .ReplayCallsAgain {
+                        n.last_called = true
+                        n.records = s.records + 1u8
+                    }
+                    if s.recorded == 1u8 {
+                        n.last_result = 0u8
+                    } else if m.bug is .FailedReplaysOk {
+                        n.last_result = 0u8
+                    } else {
+                        n.last_result = 1u8
+                    }
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: EffectModelState, mut broken: Vec<verify.FailureId>) {
+        if s.last_replayed && (s.last_called || s.records != s.last_records_before) {
+            broken.push(verify.FailureId.invariant("replay", verify.FailureKind.Custom("replay_no_call")))
+        }
+        if s.last_diverged && (s.last_called || s.recorded != s.last_status_before || s.input_hash != s.last_hash_before || s.records != s.last_records_before) {
+            broken.push(verify.FailureId.invariant("diverge", verify.FailureKind.Custom("divergence_no_call")))
+        }
+        if s.records > 1u8 {
+            broken.push(verify.FailureId.invariant("record", verify.FailureKind.Custom("recorded_once")))
+        }
+        if s.last_called && (s.records != s.last_records_before + 1u8 || s.recorded == 0u8) {
+            broken.push(verify.FailureId.invariant("record", verify.FailureKind.Custom("first_call_records")))
+        }
+        if s.last_replayed && s.last_status_before == 1u8 && s.last_result != 0u8 {
+            broken.push(verify.FailureId.invariant("replay", verify.FailureKind.Custom("completed_replays_completed")))
+        }
+        if s.last_replayed && s.last_status_before == 2u8 && s.last_result != 1u8 {
+            broken.push(verify.FailureId.invariant("replay", verify.FailureKind.Custom("failed_replays_failed")))
+        }
+    }
+}
+
+impl verify.Named<EffectAct> for EffectSpec {
+    fn action_name(_m: Self, a: EffectAct) -> str {
+        match a {
+            EffectAct.Run { input } => "run(${input})",
+        }
+    }
+}
+
+fn model_effect_fn(input: str) -> Result<str, str> {
+    if input == "0" {
+        .Ok("ok")
+    } else {
+        .Err("fail")
+    }
+}
+
+pub struct EffectSut {
+    pub engine: Engine,
+    pub run_key: str,
+    pub last_result: u8,
+    pub last_called: bool,
+    pub last_replayed: bool,
+    pub last_diverged: bool,
+    pub last_status_before: u8,
+    pub last_hash_before: u8,
+    pub last_records_before: u8,
+}
+
+pub fn EffectSut.fresh() -> EffectSut {
+    EffectSut {
+        engine: Engine.new_memory(),
+        run_key: "effect-run",
+        last_result: 0u8,
+        last_called: false,
+        last_replayed: false,
+        last_diverged: false,
+        last_status_before: 0u8,
+        last_hash_before: 0u8,
+        last_records_before: 0u8,
+    }
+}
+
+fn effect_records_of(sut: EffectSut) -> u8 needs { std.sys.Fs } {
+    Engine.effects_for(sut.engine, sut.run_key.clone()).len().to_u8()
+}
+
+fn effect_observe(sut: EffectSut) -> EffectModelState needs { std.sys.Fs } {
+    let recorded: u8 = match Engine.get_effect(sut.engine, sut.run_key.clone(), "step") {
+        .Some(rec) => {
+            if rec.status == "completed" { 1u8 } else { 2u8 }
+        },
+        .None => 0u8,
+    }
+    let hash: u8 = match Engine.get_effect(sut.engine, sut.run_key.clone(), "step") {
+        .Some(rec) => {
+            if rec.input_hash == input_hash("1") { 1u8 } else { 0u8 }
+        },
+        .None => 0u8,
+    }
+    EffectModelState {
+        recorded,
+        input_hash: hash,
+        records: effect_records_of(sut),
+        last_result: sut.last_result,
+        last_called: sut.last_called,
+        last_replayed: sut.last_replayed,
+        last_diverged: sut.last_diverged,
+        last_status_before: sut.last_status_before,
+        last_hash_before: sut.last_hash_before,
+        last_records_before: sut.last_records_before,
+    }
+}
+
+fn apply_effect(mut sut: EffectSut, a: EffectAct) -> () needs { std.sys.Fs } fails { verify.Refused } {
+    let before: EffectModelState = effect_observe(sut)
+    sut.last_status_before = before.recorded
+    sut.last_hash_before = before.input_hash
+    sut.last_records_before = before.records
+    sut.last_called = false
+    sut.last_replayed = false
+    sut.last_diverged = false
+    match a {
+        EffectAct.Run { input } => {
+            let text: str = if input == 0u8 { "0" } else { "1" }
+            let existed: bool = before.recorded != 0u8
+            match run_effect(mut sut.engine, sut.run_key.clone(), "step", text, 100u64, model_effect_fn) {
+                .Ok(_) => {
+                    sut.last_result = 0u8
+                    if existed {
+                        sut.last_replayed = true
+                    } else {
+                        sut.last_called = true
+                    }
+                },
+                .Err(err) => {
+                    if std.text.contains(err.clone(), "history_diverged") {
+                        sut.last_diverged = true
+                        sut.last_result = 2u8
+                    } else {
+                        sut.last_result = 1u8
+                        if existed {
+                            sut.last_replayed = true
+                        } else {
+                            sut.last_called = true
+                        }
+                    }
+                },
+            }
+        },
+    }
+}
+
+impl verify.Sut<EffectModelState, EffectAct> for EffectSut {
+    fn reset(mut sut: Self) {
+        sut.engine = Engine.new_memory()
+        sut.last_result = 0u8
+        sut.last_called = false
+        sut.last_replayed = false
+        sut.last_diverged = false
+        sut.last_status_before = 0u8
+        sut.last_hash_before = 0u8
+        sut.last_records_before = 0u8
+    }
+
+    fn apply(mut sut: Self, a: EffectAct) fails { verify.Refused } {
+        provide { std.sys.MemFs } {
+            apply_effect(mut sut, a)?
+        }
+    }
+
+    fn observe(sut: Self) -> EffectModelState {
+        provide { std.sys.MemFs } {
+            effect_observe(sut)
+        }
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+fn break_result_text(r: Result<u64, str>) -> str {
+    match r {
+        .Ok(n) => "ok:${n}",
+        .Err(e) => "err:${e}",
+    }
+}
+
+fn fence_verdict_text(v: verify.Proof<FenceAct>) -> str {
+    match v {
+        .Proved { .. } => "proved",
+        .Bounded { states, edges, depth, .. } => "bounded states=${states} edges=${edges} depth=${depth}",
+        .Sampled { .. } => "sampled",
+        .Violated { detail, .. } => "violated ${detail}",
+        .Unknown { detail, .. } => "unknown ${detail}",
+    }
+}
+
+fn park_verdict_text(v: verify.Proof<ParkAct>) -> str {
+    match v {
+        .Proved { .. } => "proved",
+        .Bounded { states, edges, depth, .. } => "bounded states=${states} edges=${edges} depth=${depth}",
+        .Sampled { .. } => "sampled",
+        .Violated { detail, .. } => "violated ${detail}",
+        .Unknown { detail, .. } => "unknown ${detail}",
+    }
+}
+
+fn effect_verdict_text(v: verify.Proof<EffectAct>) -> str {
+    match v {
+        .Proved { .. } => "proved",
+        .Bounded { states, edges, depth, .. } => "bounded states=${states} edges=${edges} depth=${depth}",
+        .Sampled { .. } => "sampled",
+        .Violated { detail, .. } => "violated ${detail}",
+        .Unknown { detail, .. } => "unknown ${detail}",
+    }
+}
+
+test "effect fence model: exhaustive safety and conformance over real Engine" {
+    let sp = verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { bug: FenceBug.None })
+    let found = sp.try_explore(.{ name: "durable_execution_fence", deadlock: true })
+    let vt: str = fence_verdict_text(found.verdict)
+    assert vt == "proved"
+    let sut: FenceSut = FenceSut.fresh()
+    let conformed = sp.try_conform(found.space, mut sut, .{ name: "durable_execution_fence_engine" })
+    let ct: str = fence_verdict_text(conformed)
+    assert ct == "proved"
+}
+
+test "effect fence mutation gate: all eight planted bugs are caught" {
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("allow_terminal_mutation", verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { bug: FenceBug.AllowTerminalMutation }).try_explore(.{ name: "durable_execution_fence", deadlock: true }).verdict, op: .Some("terminal"), kind: .Some(verify.FailureKind.Custom("terminal_refused"))),
+        verify.breaks("skip_stale_fence", verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { bug: FenceBug.SkipStaleFence }).try_explore(.{ name: "durable_execution_fence", deadlock: true }).verdict, op: .Some("stale"), kind: .Some(verify.FailureKind.Custom("stale_refused"))),
+        verify.breaks("skip_lease_fence", verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { bug: FenceBug.SkipLeaseFence }).try_explore(.{ name: "durable_execution_fence", deadlock: true }).verdict, op: .Some("lease"), kind: .Some(verify.FailureKind.Custom("lease_fence"))),
+        verify.breaks("heartbeat_moves_fence", verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { bug: FenceBug.HeartbeatMovesFence }).try_explore(.{ name: "durable_execution_fence", deadlock: true }).verdict, op: .Some("heartbeat"), kind: .Some(verify.FailureKind.Custom("heartbeat_fence"))),
+        verify.breaks("skip_exhaustion", verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { bug: FenceBug.SkipExhaustion }).try_explore(.{ name: "durable_execution_fence", deadlock: true }).verdict, op: .Some("exhaustion"), kind: .Some(verify.FailureKind.Custom("exhaustion"))),
+        verify.breaks("expire_stays_running", verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { bug: FenceBug.ExpireStaysRunning }).try_explore(.{ name: "durable_execution_fence", deadlock: true }).verdict, op: .Some("expire"), kind: .Some(verify.FailureKind.Custom("expire_unknown"))),
+        verify.breaks("reconcile_wrong_outcome", verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { bug: FenceBug.ReconcileWrongOutcome }).try_explore(.{ name: "durable_execution_fence", deadlock: true }).verdict, op: .Some("reconcile"), kind: .Some(verify.FailureKind.Custom("reconcile_outcome"))),
+        verify.breaks("cancel_not_terminal", verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { bug: FenceBug.CancelNotTerminal }).try_explore(.{ name: "durable_execution_fence", deadlock: true }).verdict, op: .Some("cancel"), kind: .Some(verify.FailureKind.Custom("cancel_terminal"))),
+    ]
+    let res: str = break_result_text(verify.all_break(checks))
+    assert res == "ok:8"
+}
+
+test "park and signal model: exhaustive safety and conformance over real Engine" {
+    let sp = verify.spec<ParkSpec, ParkState, ParkAct>(ParkSpec { bug: ParkBug.None })
+    let found = sp.try_explore(.{ name: "durable_execution_park", deadlock: true })
+    let vt: str = park_verdict_text(found.verdict)
+    assert vt == "proved"
+    let sut: ParkSut = ParkSut.fresh()
+    let conformed = sp.try_conform(found.space, mut sut, .{ name: "durable_execution_park_engine" })
+    let ct: str = park_verdict_text(conformed)
+    assert ct == "proved"
+}
+
+test "park and signal mutation gate: all seven planted bugs are caught" {
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("park_on_terminal", verify.spec<ParkSpec, ParkState, ParkAct>(ParkSpec { bug: ParkBug.ParkOnTerminal }).try_explore(.{ name: "durable_execution_park", deadlock: true }).verdict, op: .Some("terminal"), kind: .Some(verify.FailureKind.Custom("terminal_immutable"))),
+        verify.breaks("wake_not_parked", verify.spec<ParkSpec, ParkState, ParkAct>(ParkSpec { bug: ParkBug.WakeNotParked }).try_explore(.{ name: "durable_execution_park", deadlock: true }).verdict, op: .Some("wake"), kind: .Some(verify.FailureKind.Custom("not_parked_unchanged"))),
+        verify.breaks("park_gen_always_bumps", verify.spec<ParkSpec, ParkState, ParkAct>(ParkSpec { bug: ParkBug.ParkGenAlwaysBumps }).try_explore(.{ name: "durable_execution_park", deadlock: true }).verdict, op: .Some("park"), kind: .Some(verify.FailureKind.Custom("park_generation"))),
+        verify.breaks("signal_no_wake", verify.spec<ParkSpec, ParkState, ParkAct>(ParkSpec { bug: ParkBug.SignalNoWake }).try_explore(.{ name: "durable_execution_park", deadlock: true }).verdict, op: .Some("signal"), kind: .Some(verify.FailureKind.Custom("signal_wakes"))),
+        verify.breaks("signal_no_dedupe", verify.spec<ParkSpec, ParkState, ParkAct>(ParkSpec { bug: ParkBug.SignalNoDedupe }).try_explore(.{ name: "durable_execution_park", deadlock: true }).verdict, op: .Some("signal"), kind: .Some(verify.FailureKind.Custom("signal_dedupe"))),
+        verify.breaks("cancel_keeps_signals", verify.spec<ParkSpec, ParkState, ParkAct>(ParkSpec { bug: ParkBug.CancelKeepsSignals }).try_explore(.{ name: "durable_execution_park", deadlock: true }).verdict, op: .Some("cancel"), kind: .Some(verify.FailureKind.Custom("cancel_clears"))),
+        verify.breaks("take_keeps_pending", verify.spec<ParkSpec, ParkState, ParkAct>(ParkSpec { bug: ParkBug.TakeKeepsPending }).try_explore(.{ name: "durable_execution_park", deadlock: true }).verdict, op: .Some("take"), kind: .Some(verify.FailureKind.Custom("take_consumes"))),
+    ]
+    let res: str = break_result_text(verify.all_break(checks))
+    assert res == "ok:7"
+}
+
+test "effect replay model: exhaustive safety and conformance over run_effect" {
+    let sp = verify.spec<EffectSpec, EffectModelState, EffectAct>(EffectSpec { bug: EffectBug.None })
+    let found = sp.try_explore(.{ name: "durable_execution_effect", deadlock: true })
+    let vt: str = effect_verdict_text(found.verdict)
+    assert vt == "proved"
+    let sut: EffectSut = EffectSut.fresh()
+    let conformed = sp.try_conform(found.space, mut sut, .{ name: "durable_execution_effect_engine" })
+    let ct: str = effect_verdict_text(conformed)
+    assert ct == "proved"
+}
+
+test "effect replay mutation gate: all four planted bugs are caught" {
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("replay_calls_again", verify.spec<EffectSpec, EffectModelState, EffectAct>(EffectSpec { bug: EffectBug.ReplayCallsAgain }).try_explore(.{ name: "durable_execution_effect", deadlock: true }).verdict, op: .Some("replay"), kind: .Some(verify.FailureKind.Custom("replay_no_call"))),
+        verify.breaks("divergence_calls", verify.spec<EffectSpec, EffectModelState, EffectAct>(EffectSpec { bug: EffectBug.DivergenceCalls }).try_explore(.{ name: "durable_execution_effect", deadlock: true }).verdict, op: .Some("diverge"), kind: .Some(verify.FailureKind.Custom("divergence_no_call"))),
+        verify.breaks("failed_replays_ok", verify.spec<EffectSpec, EffectModelState, EffectAct>(EffectSpec { bug: EffectBug.FailedReplaysOk }).try_explore(.{ name: "durable_execution_effect", deadlock: true }).verdict, op: .Some("replay"), kind: .Some(verify.FailureKind.Custom("failed_replays_failed"))),
+        verify.breaks("record_twice", verify.spec<EffectSpec, EffectModelState, EffectAct>(EffectSpec { bug: EffectBug.RecordTwice }).try_explore(.{ name: "durable_execution_effect", deadlock: true }).verdict, op: .Some("record"), kind: .Some(verify.FailureKind.Custom("recorded_once"))),
+    ]
+    let res: str = break_result_text(verify.all_break(checks))
+    assert res == "ok:4"
+}
+
+// ── Property tests ───────────────────────────────────────────────────────────
+
+test "backoff is monotonic and capped for exponential policies" {
+    verify.property(seed: 301u64, trials: 200) { mut t =>
+        let base: u64 = t.draw<u64>() % 500u64 + 1u64
+        let cap: u64 = base + t.draw<u64>() % 5000u64
+        let factor: u64 = t.draw<u64>() % 4u64 + 2u64
+        let policy: BackoffPolicy = .Exponential { base_ms: base, factor, cap_ms: cap }
+        let a: u64 = t.draw<u64>() % 10u64 + 1u64
+        let b: u64 = a + t.draw<u64>() % 5u64
+        let da: u64 = backoff_delay_ms(policy, a)
+        let db: u64 = backoff_delay_ms(policy, b)
+        da <= cap && db <= cap && da <= db && da >= (if base < cap { base } else { cap })
+    }
+}
+
+test "plan_park never exceeds the ceiling and resumes past deadlines" {
+    verify.property(seed: 302u64, trials: 200) { mut t =>
+        let now: u64 = t.draw<u64>() % 100000u64
+        let delta: u64 = t.draw<u64>() % 200000u64
+        let until: u64 = now + delta
+        let max_wait: u64 = t.draw<u64>() % 100000u64
+        let ceiling: u64 = 86400u64
+        match plan_park(until, max_wait, now, .None) {
+            .Wait { until_ms, wait_ms } => until_ms == until && wait_ms <= delta && (max_wait == 0u64 || wait_ms <= max_wait * 1000u64),
+            .ResumeNow { .. } => delta == 0u64,
+            .RefusedOverCeiling { asked_secs, ceiling_secs } => ceiling_secs == ceiling && (max_wait > ceiling || asked_secs > ceiling),
+        }
+    }
+}
+
+test "cron next tick is strictly after and within one period" {
+    verify.property(seed: 303u64, trials: 100) { mut t =>
+        let from: u64 = t.draw<u64>() % 4000000000u64
+        let every: CronSchedule = match parse_cron("* * * * *") { .Ok(s) => s, .Err(_) => return false }
+        let quarter: CronSchedule = match parse_cron("*/15 * * * *") { .Ok(s) => s, .Err(_) => return false }
+        let n1: Option<u64> = next_after_ms(every, from)
+        let n2: Option<u64> = next_after_ms(quarter, from)
+        let ok1: bool = match n1 {
+            .Some(v) => v > from && v - from <= 60000u64 && v % 60000u64 == 0u64,
+            .None => false,
+        }
+        let ok2: bool = match n2 {
+            .Some(v) => v > from && v - from <= 900000u64 && (v / 60000u64) % 15u64 == 0u64,
+            .None => false,
+        }
+        ok1 && ok2
+    }
+}
+
+test "plan_retry exhausts exactly past the budget and respects the cap" {
+    verify.property(seed: 304u64, trials: 200) { mut t =>
+        let max_attempts: u64 = t.draw<u64>() % 8u64 + 1u64
+        let attempts: u64 = t.draw<u64>() % 12u64
+        let base: u64 = t.draw<u64>() % 1000u64 + 1u64
+        let cap: u64 = base + t.draw<u64>() % 10000u64
+        let now: u64 = t.draw<u64>() % 1000000u64
+        let policy: BackoffPolicy = .Exponential { base_ms: base, factor: 2u64, cap_ms: cap }
+        match plan_retry(attempts, max_attempts, policy, now) {
+            .Exhausted { attempts: a, max_attempts: m } => a == attempts && m == max_attempts && attempts > max_attempts,
+            .Backoff { attempt: a, delay_ms, until_ms } => a == attempts && attempts <= max_attempts && delay_ms <= cap && until_ms == now + delay_ms,
+        }
+    }
+}
+
+test "saga rollback is LIFO over completed steps" {
+    verify.property(seed: 305u64, trials: 100) { mut t =>
+        let n: u64 = t.draw<u64>() % 6u64 + 1u64
+        let c: SagaCoordinator = SagaCoordinator.new("r")
+        let expected: Vec<str> = []
+        for i in 0..n {
+            let name: str = "s${i}"
+            let kind: u64 = t.draw<u64>() % 4u64
+            if kind == 0u64 {
+                SagaCoordinator.record_completed(mut c, name.clone())
+                expected.push(compensate_key("r", name))
+            } else if kind == 1u64 {
+                SagaCoordinator.record_failed(mut c, name)
+            } else if kind == 2u64 {
+                SagaCoordinator.record_skipped(mut c, name)
+            } else {
+                SagaCoordinator.record_completed(mut c, name)
+                expected.push(compensate_key("r", name))
+            }
+        }
+        let plan: SagaPlan = SagaCoordinator.rollback_plan(c)
+        if plan.compensations.len() != expected.len() {
+            return false
+        }
+        for i in 0..expected.len() {
+            if plan.compensations[i] != expected[expected.len() - 1u64 - i] {
+                return false
+            }
+        }
+        plan.all_compensated == (expected.len() == 0u64)
+    }
+}
+
+test "plan_join fails fast over pending children" {
+    verify.property(seed: 306u64, trials: 100) { mut t =>
+        let n: u64 = t.draw<u64>() % 5u64
+        let children: Vec<(str, RunPhase)> = []
+        let has_failure: bool = false
+        let has_pending: bool = false
+        for i in 0..n {
+            let pick: u64 = t.draw<u64>() % 5u64
+            let phase: RunPhase = if pick == 0u64 { .Settled } else if pick == 1u64 { .Running } else if pick == 2u64 { .Parked } else if pick == 3u64 { .Failed } else { .Cancelled }
+            if phase is .Failed | .Cancelled {
+                has_failure = true
+            }
+            if phase is .Running | .Parked {
+                has_pending = true
+            }
+            children.push(("c${i}".clone(), phase))
+        }
+        match plan_join(children) {
+            .Failed { .. } => has_failure,
+            .Pending { .. } => !has_failure && has_pending,
+            .AllSettled => !has_failure && !has_pending,
+        }
+    }
+}
+

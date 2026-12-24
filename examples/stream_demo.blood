@@ -1,0 +1,30 @@
+//! durable_stream demo: create, append, read, head, fork, close and delete.
+
+namespace examples
+
+pub fn stream_demo() -> Result<(), durable_stream.StreamError> needs { std.sys.Fs, std.sys.Stdio } {
+    let e: durable_stream.Engine = durable_stream.Engine.new_memory()
+    let opts: durable_stream.CreateOptions = durable_stream.CreateOptions { content_type: .Some("text/plain"), ..durable_stream.CreateOptions.empty() }
+    let created: durable_stream.CreateOutcome = durable_stream.Engine.create(mut e, "demo/events", opts.clone(), 1000u64)?
+    std.sys.Stdio.eprintln("created ${created.meta.path} status=${created.status} tail=${created.meta.tail}")
+    let a1: durable_stream.AppendOutcome = durable_stream.Engine.append(mut e, "demo/events", std.bytes.of_str("hello "), durable_stream.AppendOptions { content_type: .Some("text/plain"), ..durable_stream.AppendOptions.empty() }, 1001u64)?
+    let a2: durable_stream.AppendOutcome = durable_stream.Engine.append(mut e, "demo/events", std.bytes.of_str("world"), durable_stream.AppendOptions { content_type: .Some("text/plain"), ..durable_stream.AppendOptions.empty() }, 1002u64)?
+    std.sys.Stdio.eprintln("appended to ${a2.next_offset} (first ${a1.next_offset})")
+    let r: durable_stream.ReadOutcome = durable_stream.Engine.read(mut e, "demo/events", durable_stream.ReadOptions.catch_up(.None), 1003u64)?
+    std.sys.Stdio.eprintln("read: ${std.text.from_utf8_lossy(r.body)} up_to_date=${r.up_to_date}")
+    let fork: durable_stream.CreateOutcome = durable_stream.Engine.create(mut e, "demo/fork", durable_stream.CreateOptions { fork_from: .Some("demo/events"), fork_offset: .Some(durable_stream.format_offset(6u64)), ..durable_stream.CreateOptions.empty() }, 1004u64)?
+    std.sys.Stdio.eprintln("fork tail=${fork.meta.tail}")
+    let closed: durable_stream.AppendOutcome = durable_stream.Engine.close(mut e, "demo/events", 1005u64)?
+    std.sys.Stdio.eprintln("closed=${closed.closed} tail=${closed.next_offset}")
+    durable_stream.Engine.delete(mut e, "demo/fork", 1006u64)?
+    .Ok(())
+}
+
+pub fn client_demo() -> Result<(), durable_stream.StreamError> needs { std.sys.Fs, std.sys.Stdio, http.Call } {
+    let c: durable_stream.Client = durable_stream.Client.new("http://local")
+    let _ = durable_stream.Client.create(c, "client/events", durable_stream.CreateOptions { content_type: .Some("text/plain"), ..durable_stream.CreateOptions.empty() })?
+    let _ = durable_stream.Client.append(c, "client/events", std.bytes.of_str("via http"), durable_stream.AppendOptions { content_type: .Some("text/plain"), ..durable_stream.AppendOptions.empty() })?
+    let r: durable_stream.ReadOutcome = durable_stream.Client.read(c, "client/events", durable_stream.ReadOptions.catch_up(.None))?
+    std.sys.Stdio.eprintln("client read: ${std.text.from_utf8_lossy(r.body)}")
+    .Ok(())
+}

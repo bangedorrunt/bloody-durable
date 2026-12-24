@@ -1,0 +1,100 @@
+//! JSON mode semantics (protocol section 9.1): message boundaries, one-level
+//! array flattening, empty-array rejection on append, and array responses.
+
+namespace durable_stream
+
+/// Parses and validates one JSON value from `bytes`.
+pub fn parse_json_value(bytes: [u8]) -> Result<std.json.Value, StreamError> {
+    let value: std.json.Value = try { std.json.Value.parse_bytes(bytes)? } catch {
+        std.json.Bad { .. } => return .Err(err_bad_request("invalid_json", "body is not valid JSON")),
+    }
+    .Ok(value)
+}
+
+/// Validates that `bytes` is a complete JSON value.
+pub fn validate_json(bytes: [u8]) -> Result<(), StreamError> {
+    match parse_json_value(bytes) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Flattens a JSON append body into messages: a top-level array flattens exactly
+/// one level, an empty array is rejected, and any other value is one message.
+pub fn flatten_append_body(bytes: [u8]) -> Result<Vec<Vec<u8>>, StreamError> {
+    let value: std.json.Value = parse_json_value(bytes)?
+    let messages: Vec<Vec<u8>> = []
+    match value {
+        .List { items } => {
+            if items.len() == 0u64 {
+                return .Err(err_bad_request("empty_array", "empty JSON array is not a valid append"))
+            }
+            for i in 0..items.len() {
+                let item: std.json.Value = items[i].clone()
+                let text: str = std.json.encode(item)
+                messages.push(std.bytes.of_str(text))
+            }
+        },
+        other => {
+            let text: str = std.json.encode(other)
+            messages.push(std.bytes.of_str(text))
+        },
+    }
+    .Ok(messages)
+}
+
+/// Flattens a JSON `PUT` initial body: empty body or `[]` yields no messages;
+/// a non-empty array flattens one level; any other value is one message.
+pub fn flatten_initial_body(bytes: [u8]) -> Result<Vec<Vec<u8>>, StreamError> {
+    if bytes.len() == 0u64 {
+        return .Ok([])
+    }
+    let value: std.json.Value = parse_json_value(bytes)?
+    let messages: Vec<Vec<u8>> = []
+    match value {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item: std.json.Value = items[i].clone()
+                let text: str = std.json.encode(item)
+                messages.push(std.bytes.of_str(text))
+            }
+        },
+        other => {
+            let text: str = std.json.encode(other)
+            messages.push(std.bytes.of_str(text))
+        },
+    }
+    .Ok(messages)
+}
+
+/// Encodes stored JSON messages as one JSON array body (`[]` when empty).
+pub fn encode_json_array(messages: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let lb: u8 = '['
+    let rb: u8 = ']'
+    let comma: u8 = ','
+    out.push(lb)
+    let first: bool = true
+    for msg in messages {
+        if !first {
+            out.push(comma)
+        }
+        first = false
+        for b in msg {
+            out.push(b)
+        }
+    }
+    out.push(rb)
+    out
+}
+
+/// Whether `bytes` is exactly the empty JSON array `[]` (ignoring whitespace).
+pub fn is_empty_json_array(bytes: [u8]) -> bool {
+    match parse_json_value(bytes) {
+        .Ok(v) => match v {
+            .List { items } => items.len() == 0u64,
+            _ => false,
+        },
+        .Err(_) => false,
+    }
+}

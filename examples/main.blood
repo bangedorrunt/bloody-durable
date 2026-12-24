@@ -1,0 +1,13 @@
+namespace examples
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, durable_stream.StreamError, durable_execution.EngineError } {
+    std.sys.Stdio.eprintln("== durable_stream ==")
+    stream_demo()?
+    provide { durable_stream.DurableStreamsApp("", [7u8; 32], "http://local"), http.Call.Loopback, http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        client_demo()?
+    }
+    std.sys.Stdio.eprintln("== durable_execution ==")
+    execution_demo()?
+    std.sys.Stdio.eprintln("== durable_workflow ==")
+    workflow_demo()?
+}
