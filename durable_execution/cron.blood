@@ -218,6 +218,7 @@ pub fn parse_cron(expression: str) -> Result<CronSchedule, CronError> {
 }
 
 /// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+@inline
 pub fn cron_civil_from_days(days: u64) -> (u64, u64, u64) {
     let z: u64 = days + 719468u64
     let era: u64 = z / 146097u64
@@ -233,6 +234,7 @@ pub fn cron_civil_from_days(days: u64) -> (u64, u64, u64) {
 }
 
 /// 0 = Sunday. 1970-01-01 was Thursday.
+@inline
 pub fn weekday_from_days(days: u64) -> u64 {
     (days + 4u64) % 7u64
 }
@@ -247,6 +249,7 @@ pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146097i64 + doe - 719468i64
 }
 
+@inline
 fn day_matches(s: CronSchedule, day_index: u64) -> bool {
     let (_, month, day) = cron_civil_from_days(day_index)
     if s.months & (1u64 << month) == 0u64 {
@@ -261,6 +264,7 @@ fn day_matches(s: CronSchedule, day_index: u64) -> bool {
     }
 }
 
+@inline
 fn hour_matches(s: CronSchedule, hour: u64) -> bool {
     s.hours & (1u64 << hour) != 0u64
 }
@@ -278,6 +282,7 @@ fn previous_hour_end(day: u64, hour_start: u64) -> Option<u64> {
 
 /// Next tick strictly after `from_ms`, in Unix milliseconds. Returns `None`
 /// when the expression names no tick inside the search horizon.
+@inline
 pub fn next_after_ms(s: CronSchedule, from_ms: u64) -> Option<u64> {
     let start: u64 = from_ms / MINUTE_MS + 1u64
     let end: u64 = start + SEARCH_HORIZON_MINUTES

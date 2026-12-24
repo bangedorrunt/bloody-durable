@@ -225,34 +225,11 @@ pub fn Journal.recover_from_streams(mut j: Journal) -> Result<(), EngineError> n
             all.push(events[k].clone())
         }
     }
-    let sorted: Vec<JournalEvent> = []
-    let used: Vec<bool> = []
-    for _ in 0..all.len() {
-        used.push(false)
-    }
-    for _ in 0..all.len() {
-        let best: u64 = 0u64
-        let have: bool = false
-        for i in 0..all.len() {
-            if used[i] {
-                continue
-            }
-            if !have {
-                best = i
-                have = true
-                continue
-            }
-            if all[i].seq < all[best].seq {
-                best = i
-            }
-        }
-        if have {
-            used[best] = true
-            sorted.push(all[best].clone())
-        }
-    }
-    for i in 0..sorted.len() {
-        let ev: JournalEvent = sorted[i].clone()
+    all.sort_by(|a: JournalEvent, b: JournalEvent| -> std.Ordering {
+        std.Ord.cmp(a.seq, b.seq)
+    })
+    for i in 0..all.len() {
+        let ev: JournalEvent = all[i].clone()
         if ev.kind == "row" {
             let row: JournalRow = try { std.json.decode<JournalRow>(ev.detail.clone())? } catch {
                 std.json.Bad { .. } => return .Err(err_storage("corrupt journal row event")),
@@ -269,7 +246,7 @@ pub fn Journal.recover_from_streams(mut j: Journal) -> Result<(), EngineError> n
             j.next_seq = ev.seq + 1u64
         }
     }
-    j.events = sorted
+    j.events = all
     .Ok(())
 }
 

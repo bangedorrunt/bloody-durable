@@ -20,7 +20,10 @@ No Rust, C, or FFI. Built on Blood 0.0.21 and the first-party `http` package.
 - **Forks**: copy-on-fork at a byte or message offset, sub-offset refinement,
   inherited data with continued offsets, and independent producer state.
 - **TTL**: sliding expiry on reads/writes (not head), absolute `expires_at`.
-- **SSE**: `data` + control events, base64 for binary content, closure event.
+- **SSE**: live streaming per protocol §5.8 — connect at the tail or an
+  offset, initial `control` event, `data` + `control` on appends, closure
+  event, ~60 s reconnect deadline, inherited-then-fork data on forked streams,
+  and automatic base64 for binary content.
 - **Subscriptions (`__ds`)**: glob-matched stream sets, pull-wake claim/ack/
   release with generation fencing and lease expiry, webhook delivery with
   HMAC-signed callbacks, auto-ack, retry with backoff, and JWKS.
@@ -38,10 +41,10 @@ No Rust, C, or FFI. Built on Blood 0.0.21 and the first-party `http` package.
 | `engine.blood` | Protocol engine: create/fork/append/close/read/delete/SSE |
 | `subscriptions.blood` | Subscription config, glob matching, claim/ack/release, webhooks, JWKS |
 | `protocol.blood` | HTTP request parsing and response encoding |
-| `server.blood` | `DurableStreamsApp` `http.App` layer and `__ds` routes |
+| `server.blood` | `DurableStreamsApp` `http.App` layer, `DurableStreamsExchange` live-SSE `http.Exchange` layer, and `__ds` routes |
 | `client.blood` | Typed HTTP client over `http.Call` |
-| `engine_tests.blood` | Engine behavior tests (19) |
-| `server_tests.blood` | Loopback HTTP server/client tests (6) |
+| `engine_tests.blood` | Engine behavior tests (24) |
+| `server_tests.blood` | Loopback HTTP server/client and exchange tests (9) |
 | `verify_tests.blood` | `pkg/verify` models, mutation gates, property tests (10) |
 
 ## Quick start
@@ -68,17 +71,25 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, s
         std.sys.Host,
         std.tasks.Tasks = std.tasks.PoolTasks,
         http.DnsLookup,
-        durable_stream.DurableStreamsApp("".clone(), seed, "http://127.0.0.1:8080".clone()),
+        durable_stream.DurableStreamsExchange("".clone(), seed, "http://127.0.0.1:8080".clone()),
         http.Client.Live,
+        http.Ticker.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
     } {
-        http.serve(8080u16)?
+        http.serve_exchange(8080u16, http.ServeOptions { tick_ms: .Some(5u64), drain_ms: 5000u64 })?
     }
 }
 ```
 
-`root` empty selects an in-memory engine; pass a directory to persist streams
-and subscriptions. A complete runnable server is in
-[`examples/server/main.blood`](../examples/server/main.blood).
+`DurableStreamsExchange` serves live SSE (`GET ?live=sse`) as a streaming
+`http.Exchange` pull response; `serve_exchange` with a small `tick_ms` polls
+open SSE connections for new data and reconnect deadlines. `DurableStreamsApp`
+is the buffered `http.App` alternative (SSE sends the current batch plus
+control and closes). `root` empty selects an in-memory engine; pass a
+directory to persist streams and subscriptions. A complete runnable server is
+in [`examples/server/main.blood`](../examples/server/main.blood).
 
 ### HTTP client
 
@@ -103,18 +114,22 @@ Client methods need `http.Call`; in tests or examples provide
 
 ## Verification
 
-`blood test durable_stream` runs 35 tests:
+`blood test durable_stream` runs 43 tests:
 
-- **Engine tests (19)**: create idempotence/config mismatch, append/read,
+- **Engine tests (24)**: create idempotence/config mismatch, append/read,
   close, atomic append+close, JSON flattening and empty arrays, producer
   dedupe/fencing/gaps, producer close and new epoch, `Stream-Seq`, fork
   inheritance and sub-offset refinement, JSON fork message offsets, soft
   delete and cascade GC, TTL sliding/absolute expiry, file-backed reopen,
-  SSE data/control/closure, binary base64 SSE, cursor advance, opaque offsets.
-- **Server tests (6)**: loopback create/append/read/head/close/delete, JSON
+  SSE data/control/closure, binary base64 SSE, cursor advance, opaque offsets,
+  and live SSE: connect at tail, append from another task and receive
+  data+control, closure, reconnect deadline and resume from offset, forked
+  stream inherited-then-fork delivery, and binary base64.
+- **Server tests (9)**: loopback create/append/read/head/close/delete, JSON
   mode and producers, fork and soft delete, SSE and long-poll timeout,
   pull-wake subscription claim/ack/release/fencing, signed webhook delivery
-  with auto-ack.
+  with auto-ack, exchange live SSE data/control/closure/timeout, exchange
+  base64 advertisement, and default SSE/long-poll timeouts (60 s / 25 s).
 - **Verify tests (10)**: two `pkg/verify` models with conformance SUTs over
   the real `Engine` and `SubscriptionEngine`:
   - `StreamSpec` (create/append/close/delete/fork/producer protocol):
@@ -138,13 +153,13 @@ ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `bench_offset_format_parse` | 74.95 | 75.58 | 2.0 MiB |
-| `bench_glob_match` | 92.17 | 252.1 | 2.0 MiB |
-| `bench_subscription_hash` | 192.2 | 214.2 | 2.2 MiB |
-| `bench_json_flatten` | 340.3 | 540.4 | 2.2 MiB |
-| `bench_engine_sse_body` | 799.1 | 1759.7 | 2.4 MiB |
-| `bench_engine_append_read` | 1543.7 | 2884.1 | 2.4 MiB |
-| `bench_engine_json_append` | 2127.3 | 4939.6 | 2.4 MiB |
+| `bench_offset_format_parse` | 71.88 | 74.59 | 2.1 MiB |
+| `bench_glob_match` | 98.86 | 104.30 | 2.1 MiB |
+| `bench_subscription_hash` | 192.50 | 197.90 | 2.2 MiB |
+| `bench_json_flatten` | 329.90 | 334.00 | 2.2 MiB |
+| `bench_engine_sse_body` | 805.10 | 816.60 | 2.4 MiB |
+| `bench_engine_append_read` | 1542.40 | 1561.50 | 2.4 MiB |
+| `bench_engine_json_append` | 1989.30 | 2392.50 | 2.4 MiB |
 
 ## Using it from another package
 
@@ -159,7 +174,7 @@ From Git (pin `rev` to a commit SHA or use `branch`/`tag`):
 ```blood
 Dep {
     name: "durable_stream"
-    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", branch: "main", path: "durable_stream" }
+    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable_stream" }
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }
 ```
@@ -172,9 +187,12 @@ grants shown in the root README when you consume it from a workspace.
 - The engine is deterministic: time is passed in as `now_ms`; no wall clock
   or randomness inside the engine.
 - Long-poll reads wait in 5 ms `Clock.sleep` steps until data arrives or the
-  timeout elapses.
-- SSE responses send the current batch plus control events and close; clients
-  reconnect with the returned offset/cursor.
+  timeout elapses (default 25 s).
+- Live SSE (`DurableStreamsExchange`) keeps the connection open, polls on the
+  `serve_exchange` tick, and closes at the reconnect deadline (default 60 s,
+  configurable with `timeout` seconds or `timeout_ms`); clients reconnect from
+  the last `streamNextOffset`. The buffered `DurableStreamsApp` SSE path sends
+  the current batch plus control events and closes.
 - Webhook delivery uses the provided `http.Client`; retries back off from 1 s
   to 60 s with jitter and stop after the configured attempts.
 - Subscription tokens and JWKS are implemented; stream-level authorization is

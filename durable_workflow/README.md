@@ -126,12 +126,12 @@ ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `bench_registry_lookup` | 43.35 | 77.01 | 2.0 MiB |
-| `bench_join_workflows` | 448.8 | 5440.3 | 2.7 MiB |
-| `bench_workflow_history` | 525.3 | 1423.7 | 2.6 MiB |
-| `bench_workflow_saga_rollback` | 3200.8 | 5860.6 | 31.1 MiB |
-| `bench_workflow_run` | 3430.8 | 4204.7 | 8.6 MiB |
-| `bench_workflow_replay` | 4442.9 | 15387 | 6.5 MiB |
+| `bench_registry_lookup` | 41.38 | 43.58 | 2.1 MiB |
+| `bench_join_workflows` | 334.70 | 344.20 | 2.7 MiB |
+| `bench_workflow_history` | 521.80 | 530.50 | 2.6 MiB |
+| `bench_workflow_saga_rollback` | 2817.10 | 3231.30 | 24.0 MiB |
+| `bench_workflow_run` | 3373.60 | 3407.40 | 6.7 MiB |
+| `bench_workflow_replay` | 4359.70 | 4418.50 | 5.6 MiB |
 
 Run/replay/saga benchmarks reset the in-memory engine every 4096 iterations
 so peak RSS reflects steady-state work.
@@ -141,7 +141,7 @@ so peak RSS reflects steady-state work.
 ```blood
 Dep {
     name: "durable_workflow"
-    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", branch: "main", path: "durable_workflow" }
+    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable_workflow" }
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }
 ```

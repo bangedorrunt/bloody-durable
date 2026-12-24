@@ -40,6 +40,7 @@ pub const DEFAULT_CEILING_SECS: u64 = 86400u64
 
 /// Pure park computation. A wait above the ceiling is a typed refusal, never
 /// a shorter sleep; a past `until_ms` resumes now with the overdue gap.
+@inline(always)
 pub fn plan_park(until_ms: u64, max_wait_secs: u64, now_ms: u64, ceiling_secs: Option<u64>) -> ParkOutcome {
     let ceiling: u64 = match ceiling_secs {
         .Some(c) => c,
@@ -53,13 +54,13 @@ pub fn plan_park(until_ms: u64, max_wait_secs: u64, now_ms: u64, ceiling_secs: O
     }
     let raw_wait_ms: u64 = until_ms - now_ms
     if max_wait_secs == 0u64 {
-        let asked_secs: u64 = (raw_wait_ms + 999u64) / 1000u64
+        let asked_secs: u64 = raw_wait_ms / 1000u64 + (if raw_wait_ms % 1000u64 == 0u64 { 0u64 } else { 1u64 })
         if asked_secs > ceiling {
             return .RefusedOverCeiling { asked_secs, ceiling_secs: ceiling }
         }
         return .Wait { until_ms, wait_ms: raw_wait_ms }
     }
-    let cap_ms: u64 = max_wait_secs * 1000u64
+    let cap_ms: u64 = if max_wait_secs.mul_hi(1000u64) != 0u64 { 18446744073709551615u64 } else { max_wait_secs.wrapping_mul(1000u64) }
     let wait_ms: u64 = if raw_wait_ms < cap_ms { raw_wait_ms } else { cap_ms }
     .Wait { until_ms, wait_ms }
 }
@@ -222,6 +223,7 @@ pub fn check_settle(
 
 /// Wait in ms for `attempt` (1-based). Saturating; an exponential never
 /// exceeds its cap.
+@inline(always)
 pub fn backoff_delay_ms(policy: BackoffPolicy, attempt: u64) -> u64 {
     match policy {
         .Fixed { delay_ms } => delay_ms,
@@ -231,16 +233,28 @@ pub fn backoff_delay_ms(policy: BackoffPolicy, attempt: u64) -> u64 {
             }
             let delay: u64 = if base_ms < cap_ms { base_ms } else { cap_ms }
             let n: u64 = if attempt < 1u64 { 1u64 } else { attempt }
-            let i: u64 = 1u64
-            while i < n {
-                if delay > cap_ms / factor {
+            let steps: u64 = n - 1u64
+            if factor == 2u64 {
+                let left: u64 = steps
+                while left > 0u64 {
+                    delay = std.u64.saturating_add(delay, delay)
+                    if delay >= cap_ms {
+                        return cap_ms
+                    }
+                    left = left - 1u64
+                }
+                return if delay < cap_ms { delay } else { cap_ms }
+            }
+            let left: u64 = steps
+            while left > 0u64 {
+                if delay.mul_hi(factor) != 0u64 {
                     return cap_ms
                 }
-                delay = delay * factor
+                delay = delay.wrapping_mul(factor)
                 if delay >= cap_ms {
                     return cap_ms
                 }
-                i = i + 1u64
+                left = left - 1u64
             }
             if delay < cap_ms { delay } else { cap_ms }
         },
@@ -249,13 +263,15 @@ pub fn backoff_delay_ms(policy: BackoffPolicy, attempt: u64) -> u64 {
 
 /// Plan the wait after `attempts_recorded` attempts against `max_attempts`.
 /// Exhausts exactly when the count exceeds the budget.
+@inline(always)
 pub fn plan_retry(attempts_recorded: u64, max_attempts: u64, policy: BackoffPolicy, now_ms: u64) -> RetryPlan {
     if attempts_recorded > max_attempts {
         return .Exhausted { attempts: attempts_recorded, max_attempts }
     }
     let n: u64 = if attempts_recorded < 1u64 { 1u64 } else { attempts_recorded }
     let delay_ms: u64 = backoff_delay_ms(policy, n)
-    .Backoff { attempt: attempts_recorded, delay_ms, until_ms: now_ms + delay_ms }
+    let until_ms: u64 = if now_ms > 18446744073709551615u64 - delay_ms { 18446744073709551615u64 } else { now_ms + delay_ms }
+    .Backoff { attempt: attempts_recorded, delay_ms, until_ms }
 }
 
 /// Build the compensation key for one step of a run.
@@ -349,44 +365,18 @@ pub fn due_wakes(parked: Vec<ParkedRow>, now_ms: u64) -> Vec<WakeIntent> {
             due.push(row)
         }
     }
-    let sorted: Vec<ParkedRow> = []
-    let used: Vec<bool> = []
-    for _ in 0..due.len() {
-        used.push(false)
-    }
-    for _ in 0..due.len() {
-        let best: u64 = 0u64
-        let have: bool = false
-        for i in 0..due.len() {
-            if used[i] {
-                continue
-            }
-            if !have {
-                best = i
-                have = true
-                continue
-            }
-            let a: ParkedRow = due[i].clone()
-            let b: ParkedRow = due[best].clone()
-            let before: bool = if a.until_ms != b.until_ms {
-                a.until_ms < b.until_ms
-            } else if a.key != b.key {
-                std.text.cmp(a.key.clone(), b.key.clone()) is .Less
-            } else {
-                a.park_generation < b.park_generation
-            }
-            if before {
-                best = i
-            }
+    due.sort_by(|a: ParkedRow, b: ParkedRow| -> std.Ordering {
+        if a.until_ms != b.until_ms {
+            std.Ord.cmp(a.until_ms, b.until_ms)
+        } else if a.key != b.key {
+            std.text.cmp(a.key.clone(), b.key.clone())
+        } else {
+            std.Ord.cmp(a.park_generation, b.park_generation)
         }
-        if have {
-            used[best] = true
-            sorted.push(due[best].clone())
-        }
-    }
+    })
     let out: Vec<WakeIntent> = []
-    for i in 0..sorted.len() {
-        let r: ParkedRow = sorted[i].clone()
+    for i in 0..due.len() {
+        let r: ParkedRow = due[i].clone()
         out.push(WakeIntent {
             key: r.key,
             park_generation: r.park_generation,

@@ -243,6 +243,7 @@ pub fn parse_read_options(req: http.Request) -> Result<ReadOptions, StreamError>
     let mut_live: LiveMode = .CatchUp
     let mut_cursor: Option<str> = .None
     let mut_timeout_ms: u64 = 25000u64
+    let mut_timeout_set: bool = false
     for pair in move pairs {
         let key: str = pair.0
         let value: str = pair.1
@@ -260,18 +261,31 @@ pub fn parse_read_options(req: http.Request) -> Result<ReadOptions, StreamError>
             mut_cursor = .Some(value)
         } else if key == "timeout_ms" {
             match parse_strict_u64(value.clone()) {
-                .Some(n) => mut_timeout_ms = n,
+                .Some(n) => {
+                    mut_timeout_ms = n
+                    mut_timeout_set = true
+                },
                 .None => return .Err(err_bad_request("invalid_timeout", "timeout_ms must be a non-negative integer")),
             }
         } else if key == "timeout" {
             match parse_strict_u64(value.clone()) {
-                .Some(n) => mut_timeout_ms = n * 1000u64,
+                .Some(n) => {
+                    mut_timeout_ms = n * 1000u64
+                    mut_timeout_set = true
+                },
                 .None => return .Err(err_bad_request("invalid_timeout", "timeout must be a non-negative integer")),
             }
         }
     }
     let if_none_match: Option<str> = req.header("If-None-Match")
-    .Ok(ReadOptions { offset: mut_offset, live: mut_live, cursor: mut_cursor, if_none_match, timeout_ms: mut_timeout_ms })
+    let timeout_ms: u64 = if mut_timeout_set {
+        mut_timeout_ms
+    } else if mut_live is .Sse {
+        SSE_DEFAULT_TIMEOUT_MS
+    } else {
+        mut_timeout_ms
+    }
+    .Ok(ReadOptions { offset: mut_offset, live: mut_live, cursor: mut_cursor, if_none_match, timeout_ms })
 }
 
 fn bytes_of_text(s: str) -> Vec<u8> {

@@ -348,3 +348,143 @@ test "offset tokens are opaque and sortable" {
     assert !is_valid_offset_token("now")
     assert offset_add(format_offset(5u64), 3u64) == .Some(format_offset(8u64))
 }
+
+test "live sse connects at tail, streams appends and closes" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = create_bytes(mut e, "live", 1000u64)?
+        let _ = append_text(mut e, "live", "a", 1001u64)?
+        let live: SseLive = Engine.sse_live_open(mut e, "live", .Some("now".clone()), .None, 1002u64, 60000u64)?
+        assert !live.base64 && live.offset == format_offset(1u64)
+        let s0: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1002u64)?
+        assert !s0.done && std.text.contains(s0.frames.clone(), "event: control")
+        assert std.text.contains(s0.frames.clone(), "\"upToDate\":true")
+        assert std.text.contains(s0.frames.clone(), "\"streamNextOffset\":\"${format_offset(1u64)}\"")
+        assert !std.text.contains(s0.frames.clone(), "event: data")
+        let _ = append_text(mut e, "live", "b", 1003u64)?
+        let s1: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1003u64)?
+        assert !s1.done && std.text.contains(s1.frames.clone(), "event: data")
+        assert std.text.contains(s1.frames.clone(), "data: b")
+        assert std.text.contains(s1.frames.clone(), "\"streamNextOffset\":\"${format_offset(2u64)}\"")
+        assert std.text.contains(s1.frames.clone(), "\"streamCursor\":")
+        let _ = Engine.close(mut e, "live", 1004u64)?
+        let s2: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1004u64)?
+        assert s2.done && std.text.contains(s2.frames.clone(), "\"streamClosed\":true")
+        assert !std.text.contains(s2.frames.clone(), "\"streamCursor\":")
+    }
+}
+
+test "live sse closes at the reconnect deadline and reconnects from offset" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = create_bytes(mut e, "live-t", 1000u64)?
+        let _ = append_text(mut e, "live-t", "a", 1001u64)?
+        let live: SseLive = Engine.sse_live_open(mut e, "live-t", .None, .None, 1002u64, 100u64)?
+        let s0: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1002u64)?
+        assert !s0.done && std.text.contains(s0.frames.clone(), "data: a")
+        assert s0.next_offset == format_offset(1u64)
+        let s1: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1102u64)?
+        assert s1.done && std.text.contains(s1.frames.clone(), "event: control")
+        assert std.text.contains(s1.frames.clone(), "\"upToDate\":true")
+        assert std.text.contains(s1.frames.clone(), "\"streamNextOffset\":\"${format_offset(1u64)}\"")
+        let _ = append_text(mut e, "live-t", "b", 1103u64)?
+        let live2: SseLive = Engine.sse_live_open(mut e, "live-t", .Some(s1.next_offset.clone()), .None, 1104u64, 60000u64)?
+        let s2: SseLiveStep = Engine.sse_live_step(mut e, mut live2, 1104u64)?
+        assert std.text.contains(s2.frames.clone(), "data: b")
+        assert !std.text.contains(s2.frames.clone(), "data: a")
+        assert s2.next_offset == format_offset(2u64)
+    }
+}
+
+test "live sse on a forked stream delivers inherited then fork data only" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = create_bytes(mut e, "src", 1000u64)?
+        let _ = append_text(mut e, "src", "abc", 1001u64)?
+        let fork_opts: CreateOptions = CreateOptions { content_type: .Some("text/plain"), fork_from: .Some("src"), fork_offset: .Some(format_offset(3u64)), ..CreateOptions.empty() }
+        let _ = Engine.create(mut e, "fork", fork_opts, 1002u64)?
+        let _ = append_text(mut e, "fork", "XYZ", 1003u64)?
+        let live: SseLive = Engine.sse_live_open(mut e, "fork", .None, .None, 1004u64, 60000u64)?
+        let s0: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1004u64)?
+        assert std.text.contains(s0.frames.clone(), "data: abcXYZ")
+        let _ = append_text(mut e, "fork", "!", 1005u64)?
+        let s1: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1005u64)?
+        assert std.text.contains(s1.frames.clone(), "data: !")
+        let _ = append_text(mut e, "src", "def", 1006u64)?
+        let s2: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1006u64)?
+        assert s2.frames.len() == 0u64 && !s2.done
+    }
+}
+
+test "live sse base64 encodes binary streams" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = Engine.create(mut e, "bin-live", CreateOptions { content_type: .Some("application/octet-stream"), ..CreateOptions.empty() }, 1000u64)?
+        let raw: Vec<u8> = [1u8, 2u8, 3u8]
+        let _ = Engine.append(mut e, "bin-live", raw, AppendOptions { content_type: .Some("application/octet-stream"), ..AppendOptions.empty() }, 1001u64)?
+        let live: SseLive = Engine.sse_live_open(mut e, "bin-live", .None, .None, 1002u64, 60000u64)?
+        assert live.base64
+        let s0: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1002u64)?
+        assert std.text.contains(s0.frames.clone(), "data: AQID")
+        assert std.text.contains(s0.frames.clone(), "event: control")
+    }
+}
+
+struct LiveTaskState {
+    engine: Engine
+    live: SseLive
+}
+
+fn live_task_append(shared: std.sync.Shared<std.sync.Mutex<LiveTaskState>>) -> Result<AppendOutcome, StreamError> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<LiveTaskState, Result<AppendOutcome, StreamError>>(shared, { mut st: LiveTaskState =>
+        try { append_text(mut st.engine, "task-live", "from-task", 1002u64)? }
+    })
+}
+
+fn live_task_step(shared: std.sync.Shared<std.sync.Mutex<LiveTaskState>>) -> Option<SseLiveStep> needs { std.sys.Fs } {
+    std.sync.Shared.with_mutex<LiveTaskState, Option<SseLiveStep>>(shared, { mut st: LiveTaskState =>
+        let lv: SseLive = st.live.clone()
+        match Engine.sse_live_step(mut st.engine, mut lv, 1002u64) {
+            .Ok(step) => {
+                st.live = lv
+                .Some(step)
+            },
+            .Err(_) => .None,
+        }
+    })
+}
+
+test "live sse receives appends from another task" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let e: Engine = Engine.new_memory()
+        let _ = create_bytes(mut e, "task-live", 1000u64)?
+        let live: SseLive = Engine.sse_live_open(mut e, "task-live", .Some("now".clone()), .None, 1001u64, 60000u64)?
+        let shared: std.sync.Shared<std.sync.Mutex<LiveTaskState>> = std.sync.Shared.new_mutex<LiveTaskState>(LiveTaskState { engine: e, live })
+        let got: bool = scope {
+            let appender: std.tasks.Task<(), std.tasks.NoError> = fork {
+                std.tasks.sleep(std.time.millis(20i64)) ?? ()
+                let _ = live_task_append(shared)
+            }
+            let found: bool = false
+            let tries: u64 = 0u64
+            while tries < 200u64 && !found {
+                match live_task_step(shared) {
+                    .Some(step) => {
+                        if std.text.contains(step.frames.clone(), "data: from-task") {
+                            found = true
+                        }
+                    },
+                    .None => {},
+                }
+                if !found {
+                    std.tasks.sleep(std.time.millis(5i64)) ?? ()
+                }
+                tries = tries + 1u64
+            }
+            let _ = std.tasks.Task.join_ok<()>(move appender)
+            found
+        }
+        std.sync.Shared.release_mutex(move shared)
+        assert got
+    }
+}

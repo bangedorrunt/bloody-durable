@@ -600,3 +600,135 @@ pub layer DurableStreamsApp(move root: str, move seed: [u8; 32], move base_url: 
         })
     }
 }
+
+fn sse_live_head(live: SseLive) -> http.ResponseHead {
+    let head0: http.ResponseHead = http.ResponseHead.sse()
+    let head: http.ResponseHead = head0.with_header("Content-Type", "text/event-stream") ?? http.ResponseHead.sse()
+    let head2: http.ResponseHead = if live.base64 {
+        head.with_header("stream-sse-data-encoding", "base64") ?? http.ResponseHead.sse()
+    } else {
+        head
+    }
+    let head3: http.ResponseHead = head2.with_header("Cache-Control", "no-store") ?? http.ResponseHead.sse()
+    let head4: http.ResponseHead = head3.with_header("Stream-Next-Offset", live.offset.clone()) ?? http.ResponseHead.sse()
+    if live.closed {
+        head4.with_header("Stream-Closed", "true") ?? http.ResponseHead.sse()
+    } else {
+        head4
+    }
+}
+
+/// The `http.Exchange` layer serving Durable Streams, including live SSE
+/// (`GET ?live=sse`) as a streaming `Outcome.Pull` response. Normal requests
+/// return buffered `Outcome.Reply` responses. Serve it with
+/// `http.serve_exchange` and a small `ServeOptions.tick_ms` (for example 5 ms)
+/// so live SSE connections poll for new data and reconnect deadlines.
+pub layer DurableStreamsExchange(move root: str, move seed: [u8; 32], move base_url: str): http.Exchange needs { std.sys.Clock, std.sys.Fs, http.Client } {
+    let state: std.sync.Shared<std.sync.Mutex<ServerState>> = server_state_shared(move root, seed, move base_url)
+    let live: std.sync.Shared<std.sync.Mutex<Map<str, SseLive>>> = std.sync.Shared.new_mutex<Map<str, SseLive>>(Map.new())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Put, "/*path", 1u32)?
+        b.add(http.Method.Post, "/*path", 2u32)?
+        b.add(http.Method.Get, "/*path", 3u32)?
+        b.add(http.Method.Head, "/*path", 4u32)?
+        b.add(http.Method.Delete, "/*path", 5u32)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) {
+            return http.Outcome.Reply(res)
+        }
+        let now_ms: u64 = now_ms_from_clock()
+        let path: str = std.text.from_utf8_lossy(req.path())
+        let segs: Vec<str> = path_segments(path.clone())
+        if segs.len() > 0u64 && segs[0] == "__ds" {
+            let resp: http.Response = std.sync.Shared.with_mutex<ServerState, http.Response>(state, { mut st: ServerState =>
+                ServerState.ensure_loaded(mut st)
+                handle_ds(mut st, mut req, segs, now_ms)
+            })
+            return http.Outcome.Reply(resp)
+        }
+        let stream_path: str = if std.text.starts_with(path.clone(), "/") { path[1..].clone() } else { path.clone() }
+        if req.method() is .Get {
+            match parse_read_options(req) {
+                .Ok(opts) => {
+                    if opts.live is .Sse {
+                        let opened: Result<SseLive, StreamError> = std.sync.Shared.with_mutex<ServerState, Result<SseLive, StreamError>>(state, { mut st: ServerState =>
+                            ServerState.ensure_loaded(mut st)
+                            process_due_webhooks(mut st, now_ms)
+                            Engine.sse_live_open(mut st.engine, stream_path.clone(), opts.offset.clone(), opts.cursor.clone(), now_ms, opts.timeout_ms)
+                        })
+                        match opened {
+                            .Ok(lv) => {
+                                let key: str = "${meta.conn_id.raw()}"
+                                std.sync.Shared.with_mutex<Map<str, SseLive>, ()>(live, { mut m: Map<str, SseLive> =>
+                                    m.insert(key.clone(), lv.clone())
+                                })
+                                return http.Outcome.Pull { head: sse_live_head(lv), flight: http.FlightId.new(meta.conn_id.raw()) }
+                            },
+                            .Err(err) => return http.Outcome.Reply(error_response(err)),
+                        }
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
+        let resp: http.Response = std.sync.Shared.with_mutex<ServerState, http.Response>(state, { mut st: ServerState =>
+            ServerState.ensure_loaded(mut st)
+            process_due_webhooks(mut st, now_ms)
+            handle_stream(mut st, mut req, stream_path, now_ms)
+        })
+        http.Outcome.Reply(resp)
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let key: str = "${flight.raw()}"
+        let now_ms: u64 = now_ms_from_clock()
+        let live_opt: Option<SseLive> = std.sync.Shared.with_mutex<Map<str, SseLive>, Option<SseLive>>(live, { mut m: Map<str, SseLive> =>
+            m.remove(key.clone())
+        })
+        let lv: SseLive = match live_opt {
+            .Some(v) => v,
+            .None => return http.PullStep.Done,
+        }
+        let stepped: Result<SseLiveStep, StreamError> = std.sync.Shared.with_mutex<ServerState, Result<SseLiveStep, StreamError>>(state, { mut st: ServerState =>
+            ServerState.ensure_loaded(mut st)
+            Engine.sse_live_step(mut st.engine, mut lv, now_ms)
+        })
+        match stepped {
+            .Ok(step) => {
+                if step.frames.len() > 0u64 {
+                    out.push_str(step.frames.clone())
+                }
+                if step.done {
+                    http.PullStep.Done
+                } else {
+                    let updated: SseLive = SseLive {
+                        offset: step.next_offset.clone(),
+                        cursor: step.cursor.clone(),
+                        done: false,
+                        closed: step.closed,
+                        ..lv.clone()
+                    }
+                    std.sync.Shared.with_mutex<Map<str, SseLive>, ()>(live, { mut m: Map<str, SseLive> =>
+                        m.insert(key.clone(), updated.clone())
+                    })
+                    if step.frames.len() > 0u64 {
+                        http.PullStep.More
+                    } else {
+                        http.PullStep.Wait
+                    }
+                }
+            },
+            .Err(_) => http.PullStep.Abort,
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let key: str = "${meta.conn_id.raw()}"
+        std.sync.Shared.with_mutex<Map<str, SseLive>, ()>(live, { mut m: Map<str, SseLive> =>
+            let _ = m.remove(key.clone())
+        })
+    }
+}

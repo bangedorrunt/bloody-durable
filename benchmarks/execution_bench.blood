@@ -108,6 +108,38 @@ pub fn bench_journal_put_row(mut b: std.perf.Bencher) -> u64 {
     }
 }
 
+pub fn bench_journal_rows_snapshot(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.MemFs } {
+        let j: durable_execution.Journal = durable_execution.Journal.new_memory()
+        for i in 0..100u64 {
+            let key: str = "jr-${i}"
+            let row: durable_execution.JournalRow = durable_execution.JournalRow.new(key, 8u64, "w", 1000u64)
+            let _ = durable_execution.Journal.put_row(mut j, row, 1000u64)
+        }
+        let acc: u64 = 0u64
+        while b.step() {
+            let rows: Vec<durable_execution.JournalRow> = durable_execution.Journal.rows_snapshot(j)
+            acc = acc.wrapping_add(rows.len())
+        }
+        acc
+    }
+}
+
+pub fn bench_plan_retry(mut b: std.perf.Bencher) -> u64 {
+    let policy: durable_execution.BackoffPolicy = .Exponential { base_ms: 100u64, factor: 2u64, cap_ms: 30000u64 }
+    let acc: u64 = 0u64
+    while b.step() {
+        let attempt: u64 = acc % 20u64 + 1u64
+        match durable_execution.plan_retry(attempt, 20u64, policy, 1000u64) {
+            .Backoff { delay_ms, .. } => {
+                acc = acc.wrapping_add(delay_ms + 1u64)
+            },
+            _ => {},
+        }
+    }
+    acc
+}
+
 pub fn bench_cron_next(mut b: std.perf.Bencher) -> u64 {
     let s: durable_execution.CronSchedule = match durable_execution.parse_cron("*/15 9-17 * * MON-FRI") {
         .Ok(v) => v,

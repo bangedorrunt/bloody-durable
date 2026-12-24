@@ -178,6 +178,10 @@ pub fn AppendOptions.empty() -> AppendOptions {
     }
 }
 
+/// Default SSE connection lifetime before the server closes it so clients
+/// reconnect from the last `streamNextOffset` (protocol §5.8, ~60 s).
+pub const SSE_DEFAULT_TIMEOUT_MS: u64 = 60000u64
+
 /// Read mode for `GET`.
 @derive(std.Eq, std.Show, Copy)
 pub enum LiveMode {
@@ -204,7 +208,7 @@ pub fn ReadOptions.long_poll(offset: Option<str>, cursor: Option<str>, timeout_m
 }
 
 pub fn ReadOptions.sse(offset: Option<str>, cursor: Option<str>) -> ReadOptions {
-    ReadOptions { offset: offset.clone(), live: .Sse, cursor: cursor.clone(), if_none_match: .None, timeout_ms: 25000 }
+    ReadOptions { offset: offset.clone(), live: .Sse, cursor: cursor.clone(), if_none_match: .None, timeout_ms: SSE_DEFAULT_TIMEOUT_MS }
 }
 
 /// Result of `PUT` create: `201` created, `200` idempotent match.
@@ -247,6 +251,33 @@ pub struct ReadOutcome {
 pub struct SseEvent {
     pub event: str
     pub data: str
+}
+
+/// Live SSE connection state: the next offset to read from, the cursor to
+/// advance, the reconnect deadline and whether the stream is base64-encoded.
+@derive(std.Eq, std.Show)
+pub struct SseLive {
+    pub path: str
+    pub offset: str
+    pub cursor: Option<str>
+    pub deadline_ms: u64
+    pub base64: bool
+    pub started: bool
+    pub done: bool
+    pub closed: bool
+}
+
+/// One live SSE poll step: the frames to emit (data + control, or a control
+/// on timeout/closure), whether the connection should close, and the latest
+/// offset/cursor/state.
+@derive(std.Eq, std.Show)
+pub struct SseLiveStep {
+    pub frames: str
+    pub done: bool
+    pub next_offset: str
+    pub cursor: Option<str>
+    pub up_to_date: bool
+    pub closed: bool
 }
 
 /// A subscription stream link: explicit or glob-matched.

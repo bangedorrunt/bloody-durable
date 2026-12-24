@@ -136,16 +136,18 @@ ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `bench_plan_park` | 3.91 | 5.82 | 2.0 MiB |
-| `bench_backoff` | 3.17 | 3.20 | 2.0 MiB |
-| `bench_cron_next` | 39.63 | 79.51 | 2.1 MiB |
-| `bench_saga_rollback` | 98.33 | 99.89 | 2.0 MiB |
-| `bench_journal_put_row` | 147.1 | 412.6 | 8.8 MiB |
-| `bench_engine_park_wake` | 666.5 | 691.1 | 12.5 MiB |
-| `bench_engine_start_settle` | 774.4 | 1802.7 | 21.3 MiB |
-| `bench_engine_claim_heartbeat` | 987.5 | 1035.7 | 16.5 MiB |
-| `bench_runtime_execute` | 2290.8 | 2937.1 | 20.8 MiB |
-| `bench_runtime_replay` | 2928.9 | 3009.3 | 4.4 MiB |
+| `bench_plan_park` | 0.25 | 0.25 | 2.0 MiB |
+| `bench_plan_retry` | 1.92 | 1.97 | 2.0 MiB |
+| `bench_backoff` | 1.96 | 2.30 | 2.0 MiB |
+| `bench_cron_next` | 39.93 | 43.38 | 2.2 MiB |
+| `bench_saga_rollback` | 99.82 | 102.30 | 2.1 MiB |
+| `bench_journal_put_row` | 141.70 | 146.90 | 5.2 MiB |
+| `bench_journal_rows_snapshot` | 2164.60 | 2201.40 | 2.7 MiB |
+| `bench_engine_park_wake` | 670.10 | 738.20 | 17.0 MiB |
+| `bench_engine_start_settle` | 742.00 | 784.70 | 14.7 MiB |
+| `bench_engine_claim_heartbeat` | 962.20 | 1120.30 | 16.4 MiB |
+| `bench_runtime_execute` | 2258.60 | 2295.00 | 18.9 MiB |
+| `bench_runtime_replay` | 2849.10 | 2944.80 | 4.4 MiB |
 
 Engine/runtime benchmarks reset the in-memory engine every 4096 iterations so
 peak RSS reflects steady-state work rather than unbounded key accumulation.
@@ -155,7 +157,7 @@ peak RSS reflects steady-state work rather than unbounded key accumulation.
 ```blood
 Dep {
     name: "durable_execution"
-    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", branch: "main", path: "durable_execution" }
+    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable_execution" }
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }
 ```
@@ -169,8 +171,10 @@ for the workspace grants those packages need. From a local checkout use
 - Time is always passed in as `now_ms`; the engine never reads the wall clock.
 - The in-memory journal keeps all events; file-backed journals snapshot and
   append to per-run `durable_stream` streams.
-- `recover_from_streams` sorts events by `seq` with a simple selection loop;
-  it is intended for recovery, not hot-path reads.
+- `recover_from_streams` sorts events by `seq` with a stable `sort_by`
+  (`O(n log n)`); `due_wakes` uses the same stable sort by
+  `(until_ms, key, park_generation)`. Recovery is still intended for startup,
+  not hot-path reads.
 - `Engine` is single-writer per instance; cross-process coordination is the
   caller's job (the generation fence rejects stale writers).
 - Saga compensation is planned and journaled by `durable_execution`; the

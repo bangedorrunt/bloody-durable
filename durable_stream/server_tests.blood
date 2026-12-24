@@ -167,3 +167,140 @@ test "loopback webhook delivery is signed and auto-acks done" {
         assert std.text.contains(sub_json.clone(), "\"acked_offset\":\"${format_offset(5u64)}\"")
     }
 }
+
+fn make_exchange_request(raw: str) -> http.Request fails { std.NotFound } {
+    let bytes: Vec<u8> = std.bytes.of_str(raw.clone())
+    let scan: u64 = 0u64
+    let parsed: http.Parsed = http.next_request(bytes.view_of(), mut scan, 1048576u64)
+    match parsed {
+        .Whole { req: wire } => {
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            rx.push_bytes(bytes.view_of())
+            let r: http.Request = http.Request.from_wire(wire, move rx)
+            r.route_id = 3u32
+            r.match_status = 200u16
+            r
+        },
+        _ => fail std.NotFound {},
+    }
+}
+
+fn exchange_meta() -> http.RequestMeta {
+    http.RequestMeta { conn_id: http.ConnId { slot: 1u32, gen: 1u32 }, route_id: 3u32 }
+}
+
+test "exchange live sse streams data, control, closure and timeout" {
+    provide { DurableStreamsExchange("", TEST_SEED, "http://local"), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let meta: http.RequestMeta = exchange_meta()
+        let put_req: http.Request = make_exchange_request("PUT /live HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n")?
+        match http.Exchange.handle(meta, mut put_req, http.CompletedBody.Empty) {
+            .Reply(resp) => assert resp.status == 201u16,
+            _ => assert false,
+        }
+        let post_req: http.Request = make_exchange_request("POST /live HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 1\r\n\r\na")?
+        match http.Exchange.handle(meta, mut post_req, http.CompletedBody.Empty) {
+            .Reply(resp) => assert resp.status == 204u16,
+            _ => assert false,
+        }
+        let get_req: http.Request = make_exchange_request("GET /live?offset=now&live=sse HTTP/1.1\r\nHost: x\r\n\r\n")?
+        let flight: http.FlightId = match http.Exchange.handle(meta, mut get_req, http.CompletedBody.Empty) {
+            .Pull { head, flight } => {
+                assert head.status == 200u16
+                assert head.header("content-type") == .Some("text/event-stream")
+                assert head.header("cache-control") == .Some("no-store")
+                assert head.header("stream-sse-data-encoding") is .None
+                flight
+            },
+            _ => {
+                assert false
+                return
+            },
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let step0: http.PullStep = http.Exchange.pull(meta, flight, mut buf)
+        assert step0 is .More
+        let text0: str = std.text.from_utf8_lossy(buf.view_of())
+        assert std.text.contains(text0.clone(), "event: control")
+        assert std.text.contains(text0.clone(), "\"upToDate\":true")
+        assert std.text.contains(text0.clone(), "\"streamNextOffset\":\"${format_offset(1u64)}\"")
+        let post2: http.Request = make_exchange_request("POST /live HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 1\r\n\r\nb")?
+        match http.Exchange.handle(meta, mut post2, http.CompletedBody.Empty) {
+            .Reply(resp) => assert resp.status == 204u16,
+            _ => assert false,
+        }
+        buf.clear()
+        let step1: http.PullStep = http.Exchange.pull(meta, flight, mut buf)
+        assert step1 is .More
+        let text1: str = std.text.from_utf8_lossy(buf.view_of())
+        assert std.text.contains(text1.clone(), "event: data")
+        assert std.text.contains(text1.clone(), "data: b")
+        assert std.text.contains(text1.clone(), "\"streamNextOffset\":\"${format_offset(2u64)}\"")
+        let close_req: http.Request = make_exchange_request("POST /live HTTP/1.1\r\nHost: x\r\nStream-Closed: true\r\nContent-Length: 0\r\n\r\n")?
+        match http.Exchange.handle(meta, mut close_req, http.CompletedBody.Empty) {
+            .Reply(resp) => assert resp.status == 204u16,
+            _ => assert false,
+        }
+        buf.clear()
+        let step2: http.PullStep = http.Exchange.pull(meta, flight, mut buf)
+        assert step2 is .Done
+        let text2: str = std.text.from_utf8_lossy(buf.view_of())
+        assert std.text.contains(text2.clone(), "\"streamClosed\":true")
+        assert !std.text.contains(text2.clone(), "\"streamCursor\":")
+
+        let put_t: http.Request = make_exchange_request("PUT /live-t HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n")?
+        match http.Exchange.handle(meta, mut put_t, http.CompletedBody.Empty) {
+            .Reply(resp) => assert resp.status == 201u16,
+            _ => assert false,
+        }
+        let get_t: http.Request = make_exchange_request("GET /live-t?offset=now&live=sse&timeout_ms=100 HTTP/1.1\r\nHost: x\r\n\r\n")?
+        let flight_t: http.FlightId = match http.Exchange.handle(meta, mut get_t, http.CompletedBody.Empty) {
+            .Pull { flight, .. } => flight,
+            _ => {
+                assert false
+                return
+            },
+        }
+        buf.clear()
+        assert http.Exchange.pull(meta, flight_t, mut buf) is .More
+        std.sys.Clock.Test.advance(std.time.millis(100i64))
+        buf.clear()
+        let step_t: http.PullStep = http.Exchange.pull(meta, flight_t, mut buf)
+        assert step_t is .Done
+        let text_t: str = std.text.from_utf8_lossy(buf.view_of())
+        assert std.text.contains(text_t.clone(), "event: control")
+        assert std.text.contains(text_t.clone(), "\"upToDate\":true")
+    }
+}
+
+test "exchange live sse advertises base64 for binary streams" {
+    provide { DurableStreamsExchange("", TEST_SEED, "http://local"), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let meta: http.RequestMeta = exchange_meta()
+        let put_req: http.Request = make_exchange_request("PUT /bin HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\n\r\n")?
+        match http.Exchange.handle(meta, mut put_req, http.CompletedBody.Empty) {
+            .Reply(resp) => assert resp.status == 201u16,
+            _ => assert false,
+        }
+        let get_req: http.Request = make_exchange_request("GET /bin?offset=now&live=sse HTTP/1.1\r\nHost: x\r\n\r\n")?
+        match http.Exchange.handle(meta, mut get_req, http.CompletedBody.Empty) {
+            .Pull { head, flight } => {
+                assert head.header("stream-sse-data-encoding") == .Some("base64")
+                let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                assert http.Exchange.pull(meta, flight, mut buf) is .More
+                http.Exchange.on_close(meta, http.StreamCloseReason.Closed)
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "read options default sse timeout is 60s and long-poll is 25s" {
+    let sse_req: http.Request = make_exchange_request("GET /x?offset=now&live=sse HTTP/1.1\r\nHost: x\r\n\r\n")?
+    let sse_opts: ReadOptions = parse_read_options(sse_req)?
+    assert sse_opts.timeout_ms == 60000u64
+    let explicit_req: http.Request = make_exchange_request("GET /x?offset=now&live=sse&timeout=5 HTTP/1.1\r\nHost: x\r\n\r\n")?
+    let explicit_opts: ReadOptions = parse_read_options(explicit_req)?
+    assert explicit_opts.timeout_ms == 5000u64
+    let lp_req: http.Request = make_exchange_request("GET /x?offset=now&live=long-poll HTTP/1.1\r\nHost: x\r\n\r\n")?
+    let lp_opts: ReadOptions = parse_read_options(lp_req)?
+    assert lp_opts.timeout_ms == 25000u64
+}

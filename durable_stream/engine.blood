@@ -839,53 +839,155 @@ pub fn Engine.read(mut engine: Engine, path: str, opts: ReadOptions, now_ms: u64
     })
 }
 
+fn sse_data_frame(body: Vec<u8>, text_mode: bool) -> str {
+    let out: str = "event: data\n"
+    if text_mode {
+        let payload: str = std.text.from_utf8_lossy(body)
+        for line in std.text.split(payload, "\n") {
+            out.push("data: ")
+            out.push(line)
+            out.push("\n")
+        }
+    } else {
+        let encoded: str = std.enc.base64_str(body, std.enc.Base64.Standard)
+        out.push("data: ")
+        out.push(encoded)
+        out.push("\n")
+    }
+    out.push("\n")
+    out
+}
+
+fn sse_control_frame(next_offset: str, cursor: Option<str>, up_to_date: bool, closed: bool) -> str {
+    let control = std.json.object()
+    control.push("streamNextOffset", std.json.Value.Str { value: next_offset.clone() })
+    if !closed {
+        match cursor {
+            .Some(c) => control.push("streamCursor", std.json.Value.Str { value: c.clone() }),
+            .None => {},
+        }
+    }
+    if up_to_date || closed {
+        control.push("upToDate", std.json.Value.Bool { value: true })
+    }
+    if closed {
+        control.push("streamClosed", std.json.Value.Bool { value: true })
+    }
+    let out: str = "event: control\ndata: "
+    out.push(std.json.encode(control.finish()))
+    out.push("\n\n")
+    out
+}
+
 /// Builds an SSE response body for the stream from `offset`: one data event
 /// with the available batch (if any), then a control event with the next
-/// offset, cursor, up-to-date flag and closure flag.
+/// offset, cursor, up-to-date flag and closure flag. This is the single-shot
+/// form; `Engine.sse_live_open` / `Engine.sse_live_step` implement the live
+/// streaming mode.
 pub fn Engine.sse_body(mut engine: Engine, path: str, offset: Option<str>, cursor: Option<str>, now_ms: u64) -> Result<(ReadOutcome, str, bool), StreamError> needs { std.sys.Fs } {
     let read_opts: ReadOptions = ReadOptions { offset: offset.clone(), live: .Sse, cursor: cursor.clone(), if_none_match: .None, timeout_ms: 0u64 }
     let outcome: ReadOutcome = Engine.read(mut engine, path.clone(), read_opts, now_ms)?
     let meta: StreamMeta = Engine.head(mut engine, path, now_ms)?
     let text_mode: bool = is_text_content_type(meta.content_type.clone())
     let mut_sse: str = ""
-    let mut_b64: bool = false
     if outcome.body.len() > 0u64 {
-        mut_sse.push("event: data\n")
-        if text_mode {
-            let payload: str = std.text.from_utf8_lossy(outcome.body)
-            for line in std.text.split(payload, "\n") {
-                mut_sse.push("data: ")
-                mut_sse.push(line)
-                mut_sse.push("\n")
-            }
-        } else {
-            mut_b64 = true
-            let encoded: str = std.enc.base64_str(outcome.body, std.enc.Base64.Standard)
-            mut_sse.push("data: ")
-            mut_sse.push(encoded)
-            mut_sse.push("\n")
-        }
-        mut_sse.push("\n")
+        mut_sse.push(sse_data_frame(outcome.body.clone(), text_mode))
     }
-    let control = std.json.object()
-    control.push("streamNextOffset", std.json.Value.Str { value: outcome.next_offset.clone() })
-    match outcome.cursor {
-        .Some(c) => {
-            if !outcome.closed {
-                control.push("streamCursor", std.json.Value.Str { value: c.clone() })
+    mut_sse.push(sse_control_frame(outcome.next_offset.clone(), outcome.cursor.clone(), outcome.up_to_date, outcome.closed))
+    .Ok((outcome, mut_sse, !text_mode))
+}
+
+/// Opens a live SSE connection at `offset` (`None`/`-1` from the beginning,
+/// `now` from the tail, or a concrete offset). The connection closes after
+/// `timeout_ms` so clients reconnect with the last `streamNextOffset`.
+pub fn Engine.sse_live_open(mut engine: Engine, path: str, offset: Option<str>, cursor: Option<str>, now_ms: u64, timeout_ms: u64) -> Result<SseLive, StreamError> needs { std.sys.Fs } {
+    let meta: StreamMeta = Engine.head(mut engine, path.clone(), now_ms)?
+    let base64: bool = !is_text_content_type(meta.content_type.clone())
+    let tail_pos: u64 = match parse_offset(meta.tail.clone()) {
+        .Some(n) => n,
+        .None => return .Err(err_io("stream has an invalid tail offset")),
+    }
+    let start: u64 = match offset {
+        .None => 0u64,
+        .Some(off) => {
+            if off == OFFSET_BEGIN {
+                0u64
+            } else if off == OFFSET_NOW {
+                tail_pos
+            } else {
+                match parse_offset(off) {
+                    .Some(n) => {
+                        if n > tail_pos {
+                            return .Err(err_bad_request("offset_beyond_tail", "offset is past the stream tail"))
+                        }
+                        n
+                    },
+                    .None => return .Err(err_bad_request("invalid_offset", "offset is not a valid offset token")),
+                }
             }
         },
-        .None => {},
     }
-    if outcome.up_to_date {
-        control.push("upToDate", std.json.Value.Bool { value: true })
+    let cur: Option<str> = .Some(generate_cursor(now_ms, cursor))
+    let deadline: u64 = now_ms + timeout_ms
+    .Ok(SseLive {
+        path: path.clone(),
+        offset: format_offset(start),
+        cursor: cur,
+        deadline_ms: deadline,
+        base64,
+        started: false,
+        done: false,
+        closed: meta.closed,
+    })
+}
+
+/// Polls one live SSE connection: reads the next batch from `live.offset`,
+/// emits a data event plus a control event when data is available, emits an
+/// initial control event when connecting at the tail, emits a final
+/// `streamClosed` control event when the stream closes, and closes the
+/// connection at the reconnect deadline.
+pub fn Engine.sse_live_step(mut engine: Engine, mut live: SseLive, now_ms: u64) -> Result<SseLiveStep, StreamError> needs { std.sys.Fs } {
+    if live.done {
+        return .Ok(SseLiveStep { frames: "", done: true, next_offset: live.offset.clone(), cursor: live.cursor.clone(), up_to_date: true, closed: live.closed })
     }
-    if outcome.closed {
-        control.push("streamClosed", std.json.Value.Bool { value: true })
+    let read_opts: ReadOptions = ReadOptions { offset: .Some(live.offset.clone()), live: .Sse, cursor: live.cursor.clone(), if_none_match: .None, timeout_ms: 0u64 }
+    let outcome: ReadOutcome = Engine.read(mut engine, live.path.clone(), read_opts, now_ms)?
+    let text_mode: bool = !live.base64
+    let frames: str = ""
+    let mut_done: bool = false
+    if outcome.body.len() > 0u64 {
+        frames.push(sse_data_frame(outcome.body.clone(), text_mode))
+        frames.push(sse_control_frame(outcome.next_offset.clone(), outcome.cursor.clone(), outcome.up_to_date, outcome.closed))
+        live.started = true
+        if outcome.closed {
+            mut_done = true
+        } else if outcome.up_to_date && now_ms >= live.deadline_ms {
+            mut_done = true
+        }
+    } else if outcome.closed {
+        frames.push(sse_control_frame(outcome.next_offset.clone(), outcome.cursor.clone(), true, true))
+        live.started = true
+        mut_done = true
+    } else if !live.started {
+        frames.push(sse_control_frame(outcome.next_offset.clone(), outcome.cursor.clone(), true, false))
+        live.started = true
+        if now_ms >= live.deadline_ms {
+            mut_done = true
+        }
+    } else if now_ms >= live.deadline_ms {
+        frames.push(sse_control_frame(outcome.next_offset.clone(), outcome.cursor.clone(), true, false))
+        mut_done = true
     }
-    mut_sse.push("event: control\n")
-    mut_sse.push("data: ")
-    mut_sse.push(std.json.encode(control.finish()))
-    mut_sse.push("\n\n")
-    .Ok((outcome, mut_sse, mut_b64))
+    live.offset = outcome.next_offset.clone()
+    live.cursor = outcome.cursor.clone()
+    live.done = mut_done
+    live.closed = outcome.closed
+    .Ok(SseLiveStep {
+        frames,
+        done: mut_done,
+        next_offset: outcome.next_offset.clone(),
+        cursor: outcome.cursor.clone(),
+        up_to_date: outcome.up_to_date,
+        closed: outcome.closed,
+    })
 }
