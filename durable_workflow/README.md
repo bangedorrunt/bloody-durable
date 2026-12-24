@@ -50,7 +50,6 @@ No Rust, C, or FFI.
 | `engine.blood` | `run_workflow`, `run_workflow_saga`, `run_registered`, `invoke_action`, queries, cancel, signal, history, join |
 | `workflow_tests.blood` | Workflow behavior tests (14) |
 | `verify_tests.blood` | `pkg/verify` replay model, mutation gate, property tests (5) |
-| `bench.blood` | Benchmarks (6) |
 
 ## Quick start
 
@@ -121,16 +120,18 @@ A complete runnable demo is in
 
 ## Benchmarks
 
-`blood bench -k bench_` (Blood 0.0.21, `-O3`, Apple arm64; median ns/iter):
+`blood bench -k bench_` from the repository root (benchmarks live in the
+[`benchmarks`](../benchmarks) package; Blood 0.0.21, `-O3`, Apple arm64; median
+ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `bench_registry_lookup` | 40.79 | 41.44 | 2.0 MiB |
-| `bench_join_workflows` | 333.9 | 339.1 | 2.6 MiB |
-| `bench_workflow_history` | 496.2 | 499.7 | 2.5 MiB |
-| `bench_workflow_saga_rollback` | 2789.6 | 3273.6 | 23.9 MiB |
-| `bench_workflow_run` | 3388.2 | 3421.8 | 6.6 MiB |
-| `bench_workflow_replay` | 4280.3 | 4315.3 | 4.7 MiB |
+| `bench_registry_lookup` | 43.35 | 77.01 | 2.0 MiB |
+| `bench_join_workflows` | 448.8 | 5440.3 | 2.7 MiB |
+| `bench_workflow_history` | 525.3 | 1423.7 | 2.6 MiB |
+| `bench_workflow_saga_rollback` | 3200.8 | 5860.6 | 31.1 MiB |
+| `bench_workflow_run` | 3430.8 | 4204.7 | 8.6 MiB |
+| `bench_workflow_replay` | 4442.9 | 15387 | 6.5 MiB |
 
 Run/replay/saga benchmarks reset the in-memory engine every 4096 iterations
 so peak RSS reflects steady-state work.

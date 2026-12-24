@@ -43,7 +43,6 @@ No Rust, C, or FFI. Built on Blood 0.0.21 and the first-party `http` package.
 | `engine_tests.blood` | Engine behavior tests (19) |
 | `server_tests.blood` | Loopback HTTP server/client tests (6) |
 | `verify_tests.blood` | `pkg/verify` models, mutation gates, property tests (10) |
-| `bench.blood` | Benchmarks (7) |
 
 ## Quick start
 
@@ -133,17 +132,19 @@ Client methods need `http.Call`; in tests or examples provide
 
 ## Benchmarks
 
-`blood bench -k bench_` (Blood 0.0.21, `-O3`, Apple arm64; median ns/iter):
+`blood bench -k bench_` from the repository root (benchmarks live in the
+[`benchmarks`](../benchmarks) package; Blood 0.0.21, `-O3`, Apple arm64; median
+ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `bench_offset_format_parse` | 70.86 | 71.33 | 2.0 MiB |
-| `bench_glob_match` | 92.11 | 98.56 | 2.0 MiB |
-| `bench_subscription_hash` | 176.8 | 185.9 | 2.1 MiB |
-| `bench_json_flatten` | 320.7 | 329.3 | 2.1 MiB |
-| `bench_engine_sse_body` | 771.6 | 791.8 | 2.4 MiB |
-| `bench_engine_append_read` | 1461.9 | 1471.7 | 2.4 MiB |
-| `bench_engine_json_append` | 1947.4 | 1956.8 | 2.4 MiB |
+| `bench_offset_format_parse` | 74.95 | 75.58 | 2.0 MiB |
+| `bench_glob_match` | 92.17 | 252.1 | 2.0 MiB |
+| `bench_subscription_hash` | 192.2 | 214.2 | 2.2 MiB |
+| `bench_json_flatten` | 340.3 | 540.4 | 2.2 MiB |
+| `bench_engine_sse_body` | 799.1 | 1759.7 | 2.4 MiB |
+| `bench_engine_append_read` | 1543.7 | 2884.1 | 2.4 MiB |
+| `bench_engine_json_append` | 2127.3 | 4939.6 | 2.4 MiB |
 
 ## Using it from another package
 

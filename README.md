@@ -90,22 +90,22 @@ Run them with `blood test durable_stream`, `blood test durable_execution`, and
 
 ## Benchmarks
 
-`blood bench -k bench_` runs 23 benchmarks across the three packages (Blood
-0.0.21, `-O3`, Apple arm64). Highlights (median ns/iter):
+`blood bench -k bench_` runs 23 benchmarks from the `benchmarks` workspace
+package (Blood 0.0.21, `-O3`, Apple arm64). Highlights (median ns/iter):
 
 | Package | Benchmark | ns/iter |
 | --- | --- | ---: |
-| durable_stream | `bench_offset_format_parse` | 70.86 |
-| durable_stream | `bench_engine_append_read` | 1461.9 |
-| durable_stream | `bench_engine_json_append` | 1947.4 |
-| durable_execution | `bench_plan_park` | 0.23 |
-| durable_execution | `bench_cron_next` | 36.70 |
-| durable_execution | `bench_engine_start_settle` | 734.3 |
-| durable_execution | `bench_runtime_execute` | 2232.2 |
-| durable_execution | `bench_runtime_replay` | 2887.6 |
-| durable_workflow | `bench_registry_lookup` | 40.79 |
-| durable_workflow | `bench_workflow_run` | 3388.2 |
-| durable_workflow | `bench_workflow_replay` | 4280.3 |
+| durable_stream | `bench_offset_format_parse` | 74.95 |
+| durable_stream | `bench_engine_append_read` | 1543.7 |
+| durable_stream | `bench_engine_json_append` | 2127.3 |
+| durable_execution | `bench_plan_park` | 3.91 |
+| durable_execution | `bench_cron_next` | 39.63 |
+| durable_execution | `bench_engine_start_settle` | 774.4 |
+| durable_execution | `bench_runtime_execute` | 2290.8 |
+| durable_execution | `bench_runtime_replay` | 2928.9 |
+| durable_workflow | `bench_registry_lookup` | 43.35 |
+| durable_workflow | `bench_workflow_run` | 3430.8 |
+| durable_workflow | `bench_workflow_replay` | 4442.9 |
 
 Full tables with p95 and peak RSS are in each package README.
 
@@ -153,21 +153,32 @@ Dep {
 }
 ```
 
-The packages depend on `http` from Blood's own packages. A consuming
-workspace needs the same grants this repository uses in `workspace.blood`:
+The packages depend on `http` from Blood's own packages. A consuming package
+needs grants for that transitive tree (verified with a fresh consumer package
+against this repository):
 
 ```blood
-Workspace {
-    members: ["app"]
+Package {
+    name: "consumer"
+    version: "0.1.0"
+    entry: "consumer.main"
+    deps: [
+        Dep { name: "durable_stream", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", branch: "main", path: "durable_stream" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "durable_execution", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", branch: "main", path: "durable_execution" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "durable_workflow", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", branch: "main", path: "durable_workflow" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["durable_stream", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["durable_stream", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["durable_stream", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["durable_stream", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
 
-Then run `blood pkg lock` and `blood check`.
+Then run `blood pkg lock` and `blood check`. Benchmarks live in the separate
+`benchmarks` package so library consumers do not compile `std.perf.Bencher`
+code.
 
 ## Adopting in chiebukuro
 
@@ -197,7 +208,8 @@ workspace.blood          workspace members + http grants
 package.lock             pinned http/schedule/tls/tls.io dependencies
 durable_stream/          protocol engine, server, client, tests, verify, bench, README
 durable_execution/       state, cron, journal, engine, runtime, tests, verify, bench, README
-durable_workflow/        types, ctx, engine, tests, verify, bench, README
+durable_workflow/        types, ctx, engine, tests, verify, README
+benchmarks/              all 23 benchmarks for the three packages
 examples/                runnable demos for all three packages
 examples/server/         runnable Durable Streams HTTP server
 ```

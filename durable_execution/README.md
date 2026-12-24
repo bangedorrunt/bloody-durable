@@ -55,7 +55,6 @@ standard library. No Rust, C, or FFI.
 | `cron_tests.blood` | Cron tests (7) |
 | `state_tests.blood` | Pure state/plan tests (9) |
 | `verify_tests.blood` | `pkg/verify` models, mutation gates, property tests (12) |
-| `bench.blood` | Benchmarks (10) |
 
 ## Quick start
 
@@ -131,20 +130,22 @@ A complete runnable demo is in
 
 ## Benchmarks
 
-`blood bench -k bench_` (Blood 0.0.21, `-O3`, Apple arm64; median ns/iter):
+`blood bench -k bench_` from the repository root (benchmarks live in the
+[`benchmarks`](../benchmarks) package; Blood 0.0.21, `-O3`, Apple arm64; median
+ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `bench_plan_park` | 0.23 | 0.23 | 2.0 MiB |
-| `bench_backoff` | 3.52 | 4.61 | 2.0 MiB |
-| `bench_cron_next` | 36.70 | 39.94 | 2.1 MiB |
-| `bench_saga_rollback` | 95.28 | 100.6 | 2.0 MiB |
-| `bench_journal_put_row` | 145.5 | 152.6 | 6.9 MiB |
-| `bench_engine_park_wake` | 651.2 | 656.1 | 12.4 MiB |
-| `bench_engine_start_settle` | 734.3 | 743.2 | 14.6 MiB |
-| `bench_engine_claim_heartbeat` | 935.1 | 984.7 | 12.6 MiB |
-| `bench_runtime_execute` | 2232.2 | 2268.8 | 14.7 MiB |
-| `bench_runtime_replay` | 2887.6 | 2940.1 | 3.9 MiB |
+| `bench_plan_park` | 3.91 | 5.82 | 2.0 MiB |
+| `bench_backoff` | 3.17 | 3.20 | 2.0 MiB |
+| `bench_cron_next` | 39.63 | 79.51 | 2.1 MiB |
+| `bench_saga_rollback` | 98.33 | 99.89 | 2.0 MiB |
+| `bench_journal_put_row` | 147.1 | 412.6 | 8.8 MiB |
+| `bench_engine_park_wake` | 666.5 | 691.1 | 12.5 MiB |
+| `bench_engine_start_settle` | 774.4 | 1802.7 | 21.3 MiB |
+| `bench_engine_claim_heartbeat` | 987.5 | 1035.7 | 16.5 MiB |
+| `bench_runtime_execute` | 2290.8 | 2937.1 | 20.8 MiB |
+| `bench_runtime_replay` | 2928.9 | 3009.3 | 4.4 MiB |
 
 Engine/runtime benchmarks reset the in-memory engine every 4096 iterations so
 peak RSS reflects steady-state work rather than unbounded key accumulation.
