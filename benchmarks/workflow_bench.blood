@@ -1,39 +1,39 @@
 //! Benchmarks for durable_workflow: workflow runs, replay after failure,
 //! saga rollback, history queries, registry lookups and joins.
 
-namespace durable_workflow
+namespace benchmarks
 
-fn bench_step_ok(input: str) -> Result<str, str> {
+fn wf_bench_step_ok(input: str) -> Result<str, str> {
     .Ok("out:${input}")
 }
 
-fn bench_wf_hello(mut ctx: WfCtx) -> Result<str, str> {
-    let a: str = ctx.step("greet", "world", bench_step_ok)?
-    let b: str = ctx.step("shout", a.clone(), bench_step_ok)?
+fn wf_bench_hello(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+    let a: str = ctx.step("greet", "world", wf_bench_step_ok)?
+    let b: str = ctx.step("shout", a.clone(), wf_bench_step_ok)?
     .Ok("${a}|${b}")
 }
 
-fn bench_wf_replay(mut ctx: WfCtx) -> Result<str, str> {
+fn wf_bench_replay(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
     if ctx.attempt() == 1u64 {
-        let _ = ctx.step("a", "in", bench_step_ok)?
+        let _ = ctx.step("a", "in", wf_bench_step_ok)?
         return .Err("fail first")
     }
-    let a: str = ctx.step("a", "in", bench_step_ok)?
+    let a: str = ctx.step("a", "in", wf_bench_step_ok)?
     .Ok("replayed:${a}")
 }
 
-fn bench_wf_saga(mut ctx: WfCtx) -> Result<str, str> {
+fn wf_bench_saga(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
     let _ = ctx.rollback_checkpoint("a", "in-a")?
     let _ = ctx.rollback_checkpoint("b", "in-b")?
     .Err("boom")
 }
 
-fn bench_compensate(name: str, input: str) -> Result<str, str> {
+fn wf_bench_compensate(name: str, input: str) -> Result<str, str> {
     .Ok("undo:${name}:${input}")
 }
 
-fn bench_def() -> WorkflowDef {
-    workflow_def("bench", "init")
+fn wf_bench_def() -> durable_workflow.WorkflowDef {
+    durable_workflow.workflow_def("bench", "init")
         .with_version("1")
         .with_max_attempts(4u64)
 }
@@ -41,11 +41,11 @@ fn bench_def() -> WorkflowDef {
 pub fn bench_workflow_run(mut b: std.perf.Bencher) -> u64 {
     provide { std.sys.MemFs } {
         let e: durable_execution.Engine = durable_execution.Engine.new_memory()
-        let def: WorkflowDef = bench_def()
+        let def: durable_workflow.WorkflowDef = wf_bench_def()
         let acc: u64 = 0u64
         while b.step() {
             let key: str = "wf-${acc}"
-            match run_workflow(mut e, def.clone(), key, "in", 1000u64, bench_wf_hello) {
+            match durable_workflow.run_workflow(mut e, def.clone(), key, "in", 1000u64, wf_bench_hello) {
                 .Ok(res) => {
                     acc = acc.wrapping_add(res.output.len())
                 },
@@ -63,12 +63,12 @@ pub fn bench_workflow_run(mut b: std.perf.Bencher) -> u64 {
 pub fn bench_workflow_replay(mut b: std.perf.Bencher) -> u64 {
     provide { std.sys.MemFs } {
         let e: durable_execution.Engine = durable_execution.Engine.new_memory()
-        let def: WorkflowDef = bench_def()
+        let def: durable_workflow.WorkflowDef = wf_bench_def()
         let acc: u64 = 0u64
         while b.step() {
             let key: str = "wfr-${acc}"
-            let _ = run_workflow(mut e, def.clone(), key.clone(), "in", 1000u64, bench_wf_replay)
-            match run_workflow(mut e, def.clone(), key, "in", 1100u64, bench_wf_replay) {
+            let _ = durable_workflow.run_workflow(mut e, def.clone(), key.clone(), "in", 1000u64, wf_bench_replay)
+            match durable_workflow.run_workflow(mut e, def.clone(), key, "in", 1100u64, wf_bench_replay) {
                 .Ok(res) => {
                     acc = acc.wrapping_add(res.output.len())
                 },
@@ -86,11 +86,11 @@ pub fn bench_workflow_replay(mut b: std.perf.Bencher) -> u64 {
 pub fn bench_workflow_saga_rollback(mut b: std.perf.Bencher) -> u64 {
     provide { std.sys.MemFs } {
         let e: durable_execution.Engine = durable_execution.Engine.new_memory()
-        let def: WorkflowDef = bench_def()
+        let def: durable_workflow.WorkflowDef = wf_bench_def()
         let acc: u64 = 0u64
         while b.step() {
             let key: str = "wfs-${acc}"
-            match run_workflow_saga(mut e, def.clone(), key, "in", 1000u64, bench_wf_saga, bench_compensate) {
+            match durable_workflow.run_workflow_saga(mut e, def.clone(), key, "in", 1000u64, wf_bench_saga, wf_bench_compensate) {
                 .Ok(res) => {
                     acc = acc.wrapping_add(res.output.len())
                 },
@@ -108,11 +108,11 @@ pub fn bench_workflow_saga_rollback(mut b: std.perf.Bencher) -> u64 {
 pub fn bench_workflow_history(mut b: std.perf.Bencher) -> u64 {
     provide { std.sys.MemFs } {
         let e: durable_execution.Engine = durable_execution.Engine.new_memory()
-        let def: WorkflowDef = bench_def()
-        let _ = run_workflow(mut e, def.clone(), "hist", "in", 1000u64, bench_wf_hello)
+        let def: durable_workflow.WorkflowDef = wf_bench_def()
+        let _ = durable_workflow.run_workflow(mut e, def.clone(), "hist", "in", 1000u64, wf_bench_hello)
         let acc: u64 = 0u64
         while b.step() {
-            match workflow_history(e, "hist") {
+            match durable_workflow.workflow_history(e, "hist") {
                 .Ok(h) => {
                     acc = acc.wrapping_add(h.steps.len())
                 },
@@ -124,13 +124,13 @@ pub fn bench_workflow_history(mut b: std.perf.Bencher) -> u64 {
 }
 
 pub fn bench_registry_lookup(mut b: std.perf.Bencher) -> u64 {
-    let defs: Vec<WorkflowDef> = []
-    let actions: Vec<ActionDef> = []
+    let defs: Vec<durable_workflow.WorkflowDef> = []
+    let actions: Vec<durable_workflow.ActionDef> = []
     for i in 0..8u64 {
-        defs.push(workflow_def("wf-${i}".clone(), "init"))
-        actions.push(action_def("act-${i}".clone(), "wf-${i}".clone(), "bench"))
+        defs.push(durable_workflow.workflow_def("wf-${i}".clone(), "init"))
+        actions.push(durable_workflow.action_def("act-${i}".clone(), "wf-${i}".clone(), "bench"))
     }
-    let reg: Registry = setup(defs, actions)
+    let reg: durable_workflow.Registry = durable_workflow.setup(defs, actions)
     let acc: u64 = 0u64
     while b.step() {
         let i: u64 = acc % 8u64
@@ -151,16 +151,16 @@ pub fn bench_registry_lookup(mut b: std.perf.Bencher) -> u64 {
 pub fn bench_join_workflows(mut b: std.perf.Bencher) -> u64 {
     provide { std.sys.MemFs } {
         let e: durable_execution.Engine = durable_execution.Engine.new_memory()
-        let def: WorkflowDef = bench_def()
+        let def: durable_workflow.WorkflowDef = wf_bench_def()
         let keys: Vec<str> = []
         for i in 0..8u64 {
             let key: str = "join-${i}"
-            let _ = run_workflow(mut e, def.clone(), key.clone(), "in", 1000u64, bench_wf_hello)
+            let _ = durable_workflow.run_workflow(mut e, def.clone(), key.clone(), "in", 1000u64, wf_bench_hello)
             keys.push(key)
         }
         let acc: u64 = 0u64
         while b.step() {
-            let out: durable_execution.JoinOutcome = join_workflows(e, keys.clone())
+            let out: durable_execution.JoinOutcome = durable_workflow.join_workflows(e, keys.clone())
             match out {
                 .AllSettled => {
                     acc = acc.wrapping_add(1u64)

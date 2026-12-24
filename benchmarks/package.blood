@@ -1,0 +1,9 @@
+Package {
+    name: "benchmarks"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "durable_stream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "durable_execution", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "durable_workflow", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

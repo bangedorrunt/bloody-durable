@@ -2,19 +2,19 @@
 //! claim/heartbeat, journal writes, cron next-tick, backoff, park planning,
 //! saga rollback planning and the journaled-effect runtime.
 
-namespace durable_execution
+namespace benchmarks
 
 fn bench_step_ok(input: str) -> Result<str, str> {
     .Ok("out:${input}")
 }
 
-fn bench_handler(mut ctx: RunCtx) -> Result<str, str> {
+fn bench_handler(mut ctx: durable_execution.RunCtx) -> Result<str, str> {
     let a: str = ctx.step("a", "in-a", bench_step_ok)?
     let b: str = ctx.step("b", "in-b", bench_step_ok)?
     .Ok("${a}+${b}")
 }
 
-fn bench_replay_handler(mut ctx: RunCtx) -> Result<str, str> {
+fn bench_replay_handler(mut ctx: durable_execution.RunCtx) -> Result<str, str> {
     if ctx.attempt == 1u64 {
         let _ = ctx.step("a", "in", bench_step_ok)?
         return .Err("retry")
@@ -25,11 +25,11 @@ fn bench_replay_handler(mut ctx: RunCtx) -> Result<str, str> {
 
 pub fn bench_engine_start_settle(mut b: std.perf.Bencher) -> u64 {
     provide { std.sys.MemFs } {
-        let e: Engine = Engine.new_memory()
+        let e: durable_execution.Engine = durable_execution.Engine.new_memory()
         let acc: u64 = 0u64
         while b.step() {
             let key: str = "b-${acc}"
-            let out: StartOutcome = match Engine.start(mut e, key.clone(), 1000u64) {
+            let out: durable_execution.StartOutcome = match durable_execution.Engine.start(mut e, key.clone(), 1000u64) {
                 .Ok(v) => v,
                 .Err(_) => return acc,
             }
@@ -37,10 +37,10 @@ pub fn bench_engine_start_settle(mut b: std.perf.Bencher) -> u64 {
                 .Started { generation } => generation,
                 _ => 0u64,
             }
-            let _ = Engine.settle(mut e, key, gen, .Settled)
+            let _ = durable_execution.Engine.settle(mut e, key, gen, .Settled)
             acc = acc.wrapping_add(1u64)
             if acc % 4096u64 == 0u64 {
-                e = Engine.new_memory()
+                e = durable_execution.Engine.new_memory()
             }
         }
         acc
@@ -49,16 +49,16 @@ pub fn bench_engine_start_settle(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_engine_park_wake(mut b: std.perf.Bencher) -> u64 {
     provide { std.sys.MemFs } {
-        let e: Engine = Engine.new_memory()
+        let e: durable_execution.Engine = durable_execution.Engine.new_memory()
         let acc: u64 = 0u64
         while b.step() {
             let key: str = "p-${acc}"
-            let _ = Engine.start(mut e, key.clone(), 1000u64)
-            let _ = Engine.park_until(mut e, key.clone(), 2000u64, 60u64, 1000u64, .None)
-            let _ = Engine.wake(mut e, key, 2000u64)
+            let _ = durable_execution.Engine.start(mut e, key.clone(), 1000u64)
+            let _ = durable_execution.Engine.park_until(mut e, key.clone(), 2000u64, 60u64, 1000u64, .None)
+            let _ = durable_execution.Engine.wake(mut e, key, 2000u64)
             acc = acc.wrapping_add(1u64)
             if acc % 4096u64 == 0u64 {
-                e = Engine.new_memory()
+                e = durable_execution.Engine.new_memory()
             }
         }
         acc
@@ -67,12 +67,12 @@ pub fn bench_engine_park_wake(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_engine_claim_heartbeat(mut b: std.perf.Bencher) -> u64 {
     provide { std.sys.MemFs } {
-        let e: Engine = Engine.new_memory()
-        let opts: StartOptions = StartOptions { max_attempts: 8u64, lease_ms: 1000u64, owner: "w" }
+        let e: durable_execution.Engine = durable_execution.Engine.new_memory()
+        let opts: durable_execution.StartOptions = durable_execution.StartOptions { max_attempts: 8u64, lease_ms: 1000u64, owner: "w" }
         let acc: u64 = 0u64
         while b.step() {
             let key: str = "h-${acc}"
-            let out: StartOutcome = match Engine.start_with(mut e, key.clone(), 1000u64, opts.clone()) {
+            let out: durable_execution.StartOutcome = match durable_execution.Engine.start_with(mut e, key.clone(), 1000u64, opts.clone()) {
                 .Ok(v) => v,
                 .Err(_) => return acc,
             }
@@ -80,11 +80,11 @@ pub fn bench_engine_claim_heartbeat(mut b: std.perf.Bencher) -> u64 {
                 .Started { generation } => generation,
                 _ => 0u64,
             }
-            let _ = Engine.claim_checked(mut e, key.clone(), "w", 5000i64, 1000i64, gen)
-            let _ = Engine.heartbeat(mut e, key, gen + 1u64, "w", 1000u64, 1500i64)
+            let _ = durable_execution.Engine.claim_checked(mut e, key.clone(), "w", 5000i64, 1000i64, gen)
+            let _ = durable_execution.Engine.heartbeat(mut e, key, gen + 1u64, "w", 1000u64, 1500i64)
             acc = acc.wrapping_add(1u64)
             if acc % 4096u64 == 0u64 {
-                e = Engine.new_memory()
+                e = durable_execution.Engine.new_memory()
             }
         }
         acc
@@ -93,15 +93,15 @@ pub fn bench_engine_claim_heartbeat(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_journal_put_row(mut b: std.perf.Bencher) -> u64 {
     provide { std.sys.MemFs } {
-        let j: Journal = Journal.new_memory()
+        let j: durable_execution.Journal = durable_execution.Journal.new_memory()
         let acc: u64 = 0u64
         while b.step() {
             let key: str = "j-${acc}"
-            let row: JournalRow = JournalRow.new(key.clone(), 8u64, "w", 1000u64)
-            let _ = Journal.put_row(mut j, row, 1000u64)
+            let row: durable_execution.JournalRow = durable_execution.JournalRow.new(key.clone(), 8u64, "w", 1000u64)
+            let _ = durable_execution.Journal.put_row(mut j, row, 1000u64)
             acc = acc.wrapping_add(1u64)
             if acc % 4096u64 == 0u64 {
-                j = Journal.new_memory()
+                j = durable_execution.Journal.new_memory()
             }
         }
         acc
@@ -109,14 +109,14 @@ pub fn bench_journal_put_row(mut b: std.perf.Bencher) -> u64 {
 }
 
 pub fn bench_cron_next(mut b: std.perf.Bencher) -> u64 {
-    let s: CronSchedule = match parse_cron("*/15 9-17 * * MON-FRI") {
+    let s: durable_execution.CronSchedule = match durable_execution.parse_cron("*/15 9-17 * * MON-FRI") {
         .Ok(v) => v,
         .Err(_) => return 0u64,
     }
     let acc: u64 = 0u64
     while b.step() {
         let from: u64 = 1700000000000u64 + (acc % 1000u64) * 60000u64
-        match next_after_ms(s, from) {
+        match durable_execution.next_after_ms(s, from) {
             .Some(t) => {
                 acc = acc.wrapping_add(t % 1000000u64 + 1u64)
             },
@@ -127,11 +127,11 @@ pub fn bench_cron_next(mut b: std.perf.Bencher) -> u64 {
 }
 
 pub fn bench_backoff(mut b: std.perf.Bencher) -> u64 {
-    let policy: BackoffPolicy = .Exponential { base_ms: 100u64, factor: 2u64, cap_ms: 30000u64 }
+    let policy: durable_execution.BackoffPolicy = .Exponential { base_ms: 100u64, factor: 2u64, cap_ms: 30000u64 }
     let acc: u64 = 0u64
     while b.step() {
         let attempt: u64 = acc % 20u64 + 1u64
-        acc = acc.wrapping_add(backoff_delay_ms(policy, attempt) + 1u64)
+        acc = acc.wrapping_add(durable_execution.backoff_delay_ms(policy, attempt) + 1u64)
     }
     acc
 }
@@ -140,7 +140,7 @@ pub fn bench_plan_park(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
         let now: u64 = 1000u64 + acc % 1000u64
-        match plan_park(now + 5000u64, 60u64, now, .None) {
+        match durable_execution.plan_park(now + 5000u64, 60u64, now, .None) {
             .Wait { wait_ms, .. } => {
                 acc = acc.wrapping_add(wait_ms + 1u64)
             },
@@ -151,17 +151,17 @@ pub fn bench_plan_park(mut b: std.perf.Bencher) -> u64 {
 }
 
 pub fn bench_saga_rollback(mut b: std.perf.Bencher) -> u64 {
-    let steps: Vec<SagaStep> = []
+    let steps: Vec<durable_execution.SagaStep> = []
     for i in 0..8u64 {
-        steps.push(SagaStep {
+        steps.push(durable_execution.SagaStep {
             step_key: "r:s${i}".clone(),
-            compensate_key: compensate_key("r", "s${i}"),
+            compensate_key: durable_execution.compensate_key("r", "s${i}"),
             status: .Completed,
         })
     }
     let acc: u64 = 0u64
     while b.step() {
-        let plan: SagaPlan = plan_saga_rollback(steps.clone())
+        let plan: durable_execution.SagaPlan = durable_execution.plan_saga_rollback(steps.clone())
         acc = acc.wrapping_add(plan.compensations.len())
     }
     acc
@@ -169,13 +169,13 @@ pub fn bench_saga_rollback(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_runtime_execute(mut b: std.perf.Bencher) -> u64 {
     provide { std.sys.MemFs } {
-        let e: Engine = Engine.new_memory()
-        let opts: StartOptions = StartOptions.default()
-        let policy: BackoffPolicy = .Fixed { delay_ms: 100u64 }
+        let e: durable_execution.Engine = durable_execution.Engine.new_memory()
+        let opts: durable_execution.StartOptions = durable_execution.StartOptions.default()
+        let policy: durable_execution.BackoffPolicy = .Fixed { delay_ms: 100u64 }
         let acc: u64 = 0u64
         while b.step() {
             let key: str = "r-${acc}"
-            match execute_run(mut e, key, 1000u64, opts.clone(), policy, bench_handler) {
+            match durable_execution.execute_run(mut e, key, 1000u64, opts.clone(), policy, bench_handler) {
                 .Ok(rep) => {
                     acc = acc.wrapping_add(rep.output.len())
                 },
@@ -183,7 +183,7 @@ pub fn bench_runtime_execute(mut b: std.perf.Bencher) -> u64 {
             }
             acc = acc.wrapping_add(1u64)
             if acc % 4096u64 == 0u64 {
-                e = Engine.new_memory()
+                e = durable_execution.Engine.new_memory()
             }
         }
         acc
@@ -192,14 +192,14 @@ pub fn bench_runtime_execute(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_runtime_replay(mut b: std.perf.Bencher) -> u64 {
     provide { std.sys.MemFs } {
-        let e: Engine = Engine.new_memory()
-        let opts: StartOptions = StartOptions { max_attempts: 4u64, lease_ms: 0u64, owner: "w" }
-        let policy: BackoffPolicy = .Fixed { delay_ms: 100u64 }
+        let e: durable_execution.Engine = durable_execution.Engine.new_memory()
+        let opts: durable_execution.StartOptions = durable_execution.StartOptions { max_attempts: 4u64, lease_ms: 0u64, owner: "w" }
+        let policy: durable_execution.BackoffPolicy = .Fixed { delay_ms: 100u64 }
         let acc: u64 = 0u64
         while b.step() {
             let key: str = "rr-${acc}"
-            let _ = execute_run(mut e, key.clone(), 1000u64, opts.clone(), policy, bench_replay_handler)
-            match execute_run(mut e, key, 1100u64, opts.clone(), policy, bench_replay_handler) {
+            let _ = durable_execution.execute_run(mut e, key.clone(), 1000u64, opts.clone(), policy, bench_replay_handler)
+            match durable_execution.execute_run(mut e, key, 1100u64, opts.clone(), policy, bench_replay_handler) {
                 .Ok(rep) => {
                     acc = acc.wrapping_add(rep.output.len())
                 },
@@ -207,7 +207,7 @@ pub fn bench_runtime_replay(mut b: std.perf.Bencher) -> u64 {
             }
             acc = acc.wrapping_add(1u64)
             if acc % 4096u64 == 0u64 {
-                e = Engine.new_memory()
+                e = durable_execution.Engine.new_memory()
             }
         }
         acc

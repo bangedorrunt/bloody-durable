@@ -1,0 +1,122 @@
+//! Benchmarks for durable_stream: offsets, JSON flattening, glob matching,
+//! subscription config hashing, and the in-memory protocol engine.
+
+namespace benchmarks
+
+pub fn bench_offset_format_parse(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let n: u64 = acc % 1000000u64
+        let off: str = durable_stream.format_offset(n)
+        let back: u64 = match durable_stream.parse_offset(off) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        acc = acc.wrapping_add(back + 1u64)
+    }
+    acc
+}
+
+pub fn bench_json_flatten(mut b: std.perf.Bencher) -> u64 {
+    let body: Vec<u8> = std.bytes.of_str("[{\"a\":1},{\"b\":2},{\"c\":3}]")
+    let acc: u64 = 0u64
+    while b.step() {
+        let msgs: Vec<Vec<u8>> = match durable_stream.flatten_append_body(body.clone()) {
+            .Ok(v) => v,
+            .Err(_) => [],
+        }
+        acc = acc.wrapping_add(msgs.len())
+    }
+    acc
+}
+
+pub fn bench_glob_match(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        let hit: bool = durable_stream.glob_match("events/*/messages", "events/room-42/messages")
+        let miss: bool = durable_stream.glob_match("events/**", "other/room/messages")
+        acc = acc.wrapping_add(if hit { 1u64 } else { 0u64 } + if miss { 0u64 } else { 1u64 })
+    }
+    acc
+}
+
+pub fn bench_subscription_hash(mut b: std.perf.Bencher) -> u64 {
+    let cfg: durable_stream.SubscriptionConfig = durable_stream.SubscriptionConfig {
+        sub_type: "pull-wake",
+        pattern: .Some("events/**"),
+        streams: [],
+        webhook_url: .None,
+        wake_stream: .Some("wake"),
+        lease_ttl_ms: 5000u64,
+        description: "bench",
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        match durable_stream.subscription_config_hash(cfg.clone()) {
+            .Ok(h) => {
+                acc = acc.wrapping_add(h.len())
+            },
+            .Err(_) => {},
+        }
+    }
+    acc
+}
+
+pub fn bench_engine_append_read(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.MemFs } {
+        let acc: u64 = 0u64
+        while b.step() {
+            let e: durable_stream.Engine = durable_stream.Engine.new_memory()
+            let opts: durable_stream.CreateOptions = durable_stream.CreateOptions { content_type: .Some("text/plain"), ..durable_stream.CreateOptions.empty() }
+            let _ = durable_stream.Engine.create(mut e, "bench", opts, 1000u64)
+            let aopts: durable_stream.AppendOptions = durable_stream.AppendOptions { content_type: .Some("text/plain"), ..durable_stream.AppendOptions.empty() }
+            let _ = durable_stream.Engine.append(mut e, "bench", std.bytes.of_str("hello durable streams"), aopts, 1001u64)
+            let r: durable_stream.ReadOutcome = match durable_stream.Engine.read(mut e, "bench", durable_stream.ReadOptions.catch_up(.None), 1002u64) {
+                .Ok(v) => v,
+                .Err(_) => return acc,
+            }
+            acc = acc.wrapping_add(r.body.len())
+        }
+        acc
+    }
+}
+
+pub fn bench_engine_json_append(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.MemFs } {
+        let acc: u64 = 0u64
+        while b.step() {
+            let e: durable_stream.Engine = durable_stream.Engine.new_memory()
+            let opts: durable_stream.CreateOptions = durable_stream.CreateOptions { content_type: .Some("application/json"), ..durable_stream.CreateOptions.empty() }
+            let _ = durable_stream.Engine.create(mut e, "bench-json", opts, 1000u64)
+            let aopts: durable_stream.AppendOptions = durable_stream.AppendOptions { content_type: .Some("application/json"), ..durable_stream.AppendOptions.empty() }
+            let _ = durable_stream.Engine.append(mut e, "bench-json", std.bytes.of_str("[{\"n\":1},{\"n\":2}]"), aopts, 1001u64)
+            let r: durable_stream.ReadOutcome = match durable_stream.Engine.read(mut e, "bench-json", durable_stream.ReadOptions.catch_up(.None), 1002u64) {
+                .Ok(v) => v,
+                .Err(_) => return acc,
+            }
+            acc = acc.wrapping_add(r.body.len())
+        }
+        acc
+    }
+}
+
+pub fn bench_engine_sse_body(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.MemFs } {
+        let e: durable_stream.Engine = durable_stream.Engine.new_memory()
+        let opts: durable_stream.CreateOptions = durable_stream.CreateOptions { content_type: .Some("text/plain"), ..durable_stream.CreateOptions.empty() }
+        let _ = durable_stream.Engine.create(mut e, "bench-sse", opts, 1000u64)
+        let aopts: durable_stream.AppendOptions = durable_stream.AppendOptions { content_type: .Some("text/plain"), ..durable_stream.AppendOptions.empty() }
+        let _ = durable_stream.Engine.append(mut e, "bench-sse", std.bytes.of_str("event payload"), aopts, 1001u64)
+        let acc: u64 = 0u64
+        while b.step() {
+            let out = durable_stream.Engine.sse_body(mut e, "bench-sse", .None, .None, 1002u64)
+            match out {
+                .Ok((_, sse, _)) => {
+                    acc = acc.wrapping_add(sse.len())
+                },
+                .Err(_) => {},
+            }
+        }
+        acc
+    }
+}

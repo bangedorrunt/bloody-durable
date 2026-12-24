@@ -1,5 +1,5 @@
 Workspace {
-    members: ["durable_stream", "durable_execution", "durable_workflow", "examples", "examples/server"]
+    members: ["durable_stream", "durable_execution", "durable_workflow", "benchmarks", "examples", "examples/server"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }
