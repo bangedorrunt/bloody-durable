@@ -215,27 +215,27 @@ Dep { name: "durable.workflow", caps: [.Clock, .Fs, .Net, .Process, .Random, .Sc
 Dep { name: "xstate" }
 ```
 
-From Git (pin the release tag `v0.1.0`, or use `rev`/`branch`):
+From Git (pin the rename commit `rev`, or use `tag`/`branch`):
 
 ```blood
 Dep {
     name: "durable.stream"
-    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable/stream" }
+    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", rev: "0830e61915fb7c924122bb50d7811b9c94b4c958", path: "durable/stream" }
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }
 Dep {
     name: "durable.execution"
-    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable/execution" }
+    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", rev: "0830e61915fb7c924122bb50d7811b9c94b4c958", path: "durable/execution" }
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }
 Dep {
     name: "durable.workflow"
-    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable/workflow" }
+    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", rev: "0830e61915fb7c924122bb50d7811b9c94b4c958", path: "durable/workflow" }
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }
 Dep {
     name: "xstate"
-    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "xstate" }
+    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", rev: "0830e61915fb7c924122bb50d7811b9c94b4c958", path: "xstate" }
 }
 ```
 
@@ -249,10 +249,10 @@ Package {
     version: "0.1.0"
     entry: "consumer.main"
     deps: [
-        Dep { name: "durable.stream", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable/stream" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "durable.execution", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable/execution" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "durable.workflow", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable/workflow" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "xstate", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "xstate" } }
+        Dep { name: "durable.stream", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", rev: "0830e61915fb7c924122bb50d7811b9c94b4c958", path: "durable/stream" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "durable.execution", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", rev: "0830e61915fb7c924122bb50d7811b9c94b4c958", path: "durable/execution" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "durable.workflow", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", rev: "0830e61915fb7c924122bb50d7811b9c94b4c958", path: "durable/workflow" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "xstate", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", rev: "0830e61915fb7c924122bb50d7811b9c94b4c958", path: "xstate" } }
     ]
     grants: [
         Grant { via: ["durable.stream", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

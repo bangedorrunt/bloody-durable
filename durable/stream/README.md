@@ -177,7 +177,7 @@ From Git (pin `rev` to a commit SHA or use `branch`/`tag`):
 ```blood
 Dep {
     name: "durable.stream"
-    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable/stream" }
+    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", rev: "0830e61915fb7c924122bb50d7811b9c94b4c958", path: "durable/stream" }
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }
 ```

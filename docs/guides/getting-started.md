@@ -169,7 +169,7 @@ Dep {
     name: "durable.workflow"
     source: .Git {
         url: "https://github.com/bangedorrunt/bloody-durable.git",
-        tag: "v0.1.0",
+        rev: "0830e61915fb7c924122bb50d7811b9c94b4c958",
         path: "durable/workflow"
     }
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
