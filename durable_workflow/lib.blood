@@ -1,3 +1,0 @@
-namespace durable_workflow
-
-pub fn version() -> str { "0.1.0" }

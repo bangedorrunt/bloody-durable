@@ -1,14 +1,14 @@
 # Durable workflows
 
-`durable_workflow` is a Rivet-workflows-shaped API over `durable_execution`
-and `durable_stream`. It adds workflow definitions, a registry with external
+`durable.workflow` is a Rivet-workflows-shaped API over `durable.execution`
+and `durable.stream`. It adds workflow definitions, a registry with external
 actions, `WfCtx` handlers with journaled steps, durable sleeps and signals,
 persisted state, version/input pinning, LIFO saga rollback, history, and
 joins.
 
 Use it when a process has named steps and needs replay, durable waits,
 signals, or compensation. For lower-level job control, use
-`durable_execution` directly.
+`durable.execution` directly.
 
 ## Quick start
 
@@ -17,15 +17,15 @@ fn step_ok(input: str) -> Result<str, str> {
     .Ok("out:${input}")
 }
 
-fn hello(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+fn hello(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
     let a: str = ctx.step("greet", "world", step_ok)?
     let b: str = ctx.step("shout", a.clone(), step_ok)?
     .Ok("${a}|${b}")
 }
 
-let e: durable_execution.Engine = durable_execution.Engine.new_memory()
-let def: durable_workflow.WorkflowDef = durable_workflow.workflow_def("hello".clone(), "".clone())
-let res: durable_workflow.WorkflowResult = durable_workflow.run_workflow(
+let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+let def: durable.workflow.WorkflowDef = durable.workflow.workflow_def("hello".clone(), "".clone())
+let res: durable.workflow.WorkflowResult = durable.workflow.run_workflow(
     mut e,
     def,
     "wf-1".clone(),
@@ -47,10 +47,10 @@ sleeps or waits returns `status == .Sleeping` with `until_ms`; call
 version `"1"`, 4 attempts, and exponential retry from 100 ms to 30 s.
 
 ```blood
-let def: durable_workflow.WorkflowDef = durable_workflow.workflow_def("hello".clone(), "".clone())
-let versioned: durable_workflow.WorkflowDef = durable_workflow.WorkflowDef.with_version(def, "2".clone())
-let bounded: durable_workflow.WorkflowDef = durable_workflow.WorkflowDef.with_max_attempts(versioned, 1u64)
-let retrying: durable_workflow.WorkflowDef = durable_workflow.WorkflowDef.with_retry(
+let def: durable.workflow.WorkflowDef = durable.workflow.workflow_def("hello".clone(), "".clone())
+let versioned: durable.workflow.WorkflowDef = durable.workflow.WorkflowDef.with_version(def, "2".clone())
+let bounded: durable.workflow.WorkflowDef = durable.workflow.WorkflowDef.with_max_attempts(versioned, 1u64)
+let retrying: durable.workflow.WorkflowDef = durable.workflow.WorkflowDef.with_retry(
     bounded,
     .Fixed { delay_ms: 100u64 },
 )
@@ -59,14 +59,14 @@ let retrying: durable_workflow.WorkflowDef = durable_workflow.WorkflowDef.with_r
 A registry holds workflow definitions and external action definitions:
 
 ```blood
-let defs: Vec<durable_workflow.WorkflowDef> = [
-    durable_workflow.workflow_def("hello".clone(), "".clone()),
-    durable_workflow.workflow_def("approval".clone(), "".clone()),
+let defs: Vec<durable.workflow.WorkflowDef> = [
+    durable.workflow.workflow_def("hello".clone(), "".clone()),
+    durable.workflow.workflow_def("approval".clone(), "".clone()),
 ]
-let actions: Vec<durable_workflow.ActionDef> = [
-    durable_workflow.action_def("greet".clone(), "hello".clone(), "say hello".clone()),
+let actions: Vec<durable.workflow.ActionDef> = [
+    durable.workflow.action_def("greet".clone(), "hello".clone(), "say hello".clone()),
 ]
-let reg: durable_workflow.Registry = durable_workflow.setup(defs, actions)
+let reg: durable.workflow.Registry = durable.workflow.setup(defs, actions)
 ```
 
 Registry methods: `register`, `register_action`, `get`, `has`, `names`,
@@ -111,7 +111,7 @@ Reserved effect names (`__state`, `__input`, `__version`, `__output`,
 ## Sleeps and signals
 
 ```blood
-fn approval(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+fn approval(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
     let a: str = ctx.step("prep", "order", step_ok)?
     match ctx.wait_for("approve", 5000u64) {
         .Some(v) => .Ok("${a}:${v}"),
@@ -123,13 +123,13 @@ fn approval(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
 Drive the workflow in two passes:
 
 ```blood
-let parked: durable_workflow.WorkflowResult = durable_workflow.run_registered(
+let parked: durable.workflow.WorkflowResult = durable.workflow.run_registered(
     mut e, reg.clone(), "approval".clone(), "wf-2".clone(), "in".clone(), 1000u64, approval)?
 
-let _ = durable_workflow.signal_workflow(
+let _ = durable.workflow.signal_workflow(
     mut e, "wf-2".clone(), "approve".clone(), "yes".clone(), 1100u64)?
 
-let resumed: durable_workflow.WorkflowResult = durable_workflow.run_registered(
+let resumed: durable.workflow.WorkflowResult = durable.workflow.run_registered(
     mut e, reg.clone(), "approval".clone(), "wf-2".clone(), "in".clone(), 1100u64, approval)?
 ```
 
@@ -145,7 +145,7 @@ compensator function, journaling each compensation so a resumed rollback does
 not repeat one.
 
 ```blood
-fn reserve(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+fn reserve(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
     let _ = ctx.rollback_checkpoint("reserve", "seat-1")?
     let _ = ctx.rollback_checkpoint("charge", "42")?
     .Err("payment declined".clone())
@@ -155,11 +155,11 @@ fn compensator(name: str, input: str) -> Result<str, str> {
     .Ok("undo:${name}:${input}")
 }
 
-let saga_def: durable_workflow.WorkflowDef = durable_workflow.WorkflowDef.with_max_attempts(
-    durable_workflow.workflow_def("saga".clone(), "".clone()),
+let saga_def: durable.workflow.WorkflowDef = durable.workflow.WorkflowDef.with_max_attempts(
+    durable.workflow.workflow_def("saga".clone(), "".clone()),
     1u64,
 )
-let saga: durable_workflow.WorkflowResult = durable_workflow.run_workflow_saga(
+let saga: durable.workflow.WorkflowResult = durable.workflow.run_workflow_saga(
     mut e, saga_def, "wf-3".clone(), "in".clone(), 1000u64, reserve, compensator)?
 ```
 
@@ -183,7 +183,7 @@ compensations as `compensate:<name>` steps. A compensation failure reports
   join semantics.
 
 ```blood
-let hist: durable_workflow.WorkflowHistory = durable_workflow.workflow_history(e, "wf-1".clone())?
+let hist: durable.workflow.WorkflowHistory = durable.workflow.workflow_history(e, "wf-1".clone())?
 ```
 
 ## Limits and notes
@@ -191,7 +191,7 @@ let hist: durable_workflow.WorkflowHistory = durable_workflow.workflow_history(e
 - Handlers are plain Blood functions; there are no closures or dynamic
   dispatch in the workflow context.
 - `run_workflow` is a single worker pass. A scheduler drives due runs with
-  `durable_execution.tick` or by calling `run_workflow` again.
+  `durable.execution.tick` or by calling `run_workflow` again.
 - `run_workflow` is idempotent for a completed run.
 - Reserved effect names are hidden from history.
 - `invoke_action` uses a separate run key so action effects do not collide
@@ -201,11 +201,11 @@ let hist: durable_workflow.WorkflowHistory = durable_workflow.workflow_history(e
 ## Testing
 
 ```sh
-blood test durable_workflow
+blood test durable.workflow
 ```
 
 The suite covers workflow run/replay, sleep and signal wakeups, state
 persistence, `try_step`, version/input pinning, LIFO saga compensation,
 rollback failure, journaled actions, registry dispatch, cancellation, joins,
 and the `WfSpec` `pkg/verify` model with mutation gates and property tests.
-See [`durable_workflow/README.md`](../../durable_workflow/README.md).
+See [`durable/workflow/README.md`](../../durable/workflow/README.md).

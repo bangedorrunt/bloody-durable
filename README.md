@@ -5,9 +5,9 @@ standard library and the first-party `http` package. No Rust, C, or FFI.
 
 | Package | What it is | Tests | Verify models | Benchmarks |
 | --- | --- | ---: | --- | ---: |
-| [`durable_stream`](durable_stream/README.md) | Durable Streams protocol engine, live SSE HTTP server layers and typed client | 43 | 2 (`StreamSpec`, `SubSpec`), 10 planted bugs | 7 |
-| [`durable_execution`](durable_execution/README.md) | Runs, leases, generation fences, retries, parks, signals, cron, journal and runtime | 62 | 3 (`FenceSpec`, `ParkSpec`, `EffectSpec`), 19 planted bugs | 12 |
-| [`durable_workflow`](durable_workflow/README.md) | Rivet-workflows-shaped API: definitions, registry, actions, `run(ctx)`, replay, saga rollback, history | 19 | 1 (`WfSpec`), 10 planted bugs | 6 |
+| [`durable.stream`](durable/stream/README.md) | Durable Streams protocol engine, live SSE HTTP server layers and typed client | 43 | 2 (`StreamSpec`, `SubSpec`), 10 planted bugs | 7 |
+| [`durable.execution`](durable/execution/README.md) | Runs, leases, generation fences, retries, parks, signals, cron, journal and runtime | 62 | 3 (`FenceSpec`, `ParkSpec`, `EffectSpec`), 19 planted bugs | 12 |
+| [`durable.workflow`](durable/workflow/README.md) | Rivet-workflows-shaped API: definitions, registry, actions, `run(ctx)`, replay, saga rollback, history | 19 | 1 (`WfSpec`), 10 planted bugs | 6 |
 | [`xstate`](xstate/README.md) | Blood-native XState v6 core: statechart engine, JSON machines, deterministic actor system, verify model, Mermaid | 283 | 1 (`MachineModel`) | — |
 
 All 407 tests pass, all 7 `pkg/verify` models pass exhaustive safety and
@@ -53,7 +53,7 @@ protocol on `127.0.0.1:8080` (in-memory engine) with live SSE via
 
 ## Packages
 
-### durable_stream
+### durable.stream
 
 The Durable Streams protocol: create (idempotent, config-checked, fork),
 append (idempotent producers, epoch fencing, sequence gaps, `Stream-Seq`),
@@ -68,26 +68,26 @@ server layer (`DurableStreamsApp`), a streaming `http.Exchange` layer
 (`DurableStreamsExchange`) for live SSE, and a typed `Client` over
 `http.Call`.
 
-See [durable_stream/README.md](durable_stream/README.md) and the
+See [durable/stream/README.md](durable/stream/README.md) and the
 [durable streams guide](docs/guides/durable-streams.md).
 
-### durable_execution
+### durable.execution
 
 Durable execution primitives: an 18-edge run/effect state machine, leases and
 generation fences, fixed/exponential backoff and retry planning, parks
 and latched signals, 5-field cron parsing and tick planning, a journal with
-atomic snapshots and per-run `durable_stream` journal streams, crash recovery
+atomic snapshots and per-run `durable.stream` journal streams, crash recovery
 from snapshot or stream log, idempotent journaled effects with replay
 divergence detection, a `RunCtx` runtime (`step`, `step_retry`, `park`,
 `signal`, `await_signal`, `set_state`), `execute_run` / `tick` / `recover`,
 LIFO saga rollback planning, joins, guarded starts and continue-as-new.
 
-See [durable_execution/README.md](durable_execution/README.md) and the
+See [durable/execution/README.md](durable/execution/README.md) and the
 [durable execution guide](docs/guides/durable-execution.md).
 
-### durable_workflow
+### durable.workflow
 
-A Rivet-workflows-shaped layer over `durable_execution`: `WorkflowDef` with
+A Rivet-workflows-shaped layer over `durable.execution`: `WorkflowDef` with
 version/attempts/retry, a `Registry` of workflows and external actions,
 `WfCtx` (`step`, `try_step`, `step_retry`, `action`, `sleep`, `wait_for`,
 `signal`, `state`, `set_state`, `rollback_checkpoint`, `compensate`), replay
@@ -95,7 +95,7 @@ from journaled effects, version and input pinning, persisted state, LIFO saga
 compensation on terminal failure, `query_workflow`, `workflow_history`,
 `cancel_workflow`, `signal_workflow`, `invoke_action` and `join_workflows`.
 
-See [durable_workflow/README.md](durable_workflow/README.md) and the
+See [durable/workflow/README.md](durable/workflow/README.md) and the
 [durable workflows guide](docs/guides/durable-workflows.md).
 
 ### xstate
@@ -119,21 +119,21 @@ Each package has `pkg/verify` models with conformance SUTs over the real
 implementation, broken SUTs, planted-bug mutation gates (`verify.breaks`),
 honest survives, and property tests:
 
-- `durable_stream`: `StreamSpec` (create/append/close/delete/fork/producer)
+- `durable.stream`: `StreamSpec` (create/append/close/delete/fork/producer)
   with 6 planted bugs; `SubSpec` (claim/ack/release/fencing/lease) with 4
   planted bugs; 6 property tests.
-- `durable_execution`: `FenceSpec` (claim/heartbeat/settle/expire/reconcile/
+- `durable.execution`: `FenceSpec` (claim/heartbeat/settle/expire/reconcile/
   cancel) with 8 planted bugs; `ParkSpec` (park/wake/signal/cancel/take) with
   7 planted bugs; `EffectSpec` (replay/divergence/failure/record-once) with 4
   planted bugs; 6 property tests.
-- `durable_workflow`: `WfSpec` (steps/sleep/wake/divergence/version/rollback/
+- `durable.workflow`: `WfSpec` (steps/sleep/wake/divergence/version/rollback/
   failed/signal/cancel) with 10 planted bugs; 3 property tests.
 - `xstate`: `MachineModel` (statechart exploration over `Machine.step`) with
   input-driven initial snapshots and Mermaid rendering tests; 176 differential
   conformance cases against XState v6.
 
-Run them with `blood test durable_stream`, `blood test durable_execution`,
-`blood test durable_workflow`, and `blood test xstate`.
+Run them with `blood test durable.stream`, `blood test durable.execution`,
+`blood test durable.workflow`, and `blood test xstate`.
 
 ## Benchmarks
 
@@ -142,19 +142,19 @@ package (Blood 0.0.21, `-O3`, Apple arm64). Highlights (median ns/iter):
 
 | Package | Benchmark | ns/iter |
 | --- | --- | ---: |
-| durable_stream | `bench_offset_format_parse` | 71.88 |
-| durable_stream | `bench_engine_append_read` | 1542.40 |
-| durable_stream | `bench_engine_json_append` | 1989.30 |
-| durable_execution | `bench_plan_park` | 0.25 |
-| durable_execution | `bench_plan_retry` | 1.92 |
-| durable_execution | `bench_backoff` | 1.96 |
-| durable_execution | `bench_cron_next` | 39.93 |
-| durable_execution | `bench_engine_start_settle` | 742.00 |
-| durable_execution | `bench_runtime_execute` | 2258.60 |
-| durable_execution | `bench_runtime_replay` | 2849.10 |
-| durable_workflow | `bench_registry_lookup` | 41.38 |
-| durable_workflow | `bench_workflow_run` | 3373.60 |
-| durable_workflow | `bench_workflow_replay` | 4359.70 |
+| durable.stream | `bench_offset_format_parse` | 71.88 |
+| durable.stream | `bench_engine_append_read` | 1542.40 |
+| durable.stream | `bench_engine_json_append` | 1989.30 |
+| durable.execution | `bench_plan_park` | 0.25 |
+| durable.execution | `bench_plan_retry` | 1.92 |
+| durable.execution | `bench_backoff` | 1.96 |
+| durable.execution | `bench_cron_next` | 39.93 |
+| durable.execution | `bench_engine_start_settle` | 742.00 |
+| durable.execution | `bench_runtime_execute` | 2258.60 |
+| durable.execution | `bench_runtime_replay` | 2849.10 |
+| durable.workflow | `bench_registry_lookup` | 41.38 |
+| durable.workflow | `bench_workflow_run` | 3373.60 |
+| durable.workflow | `bench_workflow_replay` | 4359.70 |
 
 Full tables with p95 and peak RSS are in each package README.
 
@@ -209,9 +209,9 @@ blood build examples_server -o ./durable-server && ./durable-server
 Workspace members (this repository):
 
 ```blood
-Dep { name: "durable_stream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-Dep { name: "durable_execution", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-Dep { name: "durable_workflow", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "durable.stream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "durable.execution", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "durable.workflow", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "xstate" }
 ```
 
@@ -219,18 +219,18 @@ From Git (pin the release tag `v0.1.0`, or use `rev`/`branch`):
 
 ```blood
 Dep {
-    name: "durable_stream"
-    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable_stream" }
+    name: "durable.stream"
+    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable/stream" }
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }
 Dep {
-    name: "durable_execution"
-    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable_execution" }
+    name: "durable.execution"
+    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable/execution" }
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }
 Dep {
-    name: "durable_workflow"
-    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable_workflow" }
+    name: "durable.workflow"
+    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable/workflow" }
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }
 Dep {
@@ -249,16 +249,16 @@ Package {
     version: "0.1.0"
     entry: "consumer.main"
     deps: [
-        Dep { name: "durable_stream", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable_stream" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "durable_execution", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable_execution" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "durable_workflow", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable_workflow" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "durable.stream", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable/stream" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "durable.execution", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable/execution" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "durable.workflow", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable/workflow" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "xstate", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "xstate" } }
     ]
     grants: [
-        Grant { via: ["durable_stream", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["durable_stream", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["durable_stream", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["durable_stream", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["durable.stream", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["durable.stream", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["durable.stream", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["durable.stream", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -272,15 +272,15 @@ code.
 The packages are pure Blood and keep chiebukuro-specific policy out, so they
 can be added as Git dependencies (or vendored) without FFI or a Rust build:
 
-- `durable_stream` can back append-only journals and event streams (daemon
+- `durable.stream` can back append-only journals and event streams (daemon
   job events, memory elm pipeline journals, session capture streams) with a
   file-backed engine or the HTTP server/client for cross-process access.
-- `durable_execution` maps onto the daemon worker and durable job handlers:
+- `durable.execution` maps onto the daemon worker and durable job handlers:
   `Engine` rows/leases/fences replace ad-hoc claim files, `cron.blood` can
-  drive the 5 s cron tick, `Journal` snapshots plus `durable_stream` journal
+  drive the 5 s cron tick, `Journal` snapshots plus `durable.stream` journal
   streams give crash recovery, and `RunCtx`/`run_effect` give idempotent
   journaled passes with replay divergence detection.
-- `durable_workflow` gives workflow-shaped jobs (summarize/extract/reason/
+- `durable.workflow` gives workflow-shaped jobs (summarize/extract/reason/
   tree pipelines, multi-step memory jobs) a typed `run(ctx)` with durable
   sleeps, signals, persisted state, version/input pinning and LIFO saga
   compensation.
@@ -298,9 +298,9 @@ workspace.blood          workspace members + http grants
 package.lock             pinned http/schedule/tls/tls.io dependencies
 docs/                    documentation hub and guides
 skills/                  repo-local agent skills
-durable_stream/          protocol engine, server, client, tests, verify, bench, README
-durable_execution/       state, cron, journal, engine, runtime, tests, verify, bench, README
-durable_workflow/        types, ctx, engine, tests, verify, README
+durable/stream/          protocol engine, server, client, tests, verify, bench, README
+durable/execution/       state, cron, journal, engine, runtime, tests, verify, bench, README
+durable/workflow/        types, ctx, engine, tests, verify, README
 xstate/                  statechart engine, JSON machines, actor system, tests, verify, README
 benchmarks/              all 25 benchmarks for the durable packages
 examples/                runnable demos for all four packages

@@ -1,52 +1,52 @@
 # Durable streams
 
-`durable_stream` implements the Durable Streams protocol in pure Blood: an
+`durable.stream` implements the Durable Streams protocol in pure Blood: an
 append-only stream engine, the HTTP wire protocol, an `http.App` server layer,
 a streaming `http.Exchange` layer for live SSE, a typed HTTP client, and the
 `__ds` subscription/wakeup control plane.
 
 Use it when you need an append-only log, a replayable journal, an event feed,
 an SSE endpoint, or reliable webhook fan-out. If you need job state, leases,
-retries, or workflow replay, put `durable_execution` or `durable_workflow` on
+retries, or workflow replay, put `durable.execution` or `durable.workflow` on
 top.
 
 ## Engine quick start
 
 ```blood
-let e: durable_stream.Engine = durable_stream.Engine.new_memory()
-let created: durable_stream.CreateOutcome = durable_stream.Engine.create(
+let e: durable.stream.Engine = durable.stream.Engine.new_memory()
+let created: durable.stream.CreateOutcome = durable.stream.Engine.create(
     mut e,
     "demo/events".clone(),
-    durable_stream.CreateOptions {
+    durable.stream.CreateOptions {
         content_type: .Some("text/plain".clone()),
-        ..durable_stream.CreateOptions.empty()
+        ..durable.stream.CreateOptions.empty()
     },
     1000u64,
 )?
-let a1: durable_stream.AppendOutcome = durable_stream.Engine.append(
+let a1: durable.stream.AppendOutcome = durable.stream.Engine.append(
     mut e,
     "demo/events".clone(),
     std.bytes.of_str("hello ".clone()),
-    durable_stream.AppendOptions {
+    durable.stream.AppendOptions {
         content_type: .Some("text/plain".clone()),
-        ..durable_stream.AppendOptions.empty()
+        ..durable.stream.AppendOptions.empty()
     },
     1001u64,
 )?
-let a2: durable_stream.AppendOutcome = durable_stream.Engine.append(
+let a2: durable.stream.AppendOutcome = durable.stream.Engine.append(
     mut e,
     "demo/events".clone(),
     std.bytes.of_str("world".clone()),
-    durable_stream.AppendOptions {
+    durable.stream.AppendOptions {
         content_type: .Some("text/plain".clone()),
-        ..durable_stream.AppendOptions.empty()
+        ..durable.stream.AppendOptions.empty()
     },
     1002u64,
 )?
-let r: durable_stream.ReadOutcome = durable_stream.Engine.read(
+let r: durable.stream.ReadOutcome = durable.stream.Engine.read(
     mut e,
     "demo/events".clone(),
-    durable_stream.ReadOptions.catch_up(.None),
+    durable.stream.ReadOptions.catch_up(.None),
     1003u64,
 )?
 ```
@@ -71,7 +71,7 @@ Core engine methods:
 ## Offsets, cursors, and reads
 
 Offsets are 20-digit zero-padded strings that sort lexicographically. Use the
-helpers in `durable_stream.offsets` instead of formatting numbers by hand:
+helpers in `durable.stream.offsets` instead of formatting numbers by hand:
 
 - `format_offset(n)` / `parse_offset(s)`
 - `compare_offsets(a, b)`, `offset_lt`, `offset_le`
@@ -83,18 +83,18 @@ Read modes are selected with `ReadOptions`:
 
 ```blood
 // Catch up from the beginning (or a specific offset).
-let all: durable_stream.ReadOutcome = durable_stream.Engine.read(
-    mut e, "demo/events".clone(), durable_stream.ReadOptions.catch_up(.None), 1003u64)?
+let all: durable.stream.ReadOutcome = durable.stream.Engine.read(
+    mut e, "demo/events".clone(), durable.stream.ReadOptions.catch_up(.None), 1003u64)?
 
 // Long-poll until data arrives or the timeout elapses (default 25 s).
-let polled: durable_stream.ReadOutcome = durable_stream.Engine.read(
+let polled: durable.stream.ReadOutcome = durable.stream.Engine.read(
     mut e,
     "demo/events".clone(),
-    durable_stream.ReadOptions.long_poll(.Some("now".clone()), .None, 25000u64),
+    durable.stream.ReadOptions.long_poll(.Some("now".clone()), .None, 25000u64),
     1004u64)?
 
 // SSE read options (used by the HTTP layer).
-let sse_opts: durable_stream.ReadOptions = durable_stream.ReadOptions.sse(.None, .None)
+let sse_opts: durable.stream.ReadOptions = durable.stream.ReadOptions.sse(.None, .None)
 ```
 
 `ReadOutcome` carries `body`, `next_offset`, `up_to_date`, `closed`, `etag`,
@@ -106,14 +106,14 @@ or `cursor` on the next read to resume without gaps.
 `AppendOptions` supports producer headers for exactly-once-style appends:
 
 ```blood
-let opts: durable_stream.AppendOptions = durable_stream.AppendOptions {
+let opts: durable.stream.AppendOptions = durable.stream.AppendOptions {
     content_type: .Some("text/plain".clone()),
     producer_id: .Some("worker-1".clone()),
     producer_epoch: .Some(1u64),
     producer_seq: .Some(1u64),
-    ..durable_stream.AppendOptions.empty()
+    ..durable.stream.AppendOptions.empty()
 }
-let out: durable_stream.AppendOutcome = durable_stream.Engine.append(
+let out: durable.stream.AppendOutcome = durable.stream.Engine.append(
     mut e, "demo/events".clone(), std.bytes.of_str("payload".clone()), opts, 1005u64)?
 ```
 
@@ -134,18 +134,18 @@ the array. Empty-array PUTs are supported. Binary content is automatically
 base64-encoded in SSE events.
 
 ```blood
-let opts: durable_stream.CreateOptions = durable_stream.CreateOptions {
+let opts: durable.stream.CreateOptions = durable.stream.CreateOptions {
     content_type: .Some("application/json".clone()),
-    ..durable_stream.CreateOptions.empty()
+    ..durable.stream.CreateOptions.empty()
 }
-let _ = durable_stream.Engine.create(mut e, "events/json".clone(), opts, 1006u64)?
-let _ = durable_stream.Engine.append(
+let _ = durable.stream.Engine.create(mut e, "events/json".clone(), opts, 1006u64)?
+let _ = durable.stream.Engine.append(
     mut e,
     "events/json".clone(),
     std.bytes.of_str("[{\"kind\":\"a\"},{\"kind\":\"b\"}]".clone()),
-    durable_stream.AppendOptions {
+    durable.stream.AppendOptions {
         content_type: .Some("application/json".clone()),
-        ..durable_stream.AppendOptions.empty()
+        ..durable.stream.AppendOptions.empty()
     },
     1007u64,
 )?
@@ -165,13 +165,13 @@ let _ = durable_stream.Engine.append(
   `gone`; a deleted path can be recreated.
 
 ```blood
-let fork: durable_stream.CreateOutcome = durable_stream.Engine.create(
+let fork: durable.stream.CreateOutcome = durable.stream.Engine.create(
     mut e,
     "demo/fork".clone(),
-    durable_stream.CreateOptions {
+    durable.stream.CreateOptions {
         fork_from: .Some("demo/events".clone()),
-        fork_offset: .Some(durable_stream.format_offset(6u64)),
-        ..durable_stream.CreateOptions.empty()
+        fork_offset: .Some(durable.stream.format_offset(6u64)),
+        ..durable.stream.CreateOptions.empty()
     },
     1008u64,
 )?
@@ -199,7 +199,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, s
         std.sys.Host,
         std.tasks.Tasks = std.tasks.PoolTasks,
         http.DnsLookup,
-        durable_stream.DurableStreamsExchange("", seed, "http://127.0.0.1:8080"),
+        durable.stream.DurableStreamsExchange("", seed, "http://127.0.0.1:8080"),
         http.Client.Live,
         http.Ticker.None,
         http.SseHub.None,
@@ -232,26 +232,26 @@ Important headers include `Stream-Next-Offset`, `Stream-Cursor`,
 `Client` is a typed wrapper over `http.Call`:
 
 ```blood
-let c: durable_stream.Client = durable_stream.Client.new("http://127.0.0.1:8080".clone())
-let _ = durable_stream.Client.create(
+let c: durable.stream.Client = durable.stream.Client.new("http://127.0.0.1:8080".clone())
+let _ = durable.stream.Client.create(
     c,
     "events/a".clone(),
-    durable_stream.CreateOptions {
+    durable.stream.CreateOptions {
         content_type: .Some("text/plain".clone()),
-        ..durable_stream.CreateOptions.empty()
+        ..durable.stream.CreateOptions.empty()
     },
 )?
-let _ = durable_stream.Client.append(
+let _ = durable.stream.Client.append(
     c,
     "events/a".clone(),
     std.bytes.of_str("hello".clone()),
-    durable_stream.AppendOptions {
+    durable.stream.AppendOptions {
         content_type: .Some("text/plain".clone()),
-        ..durable_stream.AppendOptions.empty()
+        ..durable.stream.AppendOptions.empty()
     },
 )?
-let r: durable_stream.ReadOutcome = durable_stream.Client.read(
-    c, "events/a".clone(), durable_stream.ReadOptions.catch_up(.None))?
+let r: durable.stream.ReadOutcome = durable.stream.Client.read(
+    c, "events/a".clone(), durable.stream.ReadOptions.catch_up(.None))?
 ```
 
 Client methods cover `create`, `append`, `close`, `head`, `read`, `sse`,
@@ -261,7 +261,7 @@ Client methods cover `create`, `append`, `close`, `head`, `read`, `sse`,
 
 For socket-free tests, provide `http.Call.Loopback` together with
 `DurableStreamsApp` and a stub client config. See
-[`durable_stream/server_tests.blood`](../../durable_stream/server_tests.blood).
+[`durable/stream/server_tests.blood`](../../durable/stream/server_tests.blood).
 
 ## Subscriptions and webhooks
 
@@ -277,8 +277,8 @@ Pull-wake example:
 
 ```blood
 let cfg: str = "{\"type\":\"pull-wake\",\"pattern\":\"events/*\",\"wake_stream\":\"wake/pool\",\"lease_ttl_ms\":5000}"
-let (status, body) = durable_stream.Client.put_subscription(c, "sub-1".clone(), cfg)?
-let (claim_status, claim_body) = durable_stream.Client.claim(c, "sub-1".clone(), "worker-1".clone())?
+let (status, body) = durable.stream.Client.put_subscription(c, "sub-1".clone(), cfg)?
+let (claim_status, claim_body) = durable.stream.Client.claim(c, "sub-1".clone(), "worker-1".clone())?
 ```
 
 The claim response contains `wake_id`, `generation`, and `token`. Ack with a
@@ -336,11 +336,11 @@ curl -N 'http://127.0.0.1:8080/demo?offset=now&live=sse'
 ## Testing
 
 ```sh
-blood test durable_stream
+blood test durable.stream
 ```
 
 The suite covers engine behavior, loopback HTTP server/client and exchange
 behavior, `pkg/verify` models (`StreamSpec`, `SubSpec`), mutation gates, and
 property tests. See
-[`durable_stream/README.md`](../../durable_stream/README.md) for the full
+[`durable/stream/README.md`](../../durable/stream/README.md) for the full
 breakdown.

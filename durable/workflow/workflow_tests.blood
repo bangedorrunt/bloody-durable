@@ -1,0 +1,306 @@
+namespace durable.workflow
+
+fn step_ok(input: str) -> Result<str, str> {
+    .Ok("out:${input}")
+}
+
+fn step_forbidden(input: str) -> Result<str, str> {
+    .Err("forbidden:${input}")
+}
+
+fn step_fail(input: str) -> Result<str, str> {
+    .Err("step failed:${input}")
+}
+
+fn action_ok(input: str) -> Result<str, str> {
+    .Ok("action:out:${input}")
+}
+
+fn wf_hello(mut ctx: WfCtx) -> Result<str, str> {
+    let a: str = ctx.step("greet", "world", step_ok)?
+    let b: str = ctx.step("shout", a.clone(), step_ok)?
+    .Ok("${a}|${b}")
+}
+
+fn wf_replay(mut ctx: WfCtx) -> Result<str, str> {
+    if ctx.attempt() == 1u64 {
+        let a: str = ctx.step("a", "in", step_ok)?
+        return .Err("fail first:${a}")
+    }
+    let a: str = ctx.step("a", "in", step_forbidden)?
+    .Ok("replayed:${a}")
+}
+
+fn wf_sleep(mut ctx: WfCtx) -> Result<str, str> {
+    let a: str = ctx.step("a", "x", step_ok)?
+    if ctx.sleep(1000u64) {
+        return .Ok("")
+    }
+    let b: str = ctx.step("b", "y", step_ok)?
+    .Ok("${a}+${b}")
+}
+
+fn wf_approval(mut ctx: WfCtx) -> Result<str, str> {
+    let a: str = ctx.step("prep", "order", step_ok)?
+    match ctx.wait_for("approve", 5000u64) {
+        .Some(v) => .Ok("${a}:${v}"),
+        .None => .Ok("waiting"),
+    }
+}
+
+fn wf_state(mut ctx: WfCtx) -> Result<str, str> {
+    let n: u64 = 0u64
+    let st: str = ctx.state()
+    if st.len() > 0u64 {
+        n = try { std.num.parse_u64(st.clone())? } catch {
+            std.Overflow { .. } => 0u64,
+            std.Malformed { .. } => 0u64,
+        }
+    }
+    n = n + 1u64
+    let s: str = ""
+    s.push_u64(n)
+    ctx.set_state(s.clone())
+    if ctx.attempt() == 1u64 {
+        return .Err("retry")
+    }
+    .Ok("state:${s}")
+}
+
+fn wf_try(mut ctx: WfCtx) -> Result<str, str> {
+    let bad: TryResult = ctx.try_step("bad", "x", step_fail)
+    let good: str = ctx.step("good", "y", step_ok)?
+    if bad.ok {
+        return .Ok("unexpected:${bad.value}")
+    }
+    .Ok("caught:${bad.error}|${good}")
+}
+
+fn wf_saga(mut ctx: WfCtx) -> Result<str, str> {
+    let _ = ctx.rollback_checkpoint("a", "in-a")?
+    let _ = ctx.step("b", "in-b", step_ok)?
+    let _ = ctx.rollback_checkpoint("c", "in-c")?
+    .Err("boom")
+}
+
+fn wf_action(mut ctx: WfCtx) -> Result<str, str> {
+    let a: str = ctx.action("charge", "42", action_ok)?
+    .Ok(a)
+}
+
+fn wf_always_fail(mut ctx: WfCtx) -> Result<str, str> {
+    .Err("boom:${ctx.attempt()}")
+}
+
+fn comp_ok(name: str, input: str) -> Result<str, str> {
+    .Ok("comp:${name}:${input}")
+}
+
+fn comp_fail(name: str, input: str) -> Result<str, str> {
+    .Err("comp failed:${name}:${input}")
+}
+
+fn def_hello() -> WorkflowDef {
+    workflow_def("hello", "")
+}
+
+fn def_retry() -> WorkflowDef {
+    WorkflowDef.with_retry(WorkflowDef.with_max_attempts(workflow_def("retry", ""), 4u64), .Fixed { delay_ms: 100u64 })
+}
+
+fn def_saga() -> WorkflowDef {
+    WorkflowDef.with_retry(WorkflowDef.with_max_attempts(workflow_def("saga", ""), 1u64), .Fixed { delay_ms: 100u64 })
+}
+
+test "run_workflow executes steps and completes" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let res: WorkflowResult = run_workflow(mut e, def_hello(), "wf-1", "in", 0u64, wf_hello)?
+        assert res.status is .Completed && res.output == "out:world|out:out:world" && res.attempts == 1u64
+        assert res.steps.len() == 2u64 && res.steps[0].step == "greet" && res.steps[1].step == "shout"
+        assert query_workflow(e, "wf-1")? is .Completed
+        let again: WorkflowResult = run_workflow(mut e, def_hello(), "wf-1", "in", 10u64, wf_hello)?
+        assert again.status is .Completed && again.output == "out:world|out:out:world"
+        let hist: WorkflowHistory = workflow_history(e, "wf-1")?
+        assert hist.status is .Completed && hist.input == "in" && hist.version == "1"
+        assert hist.steps.len() == 2u64 && hist.steps[0].name == "greet" && hist.steps[0].output == "out:world"
+    }
+}
+
+test "workflow retry replays recorded steps without calling the effect again" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let def: WorkflowDef = def_retry()
+        let r1: WorkflowResult = run_workflow(mut e, def.clone(), "wf-r", "in", 0u64, wf_replay)?
+        assert r1.status is .Sleeping && r1.until_ms == .Some(100u64) && r1.attempts == 1u64
+        let r2: WorkflowResult = run_workflow(mut e, def.clone(), "wf-r", "in", 100u64, wf_replay)?
+        assert r2.status is .Completed && r2.output == "replayed:out:in" && r2.attempts == 2u64
+    }
+}
+
+test "workflow sleep parks and resumes" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let def: WorkflowDef = def_hello()
+        let r1: WorkflowResult = run_workflow(mut e, def.clone(), "wf-s", "in", 0u64, wf_sleep)?
+        assert r1.status is .Sleeping && r1.until_ms == .Some(1000u64)
+        let early: WorkflowResult = run_workflow(mut e, def.clone(), "wf-s", "in", 500u64, wf_sleep)?
+        assert early.status is .Sleeping && early.until_ms == .Some(1000u64)
+        let due: WorkflowResult = run_workflow(mut e, def.clone(), "wf-s", "in", 1000u64, wf_sleep)?
+        assert due.status is .Completed && due.output == "out:x+out:y"
+    }
+}
+
+test "workflow wait_for parks, signal wakes and payload resumes" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let def: WorkflowDef = def_hello()
+        let r1: WorkflowResult = run_workflow(mut e, def.clone(), "wf-a", "in", 0u64, wf_approval)?
+        assert r1.status is .Sleeping && r1.until_ms == .Some(5000u64)
+        let sig: durable.execution.SignalOutcome = signal_workflow(mut e, "wf-a", "approve", "yes", 100u64)?
+        assert sig is .Latched { wake: .Some(.Woken { .. }) }
+        let r2: WorkflowResult = run_workflow(mut e, def.clone(), "wf-a", "in", 100u64, wf_approval)?
+        assert r2.status is .Completed && r2.output == "out:order:yes"
+    }
+}
+
+test "workflow state persists across retries" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let def: WorkflowDef = def_retry()
+        let r1: WorkflowResult = run_workflow(mut e, def.clone(), "wf-st", "in", 0u64, wf_state)?
+        assert r1.status is .Sleeping && r1.state == "1"
+        let r2: WorkflowResult = run_workflow(mut e, def.clone(), "wf-st", "in", 100u64, wf_state)?
+        assert r2.status is .Completed && r2.output == "state:2" && r2.state == "2"
+        let hist: WorkflowHistory = workflow_history(e, "wf-st")?
+        assert hist.state == "2"
+    }
+}
+
+test "try_step returns failure as data and continues" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let res: WorkflowResult = run_workflow(mut e, def_hello(), "wf-try", "in", 0u64, wf_try)?
+        assert res.status is .Completed && res.output == "caught:step failed:x|out:y"
+        let hist: WorkflowHistory = workflow_history(e, "wf-try")?
+        assert hist.steps.len() == 2u64 && hist.steps[0].name == "bad" && hist.steps[0].status == "failed"
+    }
+}
+
+test "workflow version mismatch fails the run" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let v1: WorkflowDef = WorkflowDef.with_version(def_retry(), "1")
+        let r1: WorkflowResult = run_workflow(mut e, v1, "wf-v", "in", 0u64, wf_always_fail)?
+        assert r1.status is .Sleeping
+        let v2: WorkflowDef = WorkflowDef.with_version(def_retry(), "2")
+        let r2: WorkflowResult = run_workflow(mut e, v2, "wf-v", "in", 100u64, wf_always_fail)?
+        assert r2.status is .Failed && std.text.contains(r2.error.clone(), "version_mismatch")
+    }
+}
+
+test "workflow input divergence fails the run" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let def: WorkflowDef = def_retry()
+        let r1: WorkflowResult = run_workflow(mut e, def.clone(), "wf-in", "a", 0u64, wf_always_fail)?
+        assert r1.status is .Sleeping
+        let r2: WorkflowResult = run_workflow(mut e, def.clone(), "wf-in", "b", 100u64, wf_always_fail)?
+        assert r2.status is .Failed && std.text.contains(r2.error.clone(), "history_diverged")
+    }
+}
+
+test "workflow saga compensates checkpoints LIFO on terminal failure" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let def: WorkflowDef = def_saga()
+        let r1: WorkflowResult = run_workflow_saga(mut e, def.clone(), "wf-saga", "in", 0u64, wf_saga, comp_ok)?
+        assert r1.status is .Sleeping
+        let r2: WorkflowResult = run_workflow_saga(mut e, def.clone(), "wf-saga", "in", 100u64, wf_saga, comp_ok)?
+        assert r2.status is .Failed && std.text.contains(r2.error.clone(), "rolled_back")
+        let rollback: durable.execution.EffectRecord = match durable.execution.Engine.get_effect(e, "wf-saga", "__rollback") { .Some(r) => r, .None => return }
+        assert rollback.output == "c,a"
+        let comp_c: durable.execution.EffectRecord = match durable.execution.Engine.get_effect(e, "wf-saga", "compensate:c") { .Some(r) => r, .None => return }
+        assert comp_c.output == "comp:c:in-c" && comp_c.status == "completed"
+        let comp_a: durable.execution.EffectRecord = match durable.execution.Engine.get_effect(e, "wf-saga", "compensate:a") { .Some(r) => r, .None => return }
+        assert comp_a.output == "comp:a:in-a"
+        let again: WorkflowResult = run_workflow_saga(mut e, def.clone(), "wf-saga", "in", 200u64, wf_saga, comp_ok)?
+        assert again.status is .Failed && std.text.contains(again.error.clone(), "rolled_back")
+    }
+}
+
+test "workflow saga reports rollback failure" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let def: WorkflowDef = def_saga()
+        let _ = run_workflow_saga(mut e, def.clone(), "wf-saga2", "in", 0u64, wf_saga, comp_fail)?
+        let r2: WorkflowResult = run_workflow_saga(mut e, def.clone(), "wf-saga2", "in", 100u64, wf_saga, comp_fail)?
+        assert r2.status is .Failed && std.text.contains(r2.error.clone(), "rollback_failed")
+    }
+}
+
+test "workflow action is journaled and replayed" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let res: WorkflowResult = run_workflow(mut e, def_hello(), "wf-act", "in", 0u64, wf_action)?
+        assert res.status is .Completed && res.output == "action:out:42"
+        let eff: durable.execution.EffectRecord = match durable.execution.Engine.get_effect(e, "wf-act", "action:charge") { .Some(r) => r, .None => return }
+        assert eff.output == "action:out:42"
+    }
+}
+
+test "registry registers workflows and actions and dispatches" {
+    provide { std.sys.MemFs } {
+        let defs: Vec<WorkflowDef> = [def_hello(), workflow_def("other", "")]
+        let actions: Vec<ActionDef> = [action_def("charge", "hello", "charge a card")]
+        let reg: Registry = setup(defs, actions)
+        assert Registry.has(reg, "hello") && !Registry.has(reg, "missing")
+        assert Registry.names(reg).len() == 2u64
+        assert Registry.actions_for(reg, "hello").len() == 1u64
+        assert Registry.find_action(reg, "hello", "charge") is .Some(_)
+        assert Registry.find_action(reg, "hello", "nope") is .None
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let res: WorkflowResult = run_registered(mut e, reg, "hello", "reg-1", "in", 0u64, wf_hello)?
+        assert res.status is .Completed && res.output == "out:world|out:out:world"
+        let missing: Result<WorkflowResult, durable.execution.EngineError> = run_registered(mut e, reg, "nope", "reg-2", "in", 0u64, wf_hello)
+        assert missing is .Err(err) && err.code == "not_found"
+        let act: str = invoke_action(mut e, reg, "hello", "charge", "order-1", "42", 0u64, action_ok)?
+        assert act == "action:out:42"
+        let act2: str = invoke_action(mut e, reg, "hello", "charge", "order-1", "42", 10u64, step_forbidden)?
+        assert act2 == "action:out:42"
+        let bad: Result<str, durable.execution.EngineError> = invoke_action(mut e, reg, "hello", "nope", "order-1", "42", 0u64, action_ok)
+        assert bad is .Err(err) && err.code == "not_found"
+    }
+}
+
+test "cancel_workflow cancels a sleeping run" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let def: WorkflowDef = def_hello()
+        let r1: WorkflowResult = run_workflow(mut e, def.clone(), "wf-c", "in", 0u64, wf_sleep)?
+        assert r1.status is .Sleeping
+        cancel_workflow(mut e, "wf-c", 100u64)?
+        assert query_workflow(e, "wf-c")? is .Cancelled
+        let r2: WorkflowResult = run_workflow(mut e, def.clone(), "wf-c", "in", 200u64, wf_sleep)?
+        assert r2.status is .Cancelled
+    }
+}
+
+test "join_workflows evaluates child statuses" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let def: WorkflowDef = def_hello()
+        let _ = run_workflow(mut e, def.clone(), "j1", "in", 0u64, wf_hello)?
+        let _ = run_workflow(mut e, def.clone(), "j2", "in", 0u64, wf_sleep)?
+        let pending: durable.execution.JoinOutcome = join_workflows(e, ["j1", "j2"])
+        assert pending is .Pending { remaining } && remaining.len() == 1u64 && remaining[0] == "j2"
+        let _ = run_workflow(mut e, def.clone(), "j3", "in", 0u64, wf_sleep)?
+        let _ = run_workflow(mut e, def.clone(), "j3", "in", 1000u64, wf_sleep)?
+        let all: durable.execution.JoinOutcome = join_workflows(e, ["j1", "j3"])
+        assert all is .AllSettled
+        let _ = run_workflow(mut e, def.clone(), "j4", "in", 0u64, wf_sleep)?
+        cancel_workflow(mut e, "j4", 10u64)?
+        let failed: durable.execution.JoinOutcome = join_workflows(e, ["j1", "j4", "missing"])
+        assert failed is .Failed { cancelled: c, unknown: u, .. } && c.len() == 1u64 && c[0] == "j4" && u.len() == 1u64 && u[0] == "missing"
+    }
+}

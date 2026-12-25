@@ -35,16 +35,16 @@ curl -N 'http://127.0.0.1:8080/demo?offset=now&live=sse'
 
 | If the problem is... | Use | Start with |
 | --- | --- | --- |
-| An append-only log, event feed, replayable journal, SSE endpoint, or webhook fan-out | `durable_stream` | [Durable streams guide](durable-streams.md) |
-| A background job that must survive retries, crashes, leases, parks, or cron ticks | `durable_execution` | [Durable execution guide](durable-execution.md) |
-| A multi-step business process with named steps, sleeps, signals, sagas, and history | `durable_workflow` | [Durable workflows guide](durable-workflows.md) |
+| An append-only log, event feed, replayable journal, SSE endpoint, or webhook fan-out | `durable.stream` | [Durable streams guide](durable-streams.md) |
+| A background job that must survive retries, crashes, leases, parks, or cron ticks | `durable.execution` | [Durable execution guide](durable-execution.md) |
+| A multi-step business process with named steps, sleeps, signals, sagas, and history | `durable.workflow` | [Durable workflows guide](durable-workflows.md) |
 | Finite modes, guards, parallel states, timers, or deterministic actors | `xstate` | [XState guide](xstate.md) |
 
 The packages compose naturally:
 
-- `durable_stream` is the storage and transport layer.
-- `durable_execution` adds run state, leases, retries, journals, and recovery.
-- `durable_workflow` is a workflow-shaped API over `durable_execution`.
+- `durable.stream` is the storage and transport layer.
+- `durable.execution` adds run state, leases, retries, journals, and recovery.
+- `durable.workflow` is a workflow-shaped API over `durable.execution`.
 - `xstate` models statechart-shaped flows and can be driven by any of the
   above; it does not depend on the durable packages.
 
@@ -53,30 +53,30 @@ The packages compose naturally:
 ### Durable stream
 
 ```blood
-let e: durable_stream.Engine = durable_stream.Engine.new_memory()
-let _ = durable_stream.Engine.create(
+let e: durable.stream.Engine = durable.stream.Engine.new_memory()
+let _ = durable.stream.Engine.create(
     mut e,
     "events/a".clone(),
-    durable_stream.CreateOptions {
+    durable.stream.CreateOptions {
         content_type: .Some("text/plain".clone()),
-        ..durable_stream.CreateOptions.empty()
+        ..durable.stream.CreateOptions.empty()
     },
     1000u64,
 )?
-let _ = durable_stream.Engine.append(
+let _ = durable.stream.Engine.append(
     mut e,
     "events/a".clone(),
     std.bytes.of_str("hello".clone()),
-    durable_stream.AppendOptions {
+    durable.stream.AppendOptions {
         content_type: .Some("text/plain".clone()),
-        ..durable_stream.AppendOptions.empty()
+        ..durable.stream.AppendOptions.empty()
     },
     1001u64,
 )?
-let r: durable_stream.ReadOutcome = durable_stream.Engine.read(
+let r: durable.stream.ReadOutcome = durable.stream.Engine.read(
     mut e,
     "events/a".clone(),
-    durable_stream.ReadOptions.catch_up(.None),
+    durable.stream.ReadOptions.catch_up(.None),
     1002u64,
 )?
 ```
@@ -88,18 +88,18 @@ fn step_upper(input: str) -> Result<str, str> {
     .Ok("${input}!")
 }
 
-fn handler(mut ctx: durable_execution.RunCtx) -> Result<str, str> {
+fn handler(mut ctx: durable.execution.RunCtx) -> Result<str, str> {
     let a: str = ctx.step("greet", "hello", step_upper)?
     let b: str = ctx.step("shout", a.clone(), step_upper)?
     .Ok("${a}|${b}")
 }
 
-let e: durable_execution.Engine = durable_execution.Engine.new_memory()
-let rep: durable_execution.RunReport = durable_execution.execute_run(
+let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+let rep: durable.execution.RunReport = durable.execution.execute_run(
     mut e,
     "run-1".clone(),
     1000u64,
-    durable_execution.StartOptions.default(),
+    durable.execution.StartOptions.default(),
     .Fixed { delay_ms: 100u64 },
     handler,
 )?
@@ -112,15 +112,15 @@ fn step_ok(input: str) -> Result<str, str> {
     .Ok("out:${input}")
 }
 
-fn hello(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+fn hello(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
     let a: str = ctx.step("greet", "world", step_ok)?
     let b: str = ctx.step("shout", a.clone(), step_ok)?
     .Ok("${a}|${b}")
 }
 
-let e: durable_execution.Engine = durable_execution.Engine.new_memory()
-let def: durable_workflow.WorkflowDef = durable_workflow.workflow_def("hello".clone(), "".clone())
-let res: durable_workflow.WorkflowResult = durable_workflow.run_workflow(
+let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+let def: durable.workflow.WorkflowDef = durable.workflow.workflow_def("hello".clone(), "".clone())
+let res: durable.workflow.WorkflowResult = durable.workflow.run_workflow(
     mut e,
     def,
     "wf-1".clone(),
@@ -155,9 +155,9 @@ assert next.state.matches(m, "playing")
 Workspace members can depend on the packages directly:
 
 ```blood
-Dep { name: "durable_stream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-Dep { name: "durable_execution", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-Dep { name: "durable_workflow", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "durable.stream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "durable.execution", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "durable.workflow", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "xstate" }
 ```
 
@@ -166,11 +166,11 @@ directory:
 
 ```blood
 Dep {
-    name: "durable_workflow"
+    name: "durable.workflow"
     source: .Git {
         url: "https://github.com/bangedorrunt/bloody-durable.git",
         tag: "v0.1.0",
-        path: "durable_workflow"
+        path: "durable/workflow"
     }
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }
@@ -187,7 +187,7 @@ complete `Package` example with grants. After editing `package.blood`, run
 - All engines take `now_ms` explicitly; they do not read the wall clock.
 - In-memory engines and journals are available for tests; file-backed engines
   persist under a directory you choose.
-- `durable_stream` and `durable_execution` declare `.Clock`, `.Fs`, `.Net`,
+- `durable.stream` and `durable.execution` declare `.Clock`, `.Fs`, `.Net`,
   `.Process`, `.Random`, and `.Scheduler` capabilities. `xstate` is pure and
   needs no capabilities.
 - HTTP server/client code needs the `http` capabilities and grants shown in

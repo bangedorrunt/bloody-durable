@@ -1,0 +1,478 @@
+//! Workflow runner: drives a `WorkflowDef` handler over the durable.execution
+//! engine with journaled steps, sleeps, signals, persisted state, version
+//! pinning, input pinning, external actions and LIFO saga rollback.
+
+namespace durable.workflow
+
+
+fn map_status(phase: durable.execution.RunPhase) -> WorkflowStatus {
+    match phase {
+        .Running => .Running,
+        .Parked => .Sleeping,
+        .Settled => .Completed,
+        .Failed => .Failed,
+        .Cancelled => .Cancelled,
+        .Unknown => .Unknown,
+    }
+}
+
+fn reserved_step(name: str) -> bool {
+    name == "__state" || name == "__input" || name == "__version" || name == "__output" || name == "__error" || name == "__rollback"
+}
+
+fn result_of(key: str, def: WorkflowDef, status: WorkflowStatus, output: str, error: str, attempts: u64, generation: u64, until_ms: Option<u64>, state: str, steps: Vec<durable.execution.StepLogEntry>) -> WorkflowResult {
+    WorkflowResult {
+        key: key.clone(),
+        workflow: def.name.clone(),
+        version: def.version.clone(),
+        status,
+        output: output.clone(),
+        error: error.clone(),
+        attempts,
+        generation,
+        until_ms,
+        state: state.clone(),
+        steps: steps.clone(),
+    }
+}
+
+fn record_reserved(mut e: durable.execution.Engine, key: str, step: str, output: str, now_ms: u64) -> Result<(), durable.execution.EngineError> needs { std.sys.Fs } {
+    let rec: durable.execution.EffectRecord = durable.execution.EffectRecord {
+        key: durable.execution.effect_key(key.clone(), step.clone()),
+        run_key: key.clone(),
+        step: step.clone(),
+        input_hash: "",
+        status: "completed",
+        output: output.clone(),
+        error: "",
+        attempts: 1u64,
+        recorded_at_ms: now_ms,
+    }
+    durable.execution.Engine.record_effect(mut e, rec, now_ms)
+}
+
+fn recorded_output(e: durable.execution.Engine, key: str, step: str) -> str {
+    match durable.execution.Engine.get_effect(e, key, step) {
+        .Some(rec) => rec.output.clone(),
+        .None => "",
+    }
+}
+
+fn recorded_state(e: durable.execution.Engine, key: str) -> str {
+    recorded_output(e, key, "__state")
+}
+
+fn steps_from_effects(e: durable.execution.Engine, key: str) -> Vec<durable.execution.StepLogEntry> {
+    let out: Vec<durable.execution.StepLogEntry> = []
+    let effs: Vec<durable.execution.EffectRecord> = durable.execution.Engine.effects_for(e, key)
+    for i in 0..effs.len() {
+        let rec: durable.execution.EffectRecord = effs[i].clone()
+        if reserved_step(rec.step.clone()) {
+            continue
+        }
+        out.push(durable.execution.StepLogEntry {
+            run_key: key.clone(),
+            step: rec.step.clone(),
+            input_hash: rec.input_hash.clone(),
+            status: rec.status.clone(),
+            output: rec.output.clone(),
+            error: rec.error.clone(),
+            attempts: rec.attempts,
+            at_ms: rec.recorded_at_ms,
+        })
+    }
+    out
+}
+
+/// Query a workflow run's status.
+pub fn query_workflow(e: durable.execution.Engine, key: str) -> Result<WorkflowStatus, durable.execution.EngineError> {
+    match durable.execution.Engine.query(e, key) {
+        .Ok(st) => .Ok(map_status(st.phase)),
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Cancel a workflow run.
+pub fn cancel_workflow(mut e: durable.execution.Engine, key: str, now_ms: u64) -> Result<(), durable.execution.EngineError> needs { std.sys.Fs } {
+    durable.execution.Engine.cancel(mut e, key, now_ms)
+}
+
+/// Deliver a signal to a workflow run.
+pub fn signal_workflow(mut e: durable.execution.Engine, key: str, signal_id: str, payload: str, now_ms: u64) -> Result<durable.execution.SignalOutcome, durable.execution.EngineError> needs { std.sys.Fs } {
+    durable.execution.Engine.signal(mut e, key, signal_id, payload, now_ms)
+}
+
+/// Full history view of a workflow run: status, state, input, version and
+/// recorded steps.
+pub fn workflow_history(e: durable.execution.Engine, key: str) -> Result<WorkflowHistory, durable.execution.EngineError> {
+    let status: WorkflowStatus = query_workflow(e, key.clone())?
+    let effs: Vec<durable.execution.EffectRecord> = durable.execution.Engine.effects_for(e, key.clone())
+    let steps: Vec<HistoryStep> = []
+    for i in 0..effs.len() {
+        let rec: durable.execution.EffectRecord = effs[i].clone()
+        if reserved_step(rec.step.clone()) {
+            continue
+        }
+        steps.push(HistoryStep {
+            name: rec.step.clone(),
+            status: rec.status.clone(),
+            output: rec.output.clone(),
+            error: rec.error.clone(),
+            attempts: rec.attempts,
+            recorded_at_ms: rec.recorded_at_ms,
+        })
+    }
+    .Ok(WorkflowHistory {
+        key: key.clone(),
+        status,
+        state: recorded_state(e, key.clone()),
+        input: recorded_output(e, key.clone(), "__input"),
+        version: recorded_output(e, key.clone(), "__version"),
+        steps,
+    })
+}
+
+fn run_rollback(mut e: durable.execution.Engine, key: str, now_ms: u64, compensator: fn(str, str) -> Result<str, str>) -> Result<(bool, str), durable.execution.EngineError> needs { std.sys.Fs } {
+    let effs: Vec<durable.execution.EffectRecord> = durable.execution.Engine.effects_for(e, key.clone())
+    let saga_steps: Vec<durable.execution.SagaStep> = []
+    let inputs: Vec<(str, str)> = []
+    for i in 0..effs.len() {
+        let rec: durable.execution.EffectRecord = effs[i].clone()
+        if std.text.starts_with(rec.step.clone(), ROLLBACK_PREFIX) && rec.status == "completed" {
+            let name: str = rec.step[ROLLBACK_PREFIX.len()..rec.step.len()].clone()
+            saga_steps.push(durable.execution.SagaStep {
+                step_key: rec.step.clone(),
+                compensate_key: "${COMPENSATE_PREFIX}${name}",
+                status: .Completed,
+            })
+            inputs.push((name, rec.output.clone()))
+        }
+    }
+    let plan: durable.execution.SagaPlan = durable.execution.plan_saga_rollback(saga_steps)
+    let done: Vec<str> = []
+    for i in 0..plan.compensations.len() {
+        let comp_step: str = plan.compensations[i].clone()
+        let name: str = comp_step[COMPENSATE_PREFIX.len()..comp_step.len()].clone()
+        let comp_input: str = ""
+        for k in 0..inputs.len() {
+            if inputs[k].0 == name {
+                comp_input = inputs[k].1.clone()
+            }
+        }
+        let hash: str = durable.execution.input_hash(comp_input.clone())
+        let existing: Option<durable.execution.EffectRecord> = durable.execution.Engine.get_effect(e, key.clone(), comp_step.clone())
+        match existing {
+            .Some(rec) => {
+                if rec.status == "completed" {
+                    done.push(name)
+                    continue
+                }
+                if rec.status == "failed" {
+                    return .Ok((false, "rollback_failed: ${name}: ${rec.error}"))
+                }
+            },
+            .None => {},
+        }
+        match compensator(name.clone(), comp_input.clone()) {
+            .Ok(out) => {
+                let rec: durable.execution.EffectRecord = durable.execution.EffectRecord {
+                    key: durable.execution.effect_key(key.clone(), comp_step.clone()),
+                    run_key: key.clone(),
+                    step: comp_step.clone(),
+                    input_hash: hash,
+                    status: "completed",
+                    output: out,
+                    error: "",
+                    attempts: 1u64,
+                    recorded_at_ms: now_ms,
+                }
+                durable.execution.Engine.record_effect(mut e, rec, now_ms)?
+                done.push(name)
+            },
+            .Err(err) => {
+                let rec: durable.execution.EffectRecord = durable.execution.EffectRecord {
+                    key: durable.execution.effect_key(key.clone(), comp_step.clone()),
+                    run_key: key.clone(),
+                    step: comp_step.clone(),
+                    input_hash: hash,
+                    status: "failed",
+                    output: "",
+                    error: err.clone(),
+                    attempts: 1u64,
+                    recorded_at_ms: now_ms,
+                }
+                durable.execution.Engine.record_effect(mut e, rec, now_ms)?
+                return .Ok((false, "rollback_failed: ${name}: ${err}"))
+            },
+        }
+    }
+    let joined: str = ""
+    for i in 0..done.len() {
+        if i > 0u64 {
+            joined.push(",")
+        }
+        joined.push(done[i].clone())
+    }
+    record_reserved(mut e, key, "__rollback", joined, now_ms)?
+    .Ok((true, ""))
+}
+
+fn no_compensator(name: str, input: str) -> Result<str, str> {
+    let _ = name
+    let _ = input
+    .Ok("")
+}
+
+fn run_workflow_core(mut e: durable.execution.Engine, def: WorkflowDef, key: str, input: str, now_ms: u64, handler: fn(mut WfCtx) -> Result<str, str>, compensator: fn(str, str) -> Result<str, str>, rollback_enabled: bool) -> Result<WorkflowResult, durable.execution.EngineError> needs { std.sys.Fs } {
+    durable.execution.Engine.load(mut e)?
+    let opts: durable.execution.StartOptions = durable.execution.StartOptions { max_attempts: def.max_attempts, lease_ms: 0u64, owner: "workflow" }
+    let generation: u64 = 0u64
+    let start: durable.execution.StartOutcome = durable.execution.Engine.start_with(mut e, key.clone(), now_ms, opts)?
+    match start {
+        .Started { generation: g } => {
+            generation = g
+        },
+        .Already { status } => {
+            match status.phase {
+                .Settled | .Failed | .Cancelled => {
+                    let st: WorkflowStatus = map_status(status.phase)
+                    let output: str = recorded_output(e, key.clone(), "__output")
+                    let error: str = recorded_output(e, key.clone(), "__error")
+                    let state: str = recorded_state(e, key.clone())
+                    let steps: Vec<durable.execution.StepLogEntry> = steps_from_effects(e, key.clone())
+                    return .Ok(result_of(key, def, st, output, error, 0u64, status.generation, .None, state, steps))
+                },
+                .Unknown => {
+                    return .Ok(result_of(key, def, .Unknown, "", "outcome unknown; reconcile first", 0u64, status.generation, .None, recorded_state(e, key.clone()), []))
+                },
+                .Parked => {
+                    let until: u64 = match status.until_ms {
+                        .Some(u) => u,
+                        .None => 0u64,
+                    }
+                    if until > now_ms {
+                        return .Ok(result_of(key, def, .Sleeping, "", "", 0u64, status.generation, .Some(until), recorded_state(e, key.clone()), []))
+                    }
+                    let _ = durable.execution.Engine.wake_checked(mut e, key.clone(), now_ms)?
+                    generation = status.generation
+                },
+                .Running => {
+                    generation = status.generation
+                },
+            }
+            let now: i64 = if now_ms > 9223372036854775807u64 { 9223372036854775807i64 } else { now_ms.to_i64() }
+            match durable.execution.Engine.claim_checked(mut e, key.clone(), "workflow", now, now, generation)? {
+                .Claimed { row } => {
+                    generation = row.generation
+                },
+                .Rejected { .. } => {
+                    return .Ok(result_of(key, def, .Running, "", "fenced: claim refused", 0u64, generation, .None, recorded_state(e, key.clone()), []))
+                },
+            }
+        },
+    }
+    let attempt_row: Option<durable.execution.JournalRow> = durable.execution.Engine.attempt(mut e, key.clone(), generation)?
+    let row: durable.execution.JournalRow = match attempt_row {
+        .Some(r) => r,
+        .None => return .Ok(result_of(key, def, .Running, "", "fenced: attempt refused", 0u64, generation, .None, recorded_state(e, key.clone()), [])),
+    }
+    let attempts: u64 = row.attempts
+    if row.state is .Failed {
+        let dead_err: str = "attempts exhausted"
+        if rollback_enabled {
+            let (ok, rb_err): (bool, str) = run_rollback(mut e, key.clone(), now_ms, compensator)?
+            if ok {
+                dead_err = "rolled_back: attempts exhausted"
+            } else {
+                dead_err = "${rb_err}; cause: attempts exhausted"
+            }
+        }
+        let _ = record_reserved(mut e, key.clone(), "__error", dead_err.clone(), now_ms)?
+        return .Ok(result_of(key, def, .Failed, "", dead_err, attempts, generation, .None, recorded_state(e, key.clone()), steps_from_effects(e, key.clone())))
+    }
+    match durable.execution.Engine.get_effect(e, key.clone(), "__version") {
+        .Some(rec) => {
+            if rec.output != def.version {
+                let msg: str = "version_mismatch: recorded ${rec.output} != ${def.version}"
+                let _ = record_reserved(mut e, key.clone(), "__error", msg.clone(), now_ms)?
+                let _ = durable.execution.Engine.settle_checked(mut e, key.clone(), generation, .Failed)?
+                return .Ok(result_of(key, def, .Failed, "", msg, attempts, generation, .None, recorded_state(e, key.clone()), steps_from_effects(e, key.clone())))
+            }
+        },
+        .None => {
+            record_reserved(mut e, key.clone(), "__version", def.version.clone(), now_ms)?
+        },
+    }
+    match durable.execution.Engine.get_effect(e, key.clone(), "__input") {
+        .Some(rec) => {
+            if rec.output != input {
+                let msg: str = "history_diverged: input changed"
+                let _ = record_reserved(mut e, key.clone(), "__error", msg.clone(), now_ms)?
+                let _ = durable.execution.Engine.settle_checked(mut e, key.clone(), generation, .Failed)?
+                return .Ok(result_of(key, def, .Failed, "", msg, attempts, generation, .None, recorded_state(e, key.clone()), steps_from_effects(e, key.clone())))
+            }
+        },
+        .None => {
+            record_reserved(mut e, key.clone(), "__input", input.clone(), now_ms)?
+        },
+    }
+    let recorded: Vec<durable.execution.EffectRecord> = durable.execution.Engine.effects_for(e, key.clone())
+    let effects: Map<str, durable.execution.EffectRecord> = Map.new()
+    let initial_state: str = def.initial_state.clone()
+    for i in 0..recorded.len() {
+        let rec: durable.execution.EffectRecord = recorded[i].clone()
+        if rec.step == "__state" {
+            initial_state = rec.output.clone()
+        } else if reserved_step(rec.step.clone()) {
+            continue
+        } else {
+            effects.insert(rec.step.clone(), rec)
+        }
+    }
+    let pending_signals: Vec<durable.execution.SignalRow> = durable.execution.Engine.take_signals(mut e, key.clone())?
+    let signals: Map<str, str> = Map.new()
+    for i in 0..pending_signals.len() {
+        let sig: durable.execution.SignalRow = pending_signals[i].clone()
+        signals.insert(sig.signal_id.clone(), sig.payload.clone())
+    }
+    let inner: durable.execution.RunCtx = durable.execution.RunCtx {
+        run_key: key.clone(),
+        now_ms,
+        generation,
+        attempt: attempts,
+        state: initial_state,
+        effects,
+        signals,
+        pending_effects: [],
+        steps: [],
+        park_until: .None,
+        parked: false,
+    }
+    let ctx: WfCtx = WfCtx {
+        inner,
+        workflow: def.name.clone(),
+        version: def.version.clone(),
+        input: input.clone(),
+        checkpoints: [],
+    }
+    let result: Result<str, str> = handler(mut ctx)
+    for i in 0..ctx.inner.pending_effects.len() {
+        let rec: durable.execution.EffectRecord = ctx.inner.pending_effects[i].clone()
+        durable.execution.Engine.record_effect(mut e, rec, now_ms)?
+    }
+    if ctx.inner.parked {
+        let until: u64 = match ctx.inner.park_until {
+            .Some(u) => u,
+            .None => now_ms,
+        }
+        let park_out: durable.execution.ParkOutcome = durable.execution.Engine.park_until(mut e, key.clone(), until, 0u64, now_ms, .None)?
+        match park_out {
+            .Wait { until_ms, .. } => {
+                return .Ok(result_of(key, def, .Sleeping, "", "", attempts, generation, .Some(until_ms), ctx.inner.state.clone(), ctx.inner.steps.clone()))
+            },
+            .ResumeNow { .. } => {},
+            .RefusedOverCeiling { .. } => {},
+        }
+    }
+    match result {
+        .Ok(output) => {
+            record_reserved(mut e, key.clone(), "__output", output.clone(), now_ms)?
+            match durable.execution.Engine.settle_checked(mut e, key.clone(), generation, .Settled)? {
+                .Settled { row: settled } => {
+                    .Ok(result_of(key, def, .Completed, output, "", attempts, settled.generation, .None, ctx.inner.state.clone(), ctx.inner.steps.clone()))
+                },
+                .Rejected { .. } => {
+                    .Ok(result_of(key, def, .Running, "", "fenced: settle refused", attempts, generation, .None, ctx.inner.state.clone(), ctx.inner.steps.clone()))
+                },
+            }
+        },
+        .Err(err) => {
+            let plan: durable.execution.RetryPlan = durable.execution.plan_retry(attempts, def.max_attempts, def.retry, now_ms)
+            match plan {
+                .Exhausted { attempts: a, max_attempts } => {
+                    let final_err: str = "exhausted ${a}/${max_attempts}: ${err}"
+                    if rollback_enabled {
+                        let (ok, rb_err): (bool, str) = run_rollback(mut e, key.clone(), now_ms, compensator)?
+                        if ok {
+                            final_err = "rolled_back: ${err}"
+                        } else {
+                            final_err = "${rb_err}; cause: ${err}"
+                        }
+                    }
+                    record_reserved(mut e, key.clone(), "__error", final_err.clone(), now_ms)?
+                    match durable.execution.Engine.settle_checked(mut e, key.clone(), generation, .Failed)? {
+                        .Settled { row: settled } => {
+                            .Ok(result_of(key, def, .Failed, "", final_err, a, settled.generation, .None, ctx.inner.state.clone(), ctx.inner.steps.clone()))
+                        },
+                        .Rejected { .. } => {
+                            .Ok(result_of(key, def, .Failed, "", final_err, a, generation, .None, ctx.inner.state.clone(), ctx.inner.steps.clone()))
+                        },
+                    }
+                },
+                .Backoff { attempt: a, delay_ms, until_ms } => {
+                    let park_out: durable.execution.ParkOutcome = durable.execution.Engine.park_until(mut e, key.clone(), until_ms, 0u64, now_ms, .None)?
+                    match park_out {
+                        .Wait { until_ms: u, .. } => {
+                            .Ok(result_of(key, def, .Sleeping, "", "retry in ${delay_ms}ms: ${err}", a, generation, .Some(u), ctx.inner.state.clone(), ctx.inner.steps.clone()))
+                        },
+                        .ResumeNow { .. } => {
+                            .Ok(result_of(key, def, .Sleeping, "", "retry now: ${err}", a, generation, .None, ctx.inner.state.clone(), ctx.inner.steps.clone()))
+                        },
+                        .RefusedOverCeiling { .. } => {
+                            .Ok(result_of(key, def, .Sleeping, "", "retry refused: ${err}", a, generation, .None, ctx.inner.state.clone(), ctx.inner.steps.clone()))
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Run one worker pass over a workflow: start or re-attach, claim, count an
+/// attempt, replay journaled steps through `handler`, persist new effects,
+/// then settle, sleep, retry with backoff, or report the terminal status.
+pub fn run_workflow(mut e: durable.execution.Engine, def: WorkflowDef, key: str, input: str, now_ms: u64, handler: fn(mut WfCtx) -> Result<str, str>) -> Result<WorkflowResult, durable.execution.EngineError> needs { std.sys.Fs } {
+    run_workflow_core(mut e, def, key, input, now_ms, handler, no_compensator, false)
+}
+
+/// Like `run_workflow`, but a terminal failure compensates recorded rollback
+/// checkpoints in LIFO order through `compensator(name, input)`.
+pub fn run_workflow_saga(mut e: durable.execution.Engine, def: WorkflowDef, key: str, input: str, now_ms: u64, handler: fn(mut WfCtx) -> Result<str, str>, compensator: fn(str, str) -> Result<str, str>) -> Result<WorkflowResult, durable.execution.EngineError> needs { std.sys.Fs } {
+    run_workflow_core(mut e, def, key, input, now_ms, handler, compensator, true)
+}
+
+/// Run a workflow looked up by name in a registry.
+pub fn run_registered(mut e: durable.execution.Engine, reg: Registry, name: str, key: str, input: str, now_ms: u64, handler: fn(mut WfCtx) -> Result<str, str>) -> Result<WorkflowResult, durable.execution.EngineError> needs { std.sys.Fs } {
+    match Registry.get(reg, name.clone()) {
+        .Some(def) => run_workflow(mut e, def, key, input, now_ms, handler),
+        .None => .Err(durable.execution.err_not_found("workflow ${name}")),
+    }
+}
+
+/// Invoke a registered external action. The action runs as a journaled
+/// effect keyed by `(workflow, key, action)`, so a retry replays its result.
+pub fn invoke_action(mut e: durable.execution.Engine, reg: Registry, workflow: str, action: str, key: str, input: str, now_ms: u64, handler: fn(str) -> Result<str, str>) -> Result<str, durable.execution.EngineError> needs { std.sys.Fs } {
+    match Registry.find_action(reg, workflow.clone(), action.clone()) {
+        .None => return .Err(durable.execution.err_not_found("action ${workflow}.${action}")),
+        .Some(_) => {},
+    }
+    let run_key: str = "action:${workflow}:${key}"
+    let step: str = "${ACTION_PREFIX}${action}"
+    match durable.execution.run_effect(mut e, run_key, step, input, now_ms, handler) {
+        .Ok(v) => .Ok(v),
+        .Err(msg) => .Err(durable.execution.err_rejected(msg)),
+    }
+}
+
+/// Evaluate a fan-out join over child workflow keys.
+pub fn join_workflows(e: durable.execution.Engine, keys: Vec<str>) -> durable.execution.JoinOutcome {
+    let children: Vec<(str, durable.execution.RunPhase)> = []
+    for i in 0..keys.len() {
+        let key: str = keys[i].clone()
+        match durable.execution.Engine.query(e, key.clone()) {
+            .Ok(st) => children.push((key, st.phase)),
+            .Err(_) => children.push((key, .Unknown)),
+        }
+    }
+    durable.execution.plan_join(children)
+}

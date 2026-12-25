@@ -9,11 +9,11 @@ description: Guides work in the bloody-durable Blood repository and its durable 
 
 `bloody-durable` is a pure-Blood workspace with four packages:
 
-- `durable_stream` — append-only streams, HTTP/SSE server layers, typed
+- `durable.stream` — append-only streams, HTTP/SSE server layers, typed
   client, subscriptions, and webhooks.
-- `durable_execution` — runs, leases, generation fences, retries, parks,
+- `durable.execution` — runs, leases, generation fences, retries, parks,
   signals, cron, journal, recovery, and journaled effects.
-- `durable_workflow` — workflow definitions, registry, `WfCtx`, replay,
+- `durable.workflow` — workflow definitions, registry, `WfCtx`, replay,
   version/input pinning, saga rollback, history, and joins.
 - `xstate` — Blood-native XState v6 core: JSON machines, pure transitions,
   deterministic actors, timers, rejections, and Mermaid.
@@ -48,15 +48,15 @@ adding dependencies or capabilities.
 
 | Requirement | Package | Guide |
 | --- | --- | --- |
-| Append-only log, journal, SSE, webhooks, subscriptions | `durable_stream` | [`docs/guides/durable-streams.md`](../../docs/guides/durable-streams.md) |
-| Durable job with leases, retries, parks, signals, cron, recovery | `durable_execution` | [`docs/guides/durable-execution.md`](../../docs/guides/durable-execution.md) |
-| Named multi-step workflow with replay, sleeps, signals, saga, history | `durable_workflow` | [`docs/guides/durable-workflows.md`](../../docs/guides/durable-workflows.md) |
+| Append-only log, journal, SSE, webhooks, subscriptions | `durable.stream` | [`docs/guides/durable-streams.md`](../../docs/guides/durable-streams.md) |
+| Durable job with leases, retries, parks, signals, cron, recovery | `durable.execution` | [`docs/guides/durable-execution.md`](../../docs/guides/durable-execution.md) |
+| Named multi-step workflow with replay, sleeps, signals, saga, history | `durable.workflow` | [`docs/guides/durable-workflows.md`](../../docs/guides/durable-workflows.md) |
 | State machine, guards, parallel/history states, deterministic actors | `xstate` | [`docs/guides/xstate.md`](../../docs/guides/xstate.md) |
 
 If the task is a workflow that also exposes live progress, combine
-`durable_workflow` with `durable_stream`. If a statechart needs durable side
+`durable.workflow` with `durable.stream`. If a statechart needs durable side
 effects, keep the model in `xstate` and put effects in
-`durable_execution`/`durable_workflow`.
+`durable.execution`/`durable.workflow`.
 
 ### 3. Read the matching guide and skill
 
@@ -91,7 +91,7 @@ blood run examples
 ```
 
 For a focused change, run the package suite first (`blood test xstate`,
-`blood test durable_workflow`, etc.), then the full suite. See
+`blood test durable.workflow`, etc.), then the full suite. See
 [`docs/guides/testing-and-verification.md`](../../docs/guides/testing-and-verification.md).
 
 ## Checklist
@@ -107,7 +107,7 @@ For a focused change, run the package suite first (`blood test xstate`,
 
 | Mistake | Fix |
 | --- | --- |
-| Using `durable_execution` when a workflow-shaped API is needed | Use `durable_workflow` over `durable_execution` |
+| Using `durable.execution` when a workflow-shaped API is needed | Use `durable.workflow` over `durable.execution` |
 | Calling a step effect again on retry | Use `ctx.step` / `run_effect`; replay returns the recorded result |
 | Reading the wall clock inside an engine | Pass `now_ms` from the caller |
 | Adding `verify` as a runtime dependency | Keep it in `verify_tests.blood` as a test dependency |

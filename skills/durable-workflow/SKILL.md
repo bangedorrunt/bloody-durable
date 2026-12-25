@@ -1,21 +1,21 @@
 ---
 name: durable-workflow
-description: Builds and reviews durable multi-step workflows with the bloody-durable durable_workflow package. Use when a task involves WorkflowDef, Registry, WfCtx, journaled steps, replay, sleeps, signals, saga rollback, workflow history, or joins.
+description: Builds and reviews durable multi-step workflows with the bloody-durable durable.workflow package. Use when a task involves WorkflowDef, Registry, WfCtx, journaled steps, replay, sleeps, signals, saga rollback, workflow history, or joins.
 ---
 
-# durable_workflow
+# durable.workflow
 
 ## Overview
 
-`durable_workflow` is a Rivet-workflows-shaped API over `durable_execution`
-and `durable_stream`: definitions, a registry with actions, `WfCtx` handlers,
+`durable.workflow` is a Rivet-workflows-shaped API over `durable.execution`
+and `durable.stream`: definitions, a registry with actions, `WfCtx` handlers,
 journaled steps, replay, durable sleeps and signals, persisted state,
 version/input pinning, LIFO saga rollback, history, and joins.
 
 Read the full guide at
 [`docs/guides/durable-workflows.md`](../../docs/guides/durable-workflows.md)
 and the package reference at
-[`durable_workflow/README.md`](../../durable_workflow/README.md).
+[`durable/workflow/README.md`](../../durable/workflow/README.md).
 
 ## When to use
 
@@ -28,8 +28,8 @@ and the package reference at
 
 **Do NOT use when:**
 
-- You need low-level lease/fence control; use `durable_execution`.
-- You only need an event log or SSE; use `durable_stream`.
+- You need low-level lease/fence control; use `durable.execution`.
+- You only need an event log or SSE; use `durable.stream`.
 
 ## Workflow
 
@@ -40,7 +40,7 @@ fn step_ok(input: str) -> Result<str, str> {
     .Ok("out:${input}")
 }
 
-fn hello(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+fn hello(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
     let a: str = ctx.step("greet", "world", step_ok)?
     let b: str = ctx.step("shout", a.clone(), step_ok)?
     .Ok("${a}|${b}")
@@ -54,9 +54,9 @@ and exponential retry from 100 ms to 30 s. Override with
 ### 2. Run it
 
 ```blood
-let e: durable_execution.Engine = durable_execution.Engine.new_memory()
-let def: durable_workflow.WorkflowDef = durable_workflow.workflow_def("hello".clone(), "".clone())
-let res: durable_workflow.WorkflowResult = durable_workflow.run_workflow(
+let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+let def: durable.workflow.WorkflowDef = durable.workflow.workflow_def("hello".clone(), "".clone())
+let res: durable.workflow.WorkflowResult = durable.workflow.run_workflow(
     mut e, def, "wf-1".clone(), "in".clone(), 1000u64, hello)?
 ```
 
@@ -84,7 +84,7 @@ handler. A sleeping/waiting handler returns `status == .Sleeping` with
 ### 4. Handle signals and sleeps
 
 ```blood
-fn approval(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+fn approval(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
     let a: str = ctx.step("prep", "order", step_ok)?
     match ctx.wait_for("approve", 5000u64) {
         .Some(v) => .Ok("${a}:${v}"),
@@ -100,14 +100,14 @@ Signal with `signal_workflow(e, key, signal_id, payload, now_ms)`, then call
 ### 5. Use the registry and actions
 
 ```blood
-let defs: Vec<durable_workflow.WorkflowDef> = [
-    durable_workflow.workflow_def("hello".clone(), "".clone()),
+let defs: Vec<durable.workflow.WorkflowDef> = [
+    durable.workflow.workflow_def("hello".clone(), "".clone()),
 ]
-let actions: Vec<durable_workflow.ActionDef> = [
-    durable_workflow.action_def("greet".clone(), "hello".clone(), "say hello".clone()),
+let actions: Vec<durable.workflow.ActionDef> = [
+    durable.workflow.action_def("greet".clone(), "hello".clone(), "say hello".clone()),
 ]
-let reg: durable_workflow.Registry = durable_workflow.setup(defs, actions)
-let res: durable_workflow.WorkflowResult = durable_workflow.run_registered(
+let reg: durable.workflow.Registry = durable.workflow.setup(defs, actions)
+let res: durable.workflow.WorkflowResult = durable.workflow.run_registered(
     mut e, reg.clone(), "hello".clone(), "wf-1".clone(), "in".clone(), 1000u64, hello)?
 ```
 
@@ -119,7 +119,7 @@ and coordination.
 ### 6. Use saga rollback
 
 ```blood
-fn reserve(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+fn reserve(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
     let _ = ctx.rollback_checkpoint("reserve", "seat-1")?
     let _ = ctx.rollback_checkpoint("charge", "42")?
     .Err("payment declined".clone())
@@ -129,7 +129,7 @@ fn compensator(name: str, input: str) -> Result<str, str> {
     .Ok("undo:${name}:${input}")
 }
 
-let saga: durable_workflow.WorkflowResult = durable_workflow.run_workflow_saga(
+let saga: durable.workflow.WorkflowResult = durable.workflow.run_workflow_saga(
     mut e, saga_def, "wf-3".clone(), "in".clone(), 1000u64, reserve, compensator)?
 ```
 
@@ -138,7 +138,7 @@ not repeat one. A compensation failure reports `rollback_failed`.
 
 ### 7. Test
 
-Run `blood test durable_workflow`. Cover replay (step not re-called), sleep
+Run `blood test durable.workflow`. Cover replay (step not re-called), sleep
 and signal wakeups, state persistence, version/input pinning, LIFO saga
 order, rollback failure, actions, registry dispatch, cancellation, and joins.
 
@@ -149,7 +149,7 @@ order, rollback failure, actions, registry dispatch, cancellation, and joins.
 - [ ] Sleeping runs are driven again at/after `until_ms` or after a signal.
 - [ ] Version/input changes are intentional; pinning rejects mismatches.
 - [ ] Saga checkpoints are recorded before the work they compensate.
-- [ ] `blood test durable_workflow` passes.
+- [ ] `blood test durable.workflow` passes.
 
 ## Common mistakes
 

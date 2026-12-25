@@ -1,12 +1,12 @@
 # Durable execution
 
-`durable_execution` provides the durable primitives underneath workflows:
+`durable.execution` provides the durable primitives underneath workflows:
 run phases, leases and generation fences, retries with backoff, parks and
 latched signals, 5-field cron planning, a journaled effect log with crash
 recovery, and a `RunCtx` runtime.
 
 Use it directly when you want a durable job handler without the workflow
-definition/registry layer. Use `durable_workflow` when you want named
+definition/registry layer. Use `durable.workflow` when you want named
 workflows, replayable `WfCtx` steps, saga compensation, and history.
 
 ## Quick start
@@ -16,16 +16,16 @@ fn step_upper(input: str) -> Result<str, str> {
     .Ok("${input}!")
 }
 
-fn handler(mut ctx: durable_execution.RunCtx) -> Result<str, str> {
+fn handler(mut ctx: durable.execution.RunCtx) -> Result<str, str> {
     let a: str = ctx.step("greet", "hello", step_upper)?
     let b: str = ctx.step("shout", a.clone(), step_upper)?
     .Ok("${a}|${b}")
 }
 
-let e: durable_execution.Engine = durable_execution.Engine.new_memory()
-let opts: durable_execution.StartOptions = durable_execution.StartOptions.default()
-let policy: durable_execution.BackoffPolicy = .Fixed { delay_ms: 100u64 }
-let rep: durable_execution.RunReport = durable_execution.execute_run(
+let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+let opts: durable.execution.StartOptions = durable.execution.StartOptions.default()
+let policy: durable.execution.BackoffPolicy = .Fixed { delay_ms: 100u64 }
+let rep: durable.execution.RunReport = durable.execution.execute_run(
     mut e,
     "run-1".clone(),
     1000u64,
@@ -44,7 +44,7 @@ that time, or after a signal arrives, to resume.
 For persistence, use a directory instead of memory:
 
 ```blood
-let e: durable_execution.Engine = durable_execution.Engine.new_file("/var/lib/app/runs".clone())
+let e: durable.execution.Engine = durable.execution.Engine.new_file("/var/lib/app/runs".clone())
 ```
 
 ## RunCtx
@@ -69,7 +69,7 @@ effect helper if you are driving the engine directly.
 A handler can wait for a deadline or an external signal:
 
 ```blood
-fn approval(mut ctx: durable_execution.RunCtx) -> Result<str, str> {
+fn approval(mut ctx: durable.execution.RunCtx) -> Result<str, str> {
     let a: str = ctx.step("prep", "order", step_upper)?
     match ctx.await_signal("approve", 5000u64) {
         .Some(v) => .Ok("${a}:${v}"),
@@ -81,13 +81,13 @@ fn approval(mut ctx: durable_execution.RunCtx) -> Result<str, str> {
 Drive it in two passes:
 
 ```blood
-let parked: durable_execution.RunReport = durable_execution.execute_run(
+let parked: durable.execution.RunReport = durable.execution.execute_run(
     mut e, "demo/approval".clone(), 1000u64, opts.clone(), policy, approval)?
 
-let _ = durable_execution.Engine.signal(
+let _ = durable.execution.Engine.signal(
     mut e, "demo/approval".clone(), "approve".clone(), "yes".clone(), 1100u64)?
 
-let resumed: durable_execution.RunReport = durable_execution.execute_run(
+let resumed: durable.execution.RunReport = durable.execution.execute_run(
     mut e, "demo/approval".clone(), 1100u64, opts.clone(), policy, approval)?
 ```
 
@@ -105,7 +105,7 @@ final outcome; `execute_run` uses the policy when a run attempt fails and the
 attempt budget remains.
 
 ```blood
-let policy: durable_execution.BackoffPolicy = .Exponential {
+let policy: durable.execution.BackoffPolicy = .Exponential {
     base_ms: 100u64,
     factor: 2u64,
     cap_ms: 30000u64,
@@ -140,7 +140,7 @@ caller's job, and the generation fence rejects stale writers.
 
 The journal stores run rows, effects, and an append-only event log. The
 in-memory journal keeps all events. File-backed journals persist an atomic
-snapshot and mirror every event into a per-run `durable_stream` journal stream
+snapshot and mirror every event into a per-run `durable.stream` journal stream
 at `runs/<blake3(key)>/journal`, so a fresh process can recover from either
 the snapshot or the stream log.
 
@@ -155,14 +155,14 @@ Useful inspection methods:
 `recover` drives expired leases, unknown runs, and due wakes:
 
 ```blood
-let reports: Vec<durable_execution.RunReport> = durable_execution.recover(
+let reports: Vec<durable.execution.RunReport> = durable.execution.recover(
     mut e, now_ms, opts, policy, handler)?
 ```
 
 `tick` drives only due wakes:
 
 ```blood
-let due: Vec<durable_execution.RunReport> = durable_execution.tick(
+let due: Vec<durable.execution.RunReport> = durable.execution.tick(
     mut e, now_ms, opts, policy, handler)?
 ```
 
@@ -177,9 +177,9 @@ Sunday; when both day-of-month and day-of-week are restricted, either may
 match (vixie OR rule).
 
 ```blood
-match durable_execution.parse_cron("*/15 9-17 * * MON-FRI") {
+match durable.execution.parse_cron("*/15 9-17 * * MON-FRI") {
     .Ok(schedule) => {
-        match durable_execution.next_after_ms(schedule, 1700000000000u64) {
+        match durable.execution.next_after_ms(schedule, 1700000000000u64) {
             .Some(t) => {
                 std.sys.Stdio.eprintln("next cron tick: ${t}")
             },
@@ -218,8 +218,8 @@ state.
   starting.
 - **Children**: `Engine.cancel_children` cancels a set of child runs.
 
-`durable_workflow` drives actual compensation calls through
-`run_workflow_saga`; `durable_execution` provides the planning and journaling.
+`durable.workflow` drives actual compensation calls through
+`run_workflow_saga`; `durable.execution` provides the planning and journaling.
 
 ## Limits and notes
 
@@ -236,10 +236,10 @@ state.
 ## Testing
 
 ```sh
-blood test durable_execution
+blood test durable.execution
 ```
 
 The suite covers engine behavior, runtime replay/retry/park/recover behavior,
 cron parsing and planning, pure state transitions, `pkg/verify` models
 (`FenceSpec`, `ParkSpec`, `EffectSpec`), mutation gates, and property tests.
-See [`durable_execution/README.md`](../../durable_execution/README.md).
+See [`durable/execution/README.md`](../../durable/execution/README.md).

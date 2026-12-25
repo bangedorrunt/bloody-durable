@@ -1,19 +1,19 @@
 ---
 name: durable-stream
-description: Builds and reviews durable streams, HTTP/SSE endpoints, typed clients, and subscriptions with the bloody-durable durable_stream package. Use when a task involves append-only logs, offsets, producers, JSON mode, forks, TTL, SSE, webhooks, or the __ds subscription control plane.
+description: Builds and reviews durable streams, HTTP/SSE endpoints, typed clients, and subscriptions with the bloody-durable durable.stream package. Use when a task involves append-only logs, offsets, producers, JSON mode, forks, TTL, SSE, webhooks, or the __ds subscription control plane.
 ---
 
-# durable_stream
+# durable.stream
 
 ## Overview
 
-`durable_stream` implements the Durable Streams protocol in pure Blood: a
+`durable.stream` implements the Durable Streams protocol in pure Blood: a
 deterministic in-memory/file-backed engine, HTTP server layers, a typed
 client, and the `__ds` subscription control plane.
 
 Read the full guide at
 [`docs/guides/durable-streams.md`](../../docs/guides/durable-streams.md) and
-the package reference at [`durable_stream/README.md`](../../durable_stream/README.md).
+the package reference at [`durable/stream/README.md`](../../durable/stream/README.md).
 
 ## When to use
 
@@ -26,7 +26,7 @@ the package reference at [`durable_stream/README.md`](../../durable_stream/READM
 **Do NOT use when:**
 
 - You need job leases, retries, parks, or workflow replay; use
-  `durable_execution` or `durable_workflow` on top of streams.
+  `durable.execution` or `durable.workflow` on top of streams.
 - You need WebSockets or a hosted stream service; this package provides HTTP
   and SSE layers only.
 
@@ -34,37 +34,37 @@ the package reference at [`durable_stream/README.md`](../../durable_stream/READM
 
 ### 1. Pick the engine
 
-- Tests and examples: `durable_stream.Engine.new_memory()`.
-- Persistence: `durable_stream.Engine.new_file(root)`; streams live under
+- Tests and examples: `durable.stream.Engine.new_memory()`.
+- Persistence: `durable.stream.Engine.new_file(root)`; streams live under
   `<root>/streams/<id>/...` with atomic metadata and an append-only log.
 
 ### 2. Create, append, and read
 
 ```blood
-let e: durable_stream.Engine = durable_stream.Engine.new_memory()
-let _ = durable_stream.Engine.create(
+let e: durable.stream.Engine = durable.stream.Engine.new_memory()
+let _ = durable.stream.Engine.create(
     mut e,
     "events/a".clone(),
-    durable_stream.CreateOptions {
+    durable.stream.CreateOptions {
         content_type: .Some("text/plain".clone()),
-        ..durable_stream.CreateOptions.empty()
+        ..durable.stream.CreateOptions.empty()
     },
     1000u64,
 )?
-let _ = durable_stream.Engine.append(
+let _ = durable.stream.Engine.append(
     mut e,
     "events/a".clone(),
     std.bytes.of_str("hello".clone()),
-    durable_stream.AppendOptions {
+    durable.stream.AppendOptions {
         content_type: .Some("text/plain".clone()),
-        ..durable_stream.AppendOptions.empty()
+        ..durable.stream.AppendOptions.empty()
     },
     1001u64,
 )?
-let r: durable_stream.ReadOutcome = durable_stream.Engine.read(
+let r: durable.stream.ReadOutcome = durable.stream.Engine.read(
     mut e,
     "events/a".clone(),
-    durable_stream.ReadOptions.catch_up(.None),
+    durable.stream.ReadOptions.catch_up(.None),
     1002u64,
 )?
 ```
@@ -95,7 +95,7 @@ provide {
     std.sys.Host,
     std.tasks.Tasks = std.tasks.PoolTasks,
     http.DnsLookup,
-    durable_stream.DurableStreamsExchange("", seed, "http://127.0.0.1:8080"),
+    durable.stream.DurableStreamsExchange("", seed, "http://127.0.0.1:8080"),
     http.Client.Live,
     http.Ticker.None,
     http.SseHub.None,
@@ -112,13 +112,13 @@ with `curl -N 'http://127.0.0.1:8080/demo?offset=now&live=sse'`.
 ### 5. Use the client and subscriptions
 
 ```blood
-let c: durable_stream.Client = durable_stream.Client.new("http://127.0.0.1:8080".clone())
-let _ = durable_stream.Client.create(
+let c: durable.stream.Client = durable.stream.Client.new("http://127.0.0.1:8080".clone())
+let _ = durable.stream.Client.create(
     c,
     "events/a".clone(),
-    durable_stream.CreateOptions {
+    durable.stream.CreateOptions {
         content_type: .Some("text/plain".clone()),
-        ..durable_stream.CreateOptions.empty()
+        ..durable.stream.CreateOptions.empty()
     },
 )?
 ```
@@ -142,7 +142,7 @@ HMAC-signed and auto-ack on `{"done":true}`.
 ### 6. Test
 
 Use `http.Call.Loopback` with `DurableStreamsApp` and a stub client config for
-socket-free tests. Run `blood test durable_stream`.
+socket-free tests. Run `blood test durable.stream`.
 
 ## Checklist
 
@@ -153,7 +153,7 @@ socket-free tests. Run `blood test durable_stream`.
   `DurableStreamsApp`.
 - [ ] Subscription configs include the required `pattern`/`streams` and
   `wake_stream` or `webhook.url`.
-- [ ] `blood test durable_stream` passes.
+- [ ] `blood test durable.stream` passes.
 
 ## Common mistakes
 

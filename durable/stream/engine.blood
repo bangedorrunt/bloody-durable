@@ -1,0 +1,993 @@
+//! The Durable Streams protocol engine: create (including forks), append with
+//! idempotent producers and Stream-Seq, close, delete with soft-delete and
+//! cascade GC, head, catch-up reads, and SSE event generation. Time is passed
+//! in as `now_ms` so the engine is deterministic and easy to model-check.
+
+namespace durable.stream
+
+pub const DEFAULT_CONTENT_TYPE: str = "application/octet-stream"
+pub const MAX_READ_BYTES: u64 = 1048576u64
+pub const MAX_READ_MESSAGES: u64 = 1024u64
+pub const MAX_PRODUCER_VALUE: u64 = 9007199254740991u64
+pub const CURSOR_EPOCH_MS: u64 = 1728432000000u64
+pub const CURSOR_INTERVAL_MS: u64 = 20000u64
+
+pub struct Engine {
+    pub store: Store
+}
+
+pub fn Engine.new_memory() -> Engine {
+    Engine { store: Store.new_memory() }
+}
+
+pub fn Engine.new_file(root: str) -> Engine {
+    Engine { store: Store.new_file(root) }
+}
+
+/// Deterministic stream id derived from the unique stream path.
+pub fn stream_id_for(path: str) -> str {
+    let hash: [u8; 32] = std.hash.blake3(std.bytes.of_str(path.clone()).view_of())
+    let hex: str = std.enc.hex_str(hash)
+    "s_${hex[0..16]}"
+}
+
+/// Whether a stream's TTL or absolute expiry has elapsed at `now_ms`.
+pub fn meta_expired(meta: StreamMeta, now_ms: u64) -> bool {
+    match meta.expires_at_ms {
+        .Some(exp) => {
+            if now_ms >= exp {
+                return true
+            }
+        },
+        .None => {},
+    }
+    match meta.ttl_seconds {
+        .Some(ttl) => {
+            let window_opt: Option<u64> = try { Option.Some<u64>(ttl.checked_mul(1000u64)?) } catch {
+                std.Overflow { .. } => Option.None<u64>,
+            }
+            match window_opt {
+                .Some(window) => {
+                    let deadline: Option<u64> = try { Option.Some<u64>(meta.last_activity_ms.checked_add(window)?) } catch {
+                        std.Overflow { .. } => Option.None<u64>,
+                    }
+                    match deadline {
+                        .Some(d) => now_ms >= d,
+                        .None => false,
+                    }
+                },
+                .None => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+/// Loads a stream for a direct operation: 404 when missing or expired, 410 when
+/// soft-deleted. Expired streams are purged lazily.
+pub fn Engine.load_live(mut engine: Engine, path: str, now_ms: u64) -> Result<StreamData, StreamError> needs { std.sys.Fs } {
+    let loaded: Option<StreamData> = Store.load(mut engine.store, path.clone())?
+    match loaded {
+        .None => .Err(err_not_found(path)),
+        .Some(data) => {
+            if data.meta.deleted {
+                return .Err(err_gone(path))
+            }
+            if meta_expired(data.meta, now_ms) {
+                let _ = Store.remove_stream(mut engine.store, path.clone())?
+                return .Err(err_not_found(path))
+            }
+            .Ok(data)
+        },
+    }
+}
+
+/// Loads a stream including soft-deleted ones (for fork inheritance and GC).
+pub fn Engine.load_any(mut engine: Engine, path: str) -> Result<Option<StreamData>, StreamError> needs { std.sys.Fs } {
+    Store.load(mut engine.store, path)
+}
+
+/// Persists metadata and caches the stream data.
+pub fn Engine.commit(mut engine: Engine, data: StreamData) -> Result<(), StreamError> needs { std.sys.Fs } {
+    Store.save_meta(engine.store, data.meta.clone())?
+    Store.cache(mut engine.store, data)
+    .Ok(())
+}
+
+/// Creates a stream or fork, or confirms an existing identical stream (200).
+pub fn Engine.create(mut engine: Engine, path: str, opts: CreateOptions, now_ms: u64) -> Result<CreateOutcome, StreamError> needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return .Err(err_bad_request("invalid_path", "stream path must not be empty"))
+    }
+    if opts.ttl_seconds is .Some(_) && opts.expires_at_ms is .Some(_) {
+        return .Err(err_bad_request("ttl_conflict", "Stream-TTL and Stream-Expires-At cannot both be set"))
+    }
+    let existing: Option<StreamData> = Store.load(mut engine.store, path.clone())?
+    match existing {
+        .Some(data) => {
+            if data.meta.deleted {
+                return .Err(err_conflict("path_blocked", "stream path is soft-deleted and cannot be re-created"))
+            }
+            if meta_expired(data.meta, now_ms) {
+                let _ = Store.remove_stream(mut engine.store, path.clone())?
+                return Engine.create_new(mut engine, path, opts, now_ms)
+            }
+            let requested_ct: str = match opts.content_type {
+                .Some(ct) => ct.clone(),
+                .None => {
+                    if opts.fork_from is .Some(_) {
+                        data.meta.content_type.clone()
+                    } else {
+                        DEFAULT_CONTENT_TYPE.clone()
+                    }
+                },
+            }
+            let ct_match: bool = media_type(requested_ct) == media_type(data.meta.content_type)
+            let ttl_match: bool = opts.ttl_seconds == data.meta.ttl_seconds
+            let exp_match: bool = opts.expires_at_ms == data.meta.expires_at_ms
+            let closed_match: bool = opts.closed == data.meta.closed
+            let fork_match: bool = match opts.fork_from {
+                .Some(src) => match data.meta.fork_from {
+                    .Some(existing_src) => existing_src == src && opts.fork_offset == data.meta.fork_offset && (opts.fork_sub_offset ?? 0u64) == data.meta.fork_sub_offset,
+                    .None => false,
+                },
+                .None => data.meta.fork_from is .None,
+            }
+            if ct_match && ttl_match && exp_match && closed_match && fork_match {
+                .Ok(CreateOutcome { status: 200u16, created: false, meta: data.meta })
+            } else {
+                .Err(err_conflict("config_mismatch", "stream already exists with different configuration"))
+            }
+        },
+        .None => Engine.create_new(mut engine, path, opts, now_ms),
+    }
+}
+
+/// Creates a brand-new stream (or fork) when no live stream exists at `path`.
+pub fn Engine.create_new(mut engine: Engine, path: str, opts: CreateOptions, now_ms: u64) -> Result<CreateOutcome, StreamError> needs { std.sys.Fs } {
+    match opts.fork_from {
+        .Some(source_path) => Engine.create_fork(mut engine, path, source_path, opts, now_ms),
+        .None => Engine.create_fresh(mut engine, path, opts, now_ms),
+    }
+}
+
+fn Engine.create_fresh(mut engine: Engine, path: str, opts: CreateOptions, now_ms: u64) -> Result<CreateOutcome, StreamError> needs { std.sys.Fs } {
+    let content_type: str = match opts.content_type {
+        .Some(ct) => ct.clone(),
+        .None => DEFAULT_CONTENT_TYPE.clone(),
+    }
+    let mode: ContentMode = content_mode(content_type.clone())
+    let records: Vec<Record> = []
+    let tail_pos: u64 = 0u64
+    match mode {
+        .Json => {
+            let messages: Vec<Vec<u8>> = flatten_initial_body(opts.body)?
+            let idx: u64 = 0u64
+            for msg in move messages {
+                let off: str = format_offset(idx)
+                let end: str = format_offset(idx + 1u64)
+                records.push(Record { offset: off, end_offset: end, data: msg, timestamp_ms: now_ms })
+                idx = idx + 1u64
+            }
+            tail_pos = idx
+        },
+        .Bytes => {
+            if opts.body.len() > 0u64 {
+                let len: u64 = opts.body.len()
+                records.push(Record {
+                    offset: format_offset(0u64),
+                    end_offset: format_offset(len),
+                    data: opts.body.clone(),
+                    timestamp_ms: now_ms,
+                })
+                tail_pos = len
+            }
+        },
+    }
+    let meta: StreamMeta = StreamMeta {
+        path: path.clone(),
+        id: stream_id_for(path.clone()),
+        content_type,
+        closed: opts.closed,
+        ttl_seconds: opts.ttl_seconds,
+        expires_at_ms: opts.expires_at_ms,
+        fork_from: .None,
+        fork_offset: .None,
+        fork_sub_offset: 0u64,
+        deleted: false,
+        refcount: 0u64,
+        created_at_ms: now_ms,
+        last_activity_ms: now_ms,
+        tail: format_offset(tail_pos),
+        seq: .None,
+        producers: [],
+        closed_by: .None,
+    }
+    let data: StreamData = StreamData { meta, records }
+    Store.write_stream(engine.store, data.clone())?
+    Store.cache(mut engine.store, data.clone())
+    .Ok(CreateOutcome { status: 201u16, created: true, meta: data.meta })
+}
+
+fn Engine.create_fork(mut engine: Engine, path: str, source_path: str, opts: CreateOptions, now_ms: u64) -> Result<CreateOutcome, StreamError> needs { std.sys.Fs } {
+    let source_loaded: Option<StreamData> = Store.load(mut engine.store, source_path.clone())?
+    let source: StreamData = match source_loaded {
+        .None => return .Err(err_not_found(source_path)),
+        .Some(s) => s,
+    }
+    if source.meta.deleted {
+        return .Err(err_conflict("source_deleted", "source stream is soft-deleted"))
+    }
+    if meta_expired(source.meta, now_ms) {
+        let _ = Store.remove_stream(mut engine.store, source_path.clone())?
+        return .Err(err_not_found(source_path))
+    }
+    let content_type: str = match opts.content_type {
+        .Some(ct) => {
+            if media_type(ct.clone()) != media_type(source.meta.content_type.clone()) {
+                return .Err(err_conflict("content_type_mismatch", "fork Content-Type must match the source stream"))
+            }
+            ct.clone()
+        },
+        .None => source.meta.content_type.clone(),
+    }
+    let mode: ContentMode = content_mode(content_type.clone())
+    let source_tail: u64 = match parse_offset(source.meta.tail.clone()) {
+        .Some(t) => t,
+        .None => return .Err(err_io("source stream has an invalid tail offset")),
+    }
+    let anchor: u64 = match opts.fork_offset {
+        .Some(off) => match parse_offset(off) {
+            .Some(n) => n,
+            .None => return .Err(err_bad_request("invalid_fork_offset", "Stream-Fork-Offset is not a valid offset")),
+        },
+        .None => source_tail,
+    }
+    if anchor > source_tail {
+        return .Err(err_bad_request("fork_offset_beyond_tail", "Stream-Fork-Offset exceeds the source tail"))
+    }
+    let sub: u64 = match opts.fork_sub_offset {
+        .Some(s) => s,
+        .None => 0u64,
+    }
+    let fork_point_opt: Option<u64> = try { Option.Some<u64>(anchor.checked_add(sub)?) } catch {
+        std.Overflow { .. } => Option.None<u64>,
+    }
+    let fork_point: u64 = match fork_point_opt {
+        .Some(p) => p,
+        .None => return .Err(err_bad_request("invalid_fork_sub_offset", "Stream-Fork-Sub-Offset overflows")),
+    }
+    if fork_point > source_tail {
+        return .Err(err_bad_request("fork_sub_offset_overshoot", "Stream-Fork-Sub-Offset passes the source tail"))
+    }
+    let records: Vec<Record> = []
+    match mode {
+        .Json => {
+            for rec in source.records {
+                let idx: u64 = match parse_offset(rec.offset.clone()) {
+                    .Some(n) => n,
+                    .None => continue,
+                }
+                if idx < fork_point {
+                    records.push(rec.clone())
+                }
+            }
+        },
+        .Bytes => {
+            for rec in source.records {
+                let start: u64 = match parse_offset(rec.offset.clone()) {
+                    .Some(n) => n,
+                    .None => continue,
+                }
+                let end: u64 = match parse_offset(rec.end_offset.clone()) {
+                    .Some(n) => n,
+                    .None => continue,
+                }
+                if start >= fork_point {
+                    continue
+                }
+                if end <= fork_point {
+                    records.push(rec.clone())
+                } else {
+                    let keep: u64 = fork_point - start
+                    let mut_data: Vec<u8> = []
+                    let data_len: u64 = rec.data.len()
+                    let take: u64 = if keep < data_len { keep } else { data_len }
+                    for i in 0..take {
+                        mut_data.push(rec.data[i])
+                    }
+                    records.push(Record {
+                        offset: rec.offset.clone(),
+                        end_offset: format_offset(fork_point),
+                        data: mut_data,
+                        timestamp_ms: rec.timestamp_ms,
+                    })
+                }
+            }
+        },
+    }
+    let ttl_seconds: Option<u64> = match opts.ttl_seconds {
+        .Some(t) => .Some(t),
+        .None => match opts.expires_at_ms {
+            .Some(_) => .None,
+            .None => source.meta.ttl_seconds,
+        },
+    }
+    let expires_at_ms: Option<u64> = match opts.expires_at_ms {
+        .Some(e) => .Some(e),
+        .None => match opts.ttl_seconds {
+            .Some(_) => .None,
+            .None => source.meta.expires_at_ms,
+        },
+    }
+    let meta: StreamMeta = StreamMeta {
+        path: path.clone(),
+        id: stream_id_for(path.clone()),
+        content_type,
+        closed: false,
+        ttl_seconds,
+        expires_at_ms,
+        fork_from: .Some(source_path.clone()),
+        fork_offset: .Some(format_offset(anchor)),
+        fork_sub_offset: sub,
+        deleted: false,
+        refcount: 0u64,
+        created_at_ms: now_ms,
+        last_activity_ms: now_ms,
+        tail: format_offset(fork_point),
+        seq: .None,
+        producers: [],
+        closed_by: .None,
+    }
+    let data: StreamData = StreamData { meta, records }
+    Store.write_stream(engine.store, data.clone())?
+    Store.cache(mut engine.store, data.clone())
+    let updated_source: StreamData = source
+    updated_source.meta.refcount = updated_source.meta.refcount + 1u64
+    Engine.commit(mut engine, updated_source)?
+    .Ok(CreateOutcome { status: 201u16, created: true, meta: data.meta })
+}
+
+/// Appends bytes (or JSON messages) and optionally closes the stream.
+pub fn Engine.append(mut engine: Engine, path: str, body: Vec<u8>, opts: AppendOptions, now_ms: u64) -> Result<AppendOutcome, StreamError> needs { std.sys.Fs } {
+    let mut_data: StreamData = Engine.load_live(mut engine, path.clone(), now_ms)?
+    let meta: StreamMeta = mut_data.meta.clone()
+    let tail: str = meta.tail.clone()
+    let producer_present: bool = opts.producer_id is .Some(_) || opts.producer_epoch is .Some(_) || opts.producer_seq is .Some(_)
+    if producer_present {
+        if opts.producer_id is .None || opts.producer_epoch is .None || opts.producer_seq is .None {
+            return .Err(err_bad_request("partial_producer_headers", "Producer-Id, Producer-Epoch and Producer-Seq must be provided together"))
+        }
+    }
+    let pid: str = match opts.producer_id {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    let pepoch: u64 = match opts.producer_epoch {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    let pseq: u64 = match opts.producer_seq {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+    if producer_present {
+        if pid.len() == 0u64 {
+            return .Err(err_bad_request("invalid_producer_id", "Producer-Id must not be empty"))
+        }
+        if pepoch > MAX_PRODUCER_VALUE || pseq > MAX_PRODUCER_VALUE {
+            return .Err(err_bad_request("invalid_producer_value", "producer epoch and seq must be at most 2^53-1"))
+        }
+    }
+    if meta.closed {
+        if producer_present {
+            match meta.closed_by {
+                .Some(cb) => {
+                    if cb.producer_id == pid && cb.epoch == pepoch && cb.seq == pseq {
+                        return .Ok(AppendOutcome {
+                            status: 204u16,
+                            next_offset: tail,
+                            closed: true,
+                            duplicate: true,
+                            producer_epoch: .Some(pepoch),
+                            producer_seq: .Some(pseq),
+                            expected_seq: .None,
+                            received_seq: .None,
+                        })
+                    }
+                },
+                .None => {},
+            }
+        }
+        if opts.closed && body.len() == 0u64 && !producer_present {
+            return .Ok(AppendOutcome {
+                status: 204u16,
+                next_offset: tail,
+                closed: true,
+                duplicate: false,
+                producer_epoch: .None,
+                producer_seq: .None,
+                expected_seq: .None,
+                received_seq: .None,
+            })
+        }
+        return .Ok(AppendOutcome {
+            status: 409u16,
+            next_offset: tail,
+            closed: true,
+            duplicate: false,
+            producer_epoch: if producer_present { .Some(pepoch) } else { .None },
+            producer_seq: .None,
+            expected_seq: .None,
+            received_seq: .None,
+        })
+    }
+    let mut_producers: Vec<ProducerState> = meta.producers.clone()
+    let mut_producer_index: Option<u64> = .None
+    let mut_current_epoch: u64 = 0u64
+    let mut_last_seq: i64 = -1i64
+    for i in 0..mut_producers.len() {
+        if mut_producers[i].id == pid && producer_present {
+            mut_producer_index = .Some(i)
+            mut_current_epoch = mut_producers[i].epoch
+            mut_last_seq = mut_producers[i].last_seq
+        }
+    }
+    if producer_present {
+        if pepoch < mut_current_epoch {
+            return .Ok(AppendOutcome {
+                status: 403u16,
+                next_offset: tail,
+                closed: false,
+                duplicate: false,
+                producer_epoch: .Some(mut_current_epoch),
+                producer_seq: .None,
+                expected_seq: .None,
+                received_seq: .None,
+            })
+        }
+        if pepoch > mut_current_epoch {
+            if pseq != 0u64 {
+                return .Err(err_bad_request("epoch_must_start_at_zero", "a new producer epoch must start at seq 0"))
+            }
+        } else {
+            let seq_i: i64 = pseq.to_i64()
+            if seq_i <= mut_last_seq {
+                return .Ok(AppendOutcome {
+                    status: 204u16,
+                    next_offset: tail,
+                    closed: false,
+                    duplicate: true,
+                    producer_epoch: .Some(pepoch),
+                    producer_seq: .Some(mut_last_seq.to_u64()),
+                    expected_seq: .None,
+                    received_seq: .None,
+                })
+            }
+            if seq_i > mut_last_seq + 1i64 {
+                return .Ok(AppendOutcome {
+                    status: 409u16,
+                    next_offset: tail,
+                    closed: false,
+                    duplicate: false,
+                    producer_epoch: .Some(pepoch),
+                    producer_seq: .None,
+                    expected_seq: .Some((mut_last_seq + 1i64).to_u64()),
+                    received_seq: .Some(pseq),
+                })
+            }
+        }
+    }
+    if body.len() > 0u64 {
+        match opts.content_type {
+            .Some(ct) => {
+                if media_type(ct) != media_type(meta.content_type.clone()) {
+                    return .Err(err_conflict("content_type_mismatch", "Content-Type does not match the stream"))
+                }
+            },
+            .None => return .Err(err_bad_request("missing_content_type", "Content-Type is required when appending a body")),
+        }
+    } else if !opts.closed {
+        return .Err(err_bad_request("empty_body", "empty append body requires Stream-Closed: true"))
+    }
+    match opts.seq {
+        .Some(new_seq) => match meta.seq {
+            .Some(last_seq) => {
+                if !(std.text.cmp(new_seq.clone(), last_seq) is .Greater) {
+                    return .Err(err_conflict("seq_regression", "Stream-Seq must be strictly increasing"))
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    let mode: ContentMode = content_mode(meta.content_type.clone())
+    let new_records: Vec<Record> = []
+    let mut_tail_pos: u64 = match parse_offset(tail.clone()) {
+        .Some(n) => n,
+        .None => return .Err(err_io("stream has an invalid tail offset")),
+    }
+    if body.len() > 0u64 {
+        match mode {
+            .Json => {
+                let messages: Vec<Vec<u8>> = flatten_append_body(body)?
+                for msg in move messages {
+                    let off: str = format_offset(mut_tail_pos)
+                    let end: str = format_offset(mut_tail_pos + 1u64)
+                    new_records.push(Record { offset: off, end_offset: end, data: msg, timestamp_ms: now_ms })
+                    mut_tail_pos = mut_tail_pos + 1u64
+                }
+            },
+            .Bytes => {
+                let len: u64 = body.len()
+                let end_pos_opt: Option<u64> = try { Option.Some<u64>(mut_tail_pos.checked_add(len)?) } catch {
+                    std.Overflow { .. } => Option.None<u64>,
+                }
+                let end_pos: u64 = match end_pos_opt {
+                    .Some(v) => v,
+                    .None => return .Err(err_bad_request("offset_overflow", "append would overflow the offset space")),
+                }
+                new_records.push(Record {
+                    offset: format_offset(mut_tail_pos),
+                    end_offset: format_offset(end_pos),
+                    data: body.clone(),
+                    timestamp_ms: now_ms,
+                })
+                mut_tail_pos = end_pos
+            },
+        }
+    }
+    let new_tail: str = format_offset(mut_tail_pos)
+    let mut_new_meta: StreamMeta = mut_data.meta.clone()
+    mut_new_meta.tail = new_tail.clone()
+    mut_new_meta.last_activity_ms = now_ms
+    if opts.closed {
+        mut_new_meta.closed = true
+        if producer_present {
+            mut_new_meta.closed_by = .Some(ClosedBy { producer_id: pid.clone(), epoch: pepoch, seq: pseq })
+        }
+    }
+    match opts.seq {
+        .Some(new_seq) => {
+            mut_new_meta.seq = .Some(new_seq.clone())
+        },
+        .None => {},
+    }
+    if producer_present {
+        let new_state: ProducerState = ProducerState {
+            id: pid.clone(),
+            epoch: pepoch,
+            last_seq: pseq.to_i64(),
+            last_offset: new_tail.clone(),
+        }
+        match mut_producer_index {
+            .Some(i) => {
+                mut_producers[i] = new_state
+            },
+            .None => {
+                mut_producers.push(new_state)
+            },
+        }
+        mut_new_meta.producers = mut_producers
+    }
+    for rec in move new_records {
+        Store.append_log(engine.store, path.clone(), rec.clone())?
+        mut_data.records.push(rec)
+    }
+    mut_data.meta = mut_new_meta
+    Engine.commit(mut engine, mut_data)?
+    let status: u16 = if producer_present && body.len() > 0u64 { 200u16 } else { 204u16 }
+    .Ok(AppendOutcome {
+        status,
+        next_offset: new_tail,
+        closed: opts.closed,
+        duplicate: false,
+        producer_epoch: if producer_present { .Some(pepoch) } else { .None },
+        producer_seq: if producer_present { .Some(pseq) } else { .None },
+        expected_seq: .None,
+        received_seq: .None,
+    })
+}
+
+/// Closes a stream without appending data (idempotent).
+pub fn Engine.close(mut engine: Engine, path: str, now_ms: u64) -> Result<AppendOutcome, StreamError> needs { std.sys.Fs } {
+    Engine.append(mut engine, path, [], AppendOptions { closed: true, ..AppendOptions.empty() }, now_ms)
+}
+
+/// Returns stream metadata without resetting its TTL.
+pub fn Engine.head(mut engine: Engine, path: str, now_ms: u64) -> Result<StreamMeta, StreamError> needs { std.sys.Fs } {
+    let data: StreamData = Engine.load_live(mut engine, path, now_ms)?
+    .Ok(data.meta)
+}
+
+/// Deletes a stream, soft-deleting when forks reference it and cascading GC up
+/// the fork chain when the last reference goes away.
+pub fn Engine.delete(mut engine: Engine, path: str, now_ms: u64) -> Result<(), StreamError> needs { std.sys.Fs } {
+    let data: StreamData = Engine.load_live(mut engine, path.clone(), now_ms)?
+    if data.meta.refcount > 0u64 {
+        let mut_meta: StreamMeta = data.meta.clone()
+        mut_meta.deleted = true
+        mut_meta.last_activity_ms = now_ms
+        Store.save_meta(engine.store, mut_meta)?
+        let mut_data: StreamData = StreamData { meta: mut_meta, records: data.records }
+        Store.cache(mut engine.store, mut_data)
+        return .Ok(())
+    }
+    let fork_from: Option<str> = data.meta.fork_from
+    Store.remove_stream(mut engine.store, path)?
+    match fork_from {
+        .Some(src) => Engine.release_source(mut engine, src)?,
+        .None => {},
+    }
+    .Ok(())
+}
+
+/// Decrements a source's fork reference count and cascades cleanup when it is
+/// soft-deleted with no remaining references.
+pub fn Engine.release_source(mut engine: Engine, source_path: str) -> Result<(), StreamError> needs { std.sys.Fs } {
+    let loaded: Option<StreamData> = Store.load(mut engine.store, source_path.clone())?
+    match loaded {
+        .None => .Ok(()),
+        .Some(data) => {
+            let mut_meta: StreamMeta = data.meta.clone()
+            if mut_meta.refcount > 0u64 {
+                mut_meta.refcount = mut_meta.refcount - 1u64
+            }
+            if mut_meta.deleted && mut_meta.refcount == 0u64 {
+                let parent: Option<str> = mut_meta.fork_from
+                Store.remove_stream(mut engine.store, source_path)?
+                match parent {
+                    .Some(p) => Engine.release_source(mut engine, p)?,
+                    .None => {},
+                }
+            } else {
+                Store.save_meta(engine.store, mut_meta)?
+                let mut_data: StreamData = StreamData { meta: mut_meta, records: data.records }
+                Store.cache(mut engine.store, mut_data)
+            }
+            .Ok(())
+        },
+    }
+}
+
+/// Generates a live-mode cursor (protocol section 10.1): the current 20-second
+/// interval since the cursor epoch, advanced past the client's cursor when the
+/// client is already at or ahead of it.
+pub fn generate_cursor(now_ms: u64, client_cursor: Option<str>) -> str {
+    let current: u64 = if now_ms >= CURSOR_EPOCH_MS { (now_ms - CURSOR_EPOCH_MS) / CURSOR_INTERVAL_MS } else { 0u64 }
+    match client_cursor {
+        .Some(c) => match parse_offset(c.clone()) {
+            .Some(client) => {
+                if client >= current {
+                    let jitter: u64 = 1u64 + (now_ms % 3600u64)
+                    let mut_next: u64 = current + 1u64 + jitter
+                    if mut_next <= client {
+                        mut_next = client + 1u64
+                    }
+                    format_offset(mut_next)
+                } else {
+                    format_offset(current)
+                }
+            },
+            .None => format_offset(current),
+        },
+        .None => format_offset(current),
+    }
+}
+
+/// Computes the ETag for a read range; the `:c` suffix varies with closure.
+pub fn read_etag(meta: StreamMeta, start: str, end: str, closed: bool) -> str {
+    let base: str = "${meta.id}:${start}:${end}"
+    if closed {
+        "${base}:c"
+    } else {
+        base
+    }
+}
+
+/// Reads available data from `offset` (catch-up semantics). Returns 200 with
+/// data or an empty body at the tail, 304 when `If-None-Match` matches.
+pub fn Engine.read(mut engine: Engine, path: str, opts: ReadOptions, now_ms: u64) -> Result<ReadOutcome, StreamError> needs { std.sys.Fs } {
+    let mut_data: StreamData = Engine.load_live(mut engine, path.clone(), now_ms)?
+    let meta: StreamMeta = mut_data.meta.clone()
+    let tail: str = meta.tail.clone()
+    let tail_pos: u64 = match parse_offset(tail) {
+        .Some(n) => n,
+        .None => return .Err(err_io("stream has an invalid tail offset")),
+    }
+    let mode: ContentMode = content_mode(meta.content_type.clone())
+    let mut_start: u64 = 0u64
+    let mut_is_now: bool = false
+    match opts.offset {
+        .None => {},
+        .Some(off) => {
+            if off == OFFSET_BEGIN {
+                mut_start = 0u64
+            } else if off == OFFSET_NOW {
+                mut_is_now = true
+                mut_start = tail_pos
+            } else {
+                match parse_offset(off) {
+                    .Some(n) => {
+                        if n > tail_pos {
+                            return .Err(err_bad_request("offset_beyond_tail", "offset is past the stream tail"))
+                        }
+                        mut_start = n
+                    },
+                    .None => return .Err(err_bad_request("invalid_offset", "offset is not a valid offset token")),
+                }
+            }
+        },
+    }
+    let cursor: Option<str> = match opts.live {
+        .CatchUp => .None,
+        .LongPoll => .Some(generate_cursor(now_ms, opts.cursor)),
+        .Sse => .Some(generate_cursor(now_ms, opts.cursor)),
+    }
+    let mut_body: Vec<u8> = []
+    let mut_next_pos: u64 = mut_start
+    let mut_up_to_date: bool = false
+    if mut_is_now {
+        if mode is .Json {
+            mut_body = encode_json_array([])
+        }
+        mut_next_pos = tail_pos
+        mut_up_to_date = true
+    } else {
+        match mode {
+            .Json => {
+                let messages: Vec<Vec<u8>> = []
+                for rec in mut_data.records {
+                    let idx: u64 = match parse_offset(rec.offset.clone()) {
+                        .Some(n) => n,
+                        .None => continue,
+                    }
+                    if idx < mut_start {
+                        continue
+                    }
+                    if messages.len() >= MAX_READ_MESSAGES {
+                        break
+                    }
+                    messages.push(rec.data.clone())
+                }
+                mut_next_pos = mut_start + messages.len()
+                mut_up_to_date = mut_next_pos >= tail_pos
+                mut_body = encode_json_array(messages)
+            },
+            .Bytes => {
+                let mut_remaining: u64 = MAX_READ_BYTES
+                for rec in mut_data.records {
+                    let rec_start: u64 = match parse_offset(rec.offset.clone()) {
+                        .Some(n) => n,
+                        .None => continue,
+                    }
+                    let rec_end: u64 = match parse_offset(rec.end_offset.clone()) {
+                        .Some(n) => n,
+                        .None => continue,
+                    }
+                    if rec_end <= mut_start {
+                        continue
+                    }
+                    let from: u64 = if rec_start < mut_start { mut_start - rec_start } else { 0u64 }
+                    let avail: u64 = rec.data.len() - from
+                    if mut_body.len() > 0u64 && avail > mut_remaining {
+                        break
+                    }
+                    let take: u64 = if avail > mut_remaining { mut_remaining } else { avail }
+                    for i in 0..take {
+                        mut_body.push(rec.data[from + i])
+                    }
+                    mut_remaining = mut_remaining - take
+                    if take < avail {
+                        break
+                    }
+                    if mut_remaining == 0u64 {
+                        break
+                    }
+                }
+                mut_next_pos = mut_start + mut_body.len()
+                mut_up_to_date = mut_next_pos >= tail_pos
+            },
+        }
+    }
+    let next_offset: str = format_offset(mut_next_pos)
+    let closed: bool = meta.closed && mut_up_to_date
+    let etag: Option<str> = if mut_is_now {
+        .None
+    } else {
+        .Some(read_etag(meta.clone(), format_offset(mut_start), next_offset.clone(), closed))
+    }
+    let mut_not_modified: bool = false
+    match opts.if_none_match {
+        .Some(inm) => match etag {
+            .Some(tag) => {
+                if inm == tag {
+                    mut_not_modified = true
+                }
+            },
+            .None => {},
+        },
+        .None => {},
+    }
+    let mut_meta: StreamMeta = mut_data.meta.clone()
+    mut_meta.last_activity_ms = now_ms
+    mut_data.meta = mut_meta
+    Engine.commit(mut engine, mut_data)?
+    if mut_not_modified {
+        return .Ok(ReadOutcome {
+            status: 304u16,
+            body: [],
+            next_offset,
+            up_to_date: mut_up_to_date,
+            closed,
+            etag,
+            content_type: meta.content_type,
+            cursor,
+            not_modified: true,
+        })
+    }
+    .Ok(ReadOutcome {
+        status: 200u16,
+        body: mut_body,
+        next_offset,
+        up_to_date: mut_up_to_date,
+        closed,
+        etag,
+        content_type: meta.content_type,
+        cursor,
+        not_modified: false,
+    })
+}
+
+fn sse_data_frame(body: Vec<u8>, text_mode: bool) -> str {
+    let out: str = "event: data\n"
+    if text_mode {
+        let payload: str = std.text.from_utf8_lossy(body)
+        for line in std.text.split(payload, "\n") {
+            out.push("data: ")
+            out.push(line)
+            out.push("\n")
+        }
+    } else {
+        let encoded: str = std.enc.base64_str(body, std.enc.Base64.Standard)
+        out.push("data: ")
+        out.push(encoded)
+        out.push("\n")
+    }
+    out.push("\n")
+    out
+}
+
+fn sse_control_frame(next_offset: str, cursor: Option<str>, up_to_date: bool, closed: bool) -> str {
+    let control = std.json.object()
+    control.push("streamNextOffset", std.json.Value.Str { value: next_offset.clone() })
+    if !closed {
+        match cursor {
+            .Some(c) => control.push("streamCursor", std.json.Value.Str { value: c.clone() }),
+            .None => {},
+        }
+    }
+    if up_to_date || closed {
+        control.push("upToDate", std.json.Value.Bool { value: true })
+    }
+    if closed {
+        control.push("streamClosed", std.json.Value.Bool { value: true })
+    }
+    let out: str = "event: control\ndata: "
+    out.push(std.json.encode(control.finish()))
+    out.push("\n\n")
+    out
+}
+
+/// Builds an SSE response body for the stream from `offset`: one data event
+/// with the available batch (if any), then a control event with the next
+/// offset, cursor, up-to-date flag and closure flag. This is the single-shot
+/// form; `Engine.sse_live_open` / `Engine.sse_live_step` implement the live
+/// streaming mode.
+pub fn Engine.sse_body(mut engine: Engine, path: str, offset: Option<str>, cursor: Option<str>, now_ms: u64) -> Result<(ReadOutcome, str, bool), StreamError> needs { std.sys.Fs } {
+    let read_opts: ReadOptions = ReadOptions { offset: offset.clone(), live: .Sse, cursor: cursor.clone(), if_none_match: .None, timeout_ms: 0u64 }
+    let outcome: ReadOutcome = Engine.read(mut engine, path.clone(), read_opts, now_ms)?
+    let meta: StreamMeta = Engine.head(mut engine, path, now_ms)?
+    let text_mode: bool = is_text_content_type(meta.content_type.clone())
+    let mut_sse: str = ""
+    if outcome.body.len() > 0u64 {
+        mut_sse.push(sse_data_frame(outcome.body.clone(), text_mode))
+    }
+    mut_sse.push(sse_control_frame(outcome.next_offset.clone(), outcome.cursor.clone(), outcome.up_to_date, outcome.closed))
+    .Ok((outcome, mut_sse, !text_mode))
+}
+
+/// Opens a live SSE connection at `offset` (`None`/`-1` from the beginning,
+/// `now` from the tail, or a concrete offset). The connection closes after
+/// `timeout_ms` so clients reconnect with the last `streamNextOffset`.
+pub fn Engine.sse_live_open(mut engine: Engine, path: str, offset: Option<str>, cursor: Option<str>, now_ms: u64, timeout_ms: u64) -> Result<SseLive, StreamError> needs { std.sys.Fs } {
+    let meta: StreamMeta = Engine.head(mut engine, path.clone(), now_ms)?
+    let base64: bool = !is_text_content_type(meta.content_type.clone())
+    let tail_pos: u64 = match parse_offset(meta.tail.clone()) {
+        .Some(n) => n,
+        .None => return .Err(err_io("stream has an invalid tail offset")),
+    }
+    let start: u64 = match offset {
+        .None => 0u64,
+        .Some(off) => {
+            if off == OFFSET_BEGIN {
+                0u64
+            } else if off == OFFSET_NOW {
+                tail_pos
+            } else {
+                match parse_offset(off) {
+                    .Some(n) => {
+                        if n > tail_pos {
+                            return .Err(err_bad_request("offset_beyond_tail", "offset is past the stream tail"))
+                        }
+                        n
+                    },
+                    .None => return .Err(err_bad_request("invalid_offset", "offset is not a valid offset token")),
+                }
+            }
+        },
+    }
+    let cur: Option<str> = .Some(generate_cursor(now_ms, cursor))
+    let deadline: u64 = now_ms + timeout_ms
+    .Ok(SseLive {
+        path: path.clone(),
+        offset: format_offset(start),
+        cursor: cur,
+        deadline_ms: deadline,
+        base64,
+        started: false,
+        done: false,
+        closed: meta.closed,
+    })
+}
+
+/// Polls one live SSE connection: reads the next batch from `live.offset`,
+/// emits a data event plus a control event when data is available, emits an
+/// initial control event when connecting at the tail, emits a final
+/// `streamClosed` control event when the stream closes, and closes the
+/// connection at the reconnect deadline.
+pub fn Engine.sse_live_step(mut engine: Engine, mut live: SseLive, now_ms: u64) -> Result<SseLiveStep, StreamError> needs { std.sys.Fs } {
+    if live.done {
+        return .Ok(SseLiveStep { frames: "", done: true, next_offset: live.offset.clone(), cursor: live.cursor.clone(), up_to_date: true, closed: live.closed })
+    }
+    let read_opts: ReadOptions = ReadOptions { offset: .Some(live.offset.clone()), live: .Sse, cursor: live.cursor.clone(), if_none_match: .None, timeout_ms: 0u64 }
+    let outcome: ReadOutcome = Engine.read(mut engine, live.path.clone(), read_opts, now_ms)?
+    let text_mode: bool = !live.base64
+    let frames: str = ""
+    let mut_done: bool = false
+    if outcome.body.len() > 0u64 {
+        frames.push(sse_data_frame(outcome.body.clone(), text_mode))
+        frames.push(sse_control_frame(outcome.next_offset.clone(), outcome.cursor.clone(), outcome.up_to_date, outcome.closed))
+        live.started = true
+        if outcome.closed {
+            mut_done = true
+        } else if outcome.up_to_date && now_ms >= live.deadline_ms {
+            mut_done = true
+        }
+    } else if outcome.closed {
+        frames.push(sse_control_frame(outcome.next_offset.clone(), outcome.cursor.clone(), true, true))
+        live.started = true
+        mut_done = true
+    } else if !live.started {
+        frames.push(sse_control_frame(outcome.next_offset.clone(), outcome.cursor.clone(), true, false))
+        live.started = true
+        if now_ms >= live.deadline_ms {
+            mut_done = true
+        }
+    } else if now_ms >= live.deadline_ms {
+        frames.push(sse_control_frame(outcome.next_offset.clone(), outcome.cursor.clone(), true, false))
+        mut_done = true
+    }
+    live.offset = outcome.next_offset.clone()
+    live.cursor = outcome.cursor.clone()
+    live.done = mut_done
+    live.closed = outcome.closed
+    .Ok(SseLiveStep {
+        frames,
+        done: mut_done,
+        next_offset: outcome.next_offset.clone(),
+        cursor: outcome.cursor.clone(),
+        up_to_date: outcome.up_to_date,
+        closed: outcome.closed,
+    })
+}

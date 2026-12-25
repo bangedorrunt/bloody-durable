@@ -30,7 +30,7 @@ and the package reference at [`xstate/README.md`](../../xstate/README.md).
 **Do NOT use when:**
 
 - You need crash recovery, retries, or durable side effects; use
-  `durable_execution` or `durable_workflow`.
+  `durable.execution` or `durable.workflow`.
 - The task is TypeScript/JavaScript XState v5; this is the Blood package.
 
 ## Workflow

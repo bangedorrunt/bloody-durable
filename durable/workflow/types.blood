@@ -1,0 +1,205 @@
+//! Rivet-workflows-shaped types: workflow definitions, registry, actions,
+//! run results and history. Built on durable.execution and durable.stream.
+
+namespace durable.workflow
+
+/// A workflow definition: identity, version, initial state and retry policy.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowDef {
+    pub name: str
+    pub version: str
+    pub initial_state: str
+    pub max_attempts: u64
+    pub retry: durable.execution.BackoffPolicy
+}
+
+/// Builds a workflow definition with defaults (max_attempts 4, exponential
+/// backoff 100ms..30s).
+pub fn workflow_def(name: str, initial_state: str) -> WorkflowDef {
+    WorkflowDef {
+        name: name.clone(),
+        version: "1",
+        initial_state: initial_state.clone(),
+        max_attempts: 4u64,
+        retry: .Exponential { base_ms: 100u64, factor: 2u64, cap_ms: 30000u64 },
+    }
+}
+
+pub fn WorkflowDef.with_version(d: WorkflowDef, version: str) -> WorkflowDef {
+    WorkflowDef { version: version.clone(), ..d.clone() }
+}
+
+pub fn WorkflowDef.with_max_attempts(d: WorkflowDef, max_attempts: u64) -> WorkflowDef {
+    WorkflowDef { max_attempts, ..d.clone() }
+}
+
+pub fn WorkflowDef.with_retry(d: WorkflowDef, retry: durable.execution.BackoffPolicy) -> WorkflowDef {
+    WorkflowDef { retry, ..d.clone() }
+}
+
+/// An external action exposed by a workflow (Rivet `actions`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActionDef {
+    pub name: str
+    pub workflow: str
+    pub description: str
+}
+
+pub fn action_def(name: str, workflow: str, description: str) -> ActionDef {
+    ActionDef { name: name.clone(), workflow: workflow.clone(), description: description.clone() }
+}
+
+/// A registry of workflow definitions and actions (`setup({ use: ... })`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct Registry {
+    pub defs: Vec<WorkflowDef>
+    pub actions: Vec<ActionDef>
+}
+
+pub fn setup(defs: Vec<WorkflowDef>, actions: Vec<ActionDef>) -> Registry {
+    Registry { defs: defs.clone(), actions: actions.clone() }
+}
+
+pub fn Registry.register(mut r: Registry, def: WorkflowDef) {
+    let replaced: bool = false
+    for i in 0..r.defs.len() {
+        if r.defs[i].name == def.name {
+            r.defs[i] = def.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced {
+        r.defs.push(def.clone())
+    }
+}
+
+pub fn Registry.register_action(mut r: Registry, action: ActionDef) {
+    let replaced: bool = false
+    for i in 0..r.actions.len() {
+        if r.actions[i].name == action.name && r.actions[i].workflow == action.workflow {
+            r.actions[i] = action.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced {
+        r.actions.push(action.clone())
+    }
+}
+
+pub fn Registry.get(r: Registry, name: str) -> Option<WorkflowDef> {
+    for i in 0..r.defs.len() {
+        if r.defs[i].name == name {
+            return .Some(r.defs[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn Registry.has(r: Registry, name: str) -> bool {
+    Registry.get(r, name) is .Some(_)
+}
+
+pub fn Registry.names(r: Registry) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..r.defs.len() {
+        out.push(r.defs[i].name.clone())
+    }
+    out
+}
+
+pub fn Registry.actions_for(r: Registry, workflow: str) -> Vec<ActionDef> {
+    let out: Vec<ActionDef> = []
+    for i in 0..r.actions.len() {
+        if r.actions[i].workflow == workflow {
+            out.push(r.actions[i].clone())
+        }
+    }
+    out
+}
+
+pub fn Registry.find_action(r: Registry, workflow: str, name: str) -> Option<ActionDef> {
+    for i in 0..r.actions.len() {
+        if r.actions[i].workflow == workflow && r.actions[i].name == name {
+            return .Some(r.actions[i].clone())
+        }
+    }
+    .None
+}
+
+/// Rivet-shaped workflow status.
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum WorkflowStatus {
+    Pending
+    Running
+    Sleeping
+    Completed
+    Failed
+    Cancelled
+    RollingBack
+    Unknown
+}
+
+pub fn WorkflowStatus.as_str(s: WorkflowStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .Running => "running",
+        .Sleeping => "sleeping",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+        .RollingBack => "rolling_back",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn WorkflowStatus.is_terminal(s: WorkflowStatus) -> bool {
+    s is .Completed | .Failed | .Cancelled
+}
+
+/// Outcome of `try_step`: a failure returned as data.
+@derive(std.Json, std.Eq, std.Show)
+pub struct TryResult {
+    pub ok: bool
+    pub value: str
+    pub error: str
+}
+
+/// Result of one worker pass over a workflow run.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowResult {
+    pub key: str
+    pub workflow: str
+    pub version: str
+    pub status: WorkflowStatus
+    pub output: str
+    pub error: str
+    pub attempts: u64
+    pub generation: u64
+    pub until_ms: Option<u64>
+    pub state: str
+    pub steps: Vec<durable.execution.StepLogEntry>
+}
+
+/// One recorded step in a workflow's history.
+@derive(std.Json, std.Eq, std.Show)
+pub struct HistoryStep {
+    pub name: str
+    pub status: str
+    pub output: str
+    pub error: str
+    pub attempts: u64
+    pub recorded_at_ms: u64
+}
+
+/// Full history view of a workflow run.
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowHistory {
+    pub key: str
+    pub status: WorkflowStatus
+    pub state: str
+    pub input: str
+    pub version: str
+    pub steps: Vec<HistoryStep>
+}

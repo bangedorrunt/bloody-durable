@@ -10,8 +10,8 @@ or `xstate/store`. Expressions and guards are JSON AST values evaluated by the
 Blood engine rather than JavaScript functions.
 
 Use it for finite modes, guarded transitions, parallel/history/choice states,
-timers, and deterministic actor flows. Use `durable_workflow` or
-`durable_execution` when the main requirement is crash recovery, retries, or
+timers, and deterministic actor flows. Use `durable.workflow` or
+`durable.execution` when the main requirement is crash recovery, retries, or
 durable side effects.
 
 ## Pure machine quick start

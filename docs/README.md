@@ -20,12 +20,12 @@ embedded JavaScript runtime.
 
 ## Package references
 
-- [`durable_stream`](../durable_stream/README.md) — Durable Streams protocol
+- [`durable.stream`](../durable/stream/README.md) — Durable Streams protocol
   engine, HTTP server layers, typed client, subscriptions, and webhooks.
-- [`durable_execution`](../durable_execution/README.md) — runs, leases,
+- [`durable.execution`](../durable/execution/README.md) — runs, leases,
   generation fences, retries, parks, signals, cron, journal, recovery, and
   the journaled-effect runtime.
-- [`durable_workflow`](../durable_workflow/README.md) — workflow definitions,
+- [`durable.workflow`](../durable/workflow/README.md) — workflow definitions,
   registry, `WfCtx`, replay, version/input pinning, saga rollback, history,
   and joins.
 - [`xstate`](../xstate/README.md) — Blood-native XState v6 core: statechart
@@ -64,9 +64,9 @@ blood run examples
 Package-specific runs are also available:
 
 ```sh
-blood test durable_stream
-blood test durable_execution
-blood test durable_workflow
+blood test durable.stream
+blood test durable.execution
+blood test durable.workflow
 blood test xstate
 blood bench -k bench_
 ```

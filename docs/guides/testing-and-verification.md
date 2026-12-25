@@ -11,9 +11,9 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 blood check                 # typecheck and sync the workspace
 blood test                  # all 407 tests
-blood test durable_stream   # package-specific
-blood test durable_execution
-blood test durable_workflow
+blood test durable.stream   # package-specific
+blood test durable.execution
+blood test durable.workflow
 blood test xstate
 blood lint                  # lint; advisory warnings do not fail the run
 blood run examples          # run all four demos + loopback HTTP round trip
@@ -28,9 +28,9 @@ if a package-specific run reports no tests.
 
 | Package | Tests | Files |
 | --- | ---: | --- |
-| `durable_stream` | 43 | `engine_tests.blood` (24), `server_tests.blood` (9), `verify_tests.blood` (10) |
-| `durable_execution` | 62 | `engine_tests.blood` (22), `runtime_tests.blood` (12), `cron_tests.blood` (7), `state_tests.blood` (9), `verify_tests.blood` (12) |
-| `durable_workflow` | 19 | `workflow_tests.blood` (14), `verify_tests.blood` (5) |
+| `durable.stream` | 43 | `engine_tests.blood` (24), `server_tests.blood` (9), `verify_tests.blood` (10) |
+| `durable.execution` | 62 | `engine_tests.blood` (22), `runtime_tests.blood` (12), `cron_tests.blood` (7), `state_tests.blood` (9), `verify_tests.blood` (12) |
+| `durable.workflow` | 19 | `workflow_tests.blood` (14), `verify_tests.blood` (5) |
 | `xstate` | 283 | `machine_tests.blood`, `engine_tests.blood`, `json_tests.blood`, `actor_tests.blood`, `verify_tests.blood`, `conformance_tests.blood` |
 
 The total is 407 tests. `verify_tests.blood` files are test-only; `verify` is
@@ -44,12 +44,12 @@ honest survives, and property tests.
 
 | Package | Model | What it covers | Planted bugs |
 | --- | --- | --- | ---: |
-| `durable_stream` | `StreamSpec` | create/append/close/delete/fork/producer protocol | 6 |
-| `durable_stream` | `SubSpec` | claim/ack/release/fencing/lease protocol | 4 |
-| `durable_execution` | `FenceSpec` | claim/heartbeat/settle/expire/reconcile/cancel | 8 |
-| `durable_execution` | `ParkSpec` | park/wake/signal/cancel/take | 7 |
-| `durable_execution` | `EffectSpec` | replay/divergence/failure/record-once | 4 |
-| `durable_workflow` | `WfSpec` | steps/sleep/wake/divergence/version/rollback/failed/signal/cancel | 10 |
+| `durable.stream` | `StreamSpec` | create/append/close/delete/fork/producer protocol | 6 |
+| `durable.stream` | `SubSpec` | claim/ack/release/fencing/lease protocol | 4 |
+| `durable.execution` | `FenceSpec` | claim/heartbeat/settle/expire/reconcile/cancel | 8 |
+| `durable.execution` | `ParkSpec` | park/wake/signal/cancel/take | 7 |
+| `durable.execution` | `EffectSpec` | replay/divergence/failure/record-once | 4 |
+| `durable.workflow` | `WfSpec` | steps/sleep/wake/divergence/version/rollback/failed/signal/cancel | 10 |
 | `xstate` | `MachineModel` | statechart exploration over `Machine.step`, input-driven initial snapshots, Mermaid | — |
 
 All 7 models pass exhaustive safety and conformance over the real code, and

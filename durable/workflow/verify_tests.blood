@@ -1,0 +1,826 @@
+//! pkg/verify models for durable.workflow: a workflow replay model with a
+//! conformance SUT over the real `run_workflow` / `run_workflow_saga`, a
+//! planted-bug mutation gate (`verify.breaks`), honest survives, and property
+//! tests for definitions, registry and history.
+
+namespace durable.workflow
+
+// ── Workflow replay model ────────────────────────────────────────────────────
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum WfPhase {
+    Absent
+    Running
+    Sleeping
+    Completed
+    Failed
+    Cancelled
+}
+
+fn wf_terminal(p: WfPhase) -> bool {
+    p is .Completed | .Failed | .Cancelled
+}
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct WfModelState {
+    pub phase: WfPhase
+    pub outcome: u8
+    pub version: u8
+    pub attempts: u8
+    pub steps: u8
+    pub until_ms: u16
+    pub signal_pending: bool
+    pub signal_latched: bool
+    pub signal_consumed: bool
+    pub compensated: u8
+    pub rollback_order_ok: bool
+    pub fail_kind: u8
+    pub last_phase_before: WfPhase
+    pub last_steps_before: u8
+    pub last_op_slept: bool
+    pub last_op_woke: bool
+    pub last_op_failed: bool
+    pub last_op_diverged: bool
+    pub last_op_version_mismatch: bool
+    pub last_op_cancel: bool
+}
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum WfAct {
+    Run { outcome: u8, version: u8, now: u16 }
+    Signal { now: u16 }
+    Cancel
+}
+
+@derive(std.Eq, Copy)
+pub enum WfBug {
+    None
+    ReplayCallsStep
+    SleepDoesNotPark
+    WakeDoesNotResume
+    DivergenceRunsHandler
+    VersionMismatchRunsHandler
+    RollbackWrongOrder
+    RollbackSkips
+    FailedNotTerminal
+    SignalNotConsumed
+    CancelNotTerminal
+}
+
+@derive(Copy)
+pub struct WfSpec {
+    pub bug: WfBug
+}
+
+fn wf_clear(s: WfModelState) -> WfModelState {
+    WfModelState {
+        last_phase_before: s.phase,
+        last_steps_before: s.steps,
+        last_op_slept: false,
+        last_op_woke: false,
+        last_op_failed: false,
+        last_op_diverged: false,
+        last_op_version_mismatch: false,
+        last_op_cancel: false,
+        ..s
+    }
+}
+
+fn wf_other_outcome(o: u8) -> u8 {
+    if o >= 5u8 { 0u8 } else { o + 1u8 }
+}
+
+fn wf_other_version(v: u8) -> u8 {
+    if v == 1u8 { 2u8 } else { 1u8 }
+}
+
+fn wf_exec(m: WfSpec, s: WfModelState, outcome: u8, version: u8, now: u16) -> WfModelState {
+    let n: WfModelState = WfModelState { until_ms: 0u16, ..s }
+    if n.attempts > 2u8 {
+        n.last_op_failed = true
+        if n.outcome == 5u8 {
+            n.fail_kind = 1u8
+            if m.bug is .RollbackSkips {
+                n.compensated = 0u8
+                n.rollback_order_ok = false
+            } else if m.bug is .RollbackWrongOrder {
+                n.compensated = 2u8
+                n.rollback_order_ok = false
+            } else {
+                n.compensated = 2u8
+                n.rollback_order_ok = true
+            }
+        } else {
+            n.fail_kind = 4u8
+        }
+        if m.bug is .FailedNotTerminal {
+            n.phase = .Sleeping
+            n.until_ms = 100u16
+        } else {
+            n.phase = .Failed
+            n.signal_pending = false
+        }
+        return n
+    }
+    if version != n.version {
+        n.last_op_version_mismatch = true
+        n.last_op_failed = true
+        n.phase = .Failed
+        n.fail_kind = 2u8
+        n.signal_pending = false
+        if m.bug is .VersionMismatchRunsHandler {
+            n.steps = n.steps + 1u8
+        }
+        return n
+    }
+    if outcome != n.outcome {
+        n.last_op_diverged = true
+        n.last_op_failed = true
+        n.phase = .Failed
+        n.fail_kind = 3u8
+        n.signal_pending = false
+        if m.bug is .DivergenceRunsHandler {
+            n.steps = n.steps + 1u8
+        }
+        return n
+    }
+    let had_signal: bool = n.signal_pending
+    n.signal_pending = false
+    let first: bool = n.attempts == 1u8
+    match outcome {
+        0u8 => {
+            if first {
+                n.steps = n.steps + 1u8
+            } else if m.bug is .ReplayCallsStep {
+                n.steps = n.steps + 1u8
+            }
+            n.phase = .Completed
+        },
+        1u8 => {
+            if first {
+                n.steps = n.steps + 1u8
+                n.phase = .Sleeping
+                n.until_ms = now + 100u16
+                n.last_op_slept = true
+            } else {
+                if m.bug is .ReplayCallsStep {
+                    n.steps = n.steps + 1u8
+                }
+                n.phase = .Completed
+            }
+        },
+        2u8 => {
+            if first {
+                n.steps = n.steps + 1u8
+            } else if m.bug is .ReplayCallsStep {
+                n.steps = n.steps + 1u8
+            }
+            if m.bug is .SleepDoesNotPark {
+                n.steps = n.steps + 1u8
+                n.phase = .Completed
+                n.last_op_slept = true
+            } else if now < 1000u16 {
+                n.phase = .Sleeping
+                n.until_ms = 1000u16
+                n.last_op_slept = true
+            } else {
+                n.steps = n.steps + 1u8
+                n.phase = .Completed
+            }
+        },
+        3u8 => {
+            if first {
+                n.steps = n.steps + 1u8
+            } else if m.bug is .ReplayCallsStep {
+                n.steps = n.steps + 1u8
+            }
+            if had_signal {
+                if m.bug is .SignalNotConsumed {
+                    n.signal_pending = true
+                    n.phase = .Completed
+                } else {
+                    n.signal_consumed = true
+                    n.phase = .Completed
+                }
+            } else if now >= 5000u16 {
+                n.phase = .Completed
+            } else {
+                n.phase = .Sleeping
+                n.until_ms = 5000u16
+                n.last_op_slept = true
+            }
+        },
+        4u8 => {
+            n.phase = .Sleeping
+            n.until_ms = now + 100u16
+            n.last_op_slept = true
+        },
+        _ => {
+            if first {
+                n.steps = n.steps + 3u8
+            } else if m.bug is .ReplayCallsStep {
+                n.steps = n.steps + 3u8
+            }
+            n.phase = .Sleeping
+            n.until_ms = now + 100u16
+            n.last_op_slept = true
+        },
+    }
+    if wf_terminal(n.phase) && !(m.bug is .SignalNotConsumed) {
+        n.signal_pending = false
+    }
+    n
+}
+
+impl verify.Model<WfModelState, WfAct> for WfSpec {
+    fn init(_m: Self, mut out: Vec<WfModelState>) {
+        out.push(WfModelState {
+            phase: WfPhase.Absent,
+            outcome: 6u8,
+            version: 0u8,
+            attempts: 0u8,
+            steps: 0u8,
+            until_ms: 0u16,
+            signal_pending: false,
+            signal_latched: false,
+            signal_consumed: false,
+            compensated: 0u8,
+            rollback_order_ok: false,
+            fail_kind: 0u8,
+            last_phase_before: WfPhase.Absent,
+            last_steps_before: 0u8,
+            last_op_slept: false,
+            last_op_woke: false,
+            last_op_failed: false,
+            last_op_diverged: false,
+            last_op_version_mismatch: false,
+            last_op_cancel: false,
+        })
+    }
+
+    fn actions(_m: Self, s: WfModelState, mut out: Vec<WfAct>) {
+        if s.phase is .Absent {
+            for outcome in 0u8..6u8 {
+                for version in 1u8..3u8 {
+                    out.push(WfAct.Run { outcome, version, now: 0u16 })
+                }
+            }
+            return
+        }
+        if wf_terminal(s.phase) {
+            out.push(WfAct.Run { outcome: s.outcome, version: s.version, now: 0u16 })
+            out.push(WfAct.Signal { now: 0u16 })
+            out.push(WfAct.Cancel)
+            return
+        }
+        let other_o: u8 = wf_other_outcome(s.outcome)
+        let other_v: u8 = wf_other_version(s.version)
+        if s.attempts < 4u8 {
+            for now in [0u16, 1000u16, 5000u16] {
+                out.push(WfAct.Run { outcome: s.outcome, version: s.version, now })
+                out.push(WfAct.Run { outcome: other_o, version: s.version, now })
+                out.push(WfAct.Run { outcome: s.outcome, version: other_v, now })
+            }
+        }
+        if !s.signal_pending {
+            out.push(WfAct.Signal { now: 0u16 })
+        }
+        out.push(WfAct.Cancel)
+    }
+
+    fn step(m: Self, s: WfModelState, a: WfAct) -> Option<WfModelState> {
+        let n: WfModelState = wf_clear(s)
+        match a {
+            WfAct.Run { outcome, version, now } => {
+                if s.phase is .Absent {
+                    n.phase = .Running
+                    n.outcome = outcome
+                    n.version = version
+                    n.attempts = 1u8
+                    n.steps = 0u8
+                    n.until_ms = 0u16
+                    n.signal_pending = false
+                    n.signal_consumed = false
+                    n.compensated = 0u8
+                    n.rollback_order_ok = false
+                    n.fail_kind = 0u8
+                    n = wf_exec(m, n, outcome, version, now)
+                } else if wf_terminal(s.phase) {
+                    n.phase = s.phase
+                } else if s.phase is .Sleeping {
+                    if now < s.until_ms {
+                        n.phase = s.phase
+                    } else {
+                        n.last_op_woke = true
+                        if m.bug is .WakeDoesNotResume {
+                            n.phase = .Sleeping
+                        } else {
+                            n.phase = .Running
+                            n.attempts = s.attempts + 1u8
+                            n = wf_exec(m, n, outcome, version, now)
+                        }
+                    }
+                } else {
+                    n.attempts = s.attempts + 1u8
+                    n = wf_exec(m, n, outcome, version, now)
+                }
+            },
+            WfAct.Signal { now } => {
+                let _ = now
+                if (s.phase is .Sleeping || s.phase is .Running) && !s.signal_latched {
+                    n.signal_latched = true
+                    n.signal_pending = true
+                    n.last_op_woke = true
+                    if s.phase is .Sleeping {
+                        n.phase = .Running
+                        n.until_ms = 0u16
+                    } else {
+                        n.phase = s.phase
+                    }
+                } else {
+                    n.phase = s.phase
+                }
+            },
+            WfAct.Cancel => {
+                if wf_terminal(s.phase) || s.phase is .Absent {
+                    n.phase = s.phase
+                } else {
+                    n.last_op_cancel = true
+                    n.until_ms = 0u16
+                    n.signal_pending = false
+                    if m.bug is .CancelNotTerminal {
+                        n.phase = .Running
+                    } else {
+                        n.phase = .Cancelled
+                    }
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: WfModelState, mut broken: Vec<verify.FailureId>) {
+        if wf_terminal(s.last_phase_before) && s.phase != s.last_phase_before {
+            broken.push(verify.FailureId.invariant("terminal", verify.FailureKind.Custom("terminal_immutable")))
+        }
+        if s.last_op_diverged && (!(s.phase is .Failed) || s.steps != s.last_steps_before) {
+            broken.push(verify.FailureId.invariant("diverge", verify.FailureKind.Custom("divergence_no_steps")))
+        }
+        if s.last_op_version_mismatch && (!(s.phase is .Failed) || s.steps != s.last_steps_before) {
+            broken.push(verify.FailureId.invariant("version", verify.FailureKind.Custom("version_no_steps")))
+        }
+        let max_steps: u8 = if s.outcome == 2u8 { 2u8 } else if s.outcome == 5u8 { 3u8 } else if s.outcome == 6u8 { 0u8 } else { 1u8 }
+        if s.steps > max_steps {
+            broken.push(verify.FailureId.invariant("steps", verify.FailureKind.Custom("steps_bounded")))
+        }
+        if s.last_op_slept && !(s.phase is .Sleeping) {
+            broken.push(verify.FailureId.invariant("sleep", verify.FailureKind.Custom("sleep_parks")))
+        }
+        if s.last_op_failed && !(s.phase is .Failed) {
+            broken.push(verify.FailureId.invariant("failed", verify.FailureKind.Custom("failed_terminal")))
+        }
+        if s.last_op_woke && s.phase is .Sleeping && !s.last_op_slept {
+            broken.push(verify.FailureId.invariant("wake", verify.FailureKind.Custom("wake_resumes")))
+        }
+        if s.phase is .Completed && s.outcome == 3u8 && s.signal_pending {
+            broken.push(verify.FailureId.invariant("signal", verify.FailureKind.Custom("signal_consumed")))
+        }
+        if s.fail_kind == 1u8 && (s.compensated != 2u8 || !s.rollback_order_ok) {
+            broken.push(verify.FailureId.invariant("rollback", verify.FailureKind.Custom("rollback_complete")))
+        }
+        if s.fail_kind != 1u8 && s.compensated != 0u8 {
+            broken.push(verify.FailureId.invariant("rollback", verify.FailureKind.Custom("rollback_none")))
+        }
+        if s.last_op_cancel && !(s.phase is .Cancelled) {
+            broken.push(verify.FailureId.invariant("cancel", verify.FailureKind.Custom("cancel_terminal")))
+        }
+        if s.phase is .Sleeping {
+            if s.outcome == 2u8 && s.until_ms != 1000u16 {
+                broken.push(verify.FailureId.invariant("sleep", verify.FailureKind.Custom("sleeping_until")))
+            }
+            if s.outcome == 3u8 && s.until_ms != 5000u16 {
+                broken.push(verify.FailureId.invariant("sleep", verify.FailureKind.Custom("sleeping_until")))
+            }
+            if (s.outcome == 1u8 || s.outcome == 4u8 || s.outcome == 5u8) && (s.until_ms < 100u16 || s.until_ms > 5100u16) {
+                broken.push(verify.FailureId.invariant("sleep", verify.FailureKind.Custom("sleeping_until")))
+            }
+        }
+    }
+}
+
+impl verify.Named<WfAct> for WfSpec {
+    fn action_name(_m: Self, a: WfAct) -> str {
+        match a {
+            WfAct.Run { outcome, version, now } => "run(${outcome},${version},${now})",
+            WfAct.Signal { now } => "signal(${now})",
+            WfAct.Cancel => "cancel",
+        }
+    }
+}
+
+// ── Scripted handler and SUT over real run_workflow ──────────────────────────
+
+fn wf_step_ok(input: str) -> Result<str, str> {
+    .Ok("out:${input}")
+}
+
+fn wf_step_forbidden(input: str) -> Result<str, str> {
+    .Err("forbidden:${input}")
+}
+
+fn wf_comp_ok(name: str, input: str) -> Result<str, str> {
+    .Ok("comp:${name}:${input}")
+}
+
+fn wf_outcome_of(input: str) -> u8 {
+    if input.len() < 2u64 {
+        return 6u8
+    }
+    let b: u8 = input.byte(1u64)
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else {
+        6u8
+    }
+}
+
+fn wf_scripted(mut ctx: WfCtx) -> Result<str, str> {
+    let outcome: u8 = wf_outcome_of(ctx.input.clone())
+    match outcome {
+        0u8 => {
+            let a: str = ctx.step("a", "in", wf_step_ok)?
+            .Ok("done:${a}")
+        },
+        1u8 => {
+            if ctx.attempt() == 1u64 {
+                let a: str = ctx.step("a", "in", wf_step_ok)?
+                return .Err("retry:${a}")
+            }
+            let a: str = ctx.step("a", "in", wf_step_forbidden)?
+            .Ok("replayed:${a}")
+        },
+        2u8 => {
+            let a: str = ctx.step("a", "in", wf_step_ok)?
+            if ctx.sleep(1000u64) {
+                return .Ok("")
+            }
+            let b: str = ctx.step("b", "in", wf_step_ok)?
+            .Ok("slept:${a}:${b}")
+        },
+        3u8 => {
+            let a: str = ctx.step("a", "in", wf_step_ok)?
+            match ctx.wait_for("go", 5000u64) {
+                .Some(v) => .Ok("sig:${a}:${v}"),
+                .None => .Ok("waiting:${a}"),
+            }
+        },
+        4u8 => {
+            .Err("always")
+        },
+        _ => {
+            let _ = ctx.rollback_checkpoint("a", "in-a")?
+            let _ = ctx.step("b", "in-b", wf_step_ok)?
+            let _ = ctx.rollback_checkpoint("c", "in-c")?
+            .Err("boom")
+        },
+    }
+}
+
+pub struct WfSut {
+    pub engine: durable.execution.Engine
+    pub key: str
+    pub signal_consumed: bool
+    pub last_phase_before: WfPhase
+    pub last_steps_before: u8
+    pub last_op_slept: bool
+    pub last_op_woke: bool
+    pub last_op_failed: bool
+    pub last_op_diverged: bool
+    pub last_op_version_mismatch: bool
+    pub last_op_cancel: bool
+}
+
+pub fn WfSut.fresh() -> WfSut {
+    WfSut {
+        engine: durable.execution.Engine.new_memory(),
+        key: "wf-model",
+        signal_consumed: false,
+        last_phase_before: WfPhase.Absent,
+        last_steps_before: 0u8,
+        last_op_slept: false,
+        last_op_woke: false,
+        last_op_failed: false,
+        last_op_diverged: false,
+        last_op_version_mismatch: false,
+        last_op_cancel: false,
+    }
+}
+
+fn wf_reserved(name: str) -> bool {
+    name == "__state" || name == "__input" || name == "__version" || name == "__output" || name == "__error" || name == "__rollback"
+}
+
+fn wf_phase_of_engine(sut: WfSut) -> WfPhase needs { std.sys.Fs } {
+    match query_workflow(sut.engine, sut.key.clone()) {
+        .Ok(st) => match st {
+            .Pending => .Absent,
+            .Running => .Running,
+            .Sleeping => .Sleeping,
+            .Completed => .Completed,
+            .Failed => .Failed,
+            .Cancelled => .Cancelled,
+            .RollingBack => .Running,
+            .Unknown => .Running,
+        },
+        .Err(_) => .Absent,
+    }
+}
+
+fn wf_observe(sut: WfSut) -> WfModelState needs { std.sys.Fs } {
+    let phase: WfPhase = wf_phase_of_engine(sut)
+    let outcome: u8 = match durable.execution.Engine.get_effect(sut.engine, sut.key.clone(), "__input") {
+        .Some(rec) => wf_outcome_of(rec.output.clone()),
+        .None => 6u8,
+    }
+    let version: u8 = match durable.execution.Engine.get_effect(sut.engine, sut.key.clone(), "__version") {
+        .Some(rec) => {
+            if rec.output == "v1" { 1u8 } else if rec.output == "v2" { 2u8 } else { 0u8 }
+        },
+        .None => 0u8,
+    }
+    let attempts: u8 = match durable.execution.Journal.get_row(sut.engine.journal, sut.key.clone()) {
+        .Some(row) => row.attempts.to_u8(),
+        .None => 0u8,
+    }
+    let effs: Vec<durable.execution.EffectRecord> = durable.execution.Engine.effects_for(sut.engine, sut.key.clone())
+    let steps: u8 = 0u8
+    let compensated: u8 = 0u8
+    let rollback_order_ok: bool = false
+    for i in 0..effs.len() {
+        let rec: durable.execution.EffectRecord = effs[i].clone()
+        if wf_reserved(rec.step.clone()) {
+            if rec.step == "__rollback" {
+                rollback_order_ok = rec.output == "c,a"
+            }
+            continue
+        }
+        if std.text.starts_with(rec.step.clone(), "compensate:") {
+            compensated = compensated + 1u8
+        } else {
+            steps = steps + 1u8
+        }
+    }
+    let until_ms: u16 = match durable.execution.Engine.query(sut.engine, sut.key.clone()) {
+        .Ok(st) => match st.until_ms {
+            .Some(u) => u.to_u16(),
+            .None => 0u16,
+        },
+        .Err(_) => 0u16,
+    }
+    let signal_pending: bool = durable.execution.Engine.pending_signals(sut.engine, sut.key.clone()).len() > 0u64
+    let fail_kind: u8 = 0u8
+    match durable.execution.Engine.get_effect(sut.engine, sut.key.clone(), "__rollback") {
+        .Some(rec) => {
+            if rec.output.len() > 0u64 {
+                fail_kind = 1u8
+            } else {
+                match durable.execution.Engine.get_effect(sut.engine, sut.key.clone(), "__error") {
+                    .Some(err_rec) => {
+                        if std.text.contains(err_rec.output.clone(), "attempts exhausted") {
+                            fail_kind = 4u8
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {
+            match durable.execution.Engine.get_effect(sut.engine, sut.key.clone(), "__error") {
+                .Some(rec) => {
+                    if std.text.contains(rec.output.clone(), "version_mismatch") {
+                        fail_kind = 2u8
+                    } else if std.text.contains(rec.output.clone(), "history_diverged") {
+                        fail_kind = 3u8
+                    } else if std.text.contains(rec.output.clone(), "attempts exhausted") {
+                        fail_kind = 4u8
+                    }
+                },
+                .None => {},
+            }
+        },
+    }
+    WfModelState {
+        phase,
+        outcome,
+        version,
+        attempts,
+        steps,
+        until_ms,
+        signal_pending,
+        signal_latched: sut.engine.signal_ids.contains("${sut.key}|go"),
+        signal_consumed: sut.signal_consumed,
+        compensated,
+        rollback_order_ok,
+        fail_kind,
+        last_phase_before: sut.last_phase_before,
+        last_steps_before: sut.last_steps_before,
+        last_op_slept: sut.last_op_slept,
+        last_op_woke: sut.last_op_woke,
+        last_op_failed: sut.last_op_failed,
+        last_op_diverged: sut.last_op_diverged,
+        last_op_version_mismatch: sut.last_op_version_mismatch,
+        last_op_cancel: sut.last_op_cancel,
+    }
+}
+
+fn wf_sut_clear(mut sut: WfSut) {
+    sut.last_op_slept = false
+    sut.last_op_woke = false
+    sut.last_op_failed = false
+    sut.last_op_diverged = false
+    sut.last_op_version_mismatch = false
+    sut.last_op_cancel = false
+}
+
+fn wf_def_for(version: u8) -> WorkflowDef {
+    let base: WorkflowDef = workflow_def("wf", "")
+    let retry: WorkflowDef = WorkflowDef.with_retry(base, .Fixed { delay_ms: 100u64 })
+    let capped: WorkflowDef = WorkflowDef.with_max_attempts(retry, 2u64)
+    let v: str = "v${version}"
+    WorkflowDef.with_version(capped, v)
+}
+
+fn apply_wf(mut sut: WfSut, a: WfAct) -> () needs { std.sys.Fs } fails { verify.Refused } {
+    let before: WfModelState = wf_observe(sut)
+    sut.last_phase_before = before.phase
+    sut.last_steps_before = before.steps
+    wf_sut_clear(mut sut)
+    match a {
+        WfAct.Run { outcome, version, now } => {
+            let input: str = "o${outcome}"
+            let def: WorkflowDef = wf_def_for(version)
+            let res: WorkflowResult = match run_workflow_saga(mut sut.engine, def, sut.key.clone(), input, now.to_u64(), wf_scripted, wf_comp_ok) {
+                .Ok(r) => r,
+                .Err(_) => fail verify.Refused {},
+            }
+            let after: WfModelState = wf_observe(sut)
+            if res.status is .Sleeping && after.phase is .Sleeping && (before.phase != .Sleeping || after.attempts != before.attempts || after.until_ms != before.until_ms) {
+                sut.last_op_slept = true
+            }
+            if before.phase is .Sleeping && after.attempts > before.attempts {
+                sut.last_op_woke = true
+            }
+            if res.status is .Failed && before.phase != .Failed {
+                sut.last_op_failed = true
+                if std.text.contains(res.error.clone(), "history_diverged") {
+                    sut.last_op_diverged = true
+                }
+                if std.text.contains(res.error.clone(), "version_mismatch") {
+                    sut.last_op_version_mismatch = true
+                }
+            }
+            if before.signal_pending && after.phase is .Completed && before.outcome == 3u8 {
+                sut.signal_consumed = true
+            }
+        },
+        WfAct.Signal { now } => {
+            let _ = signal_workflow(mut sut.engine, sut.key.clone(), "go", "yes", now.to_u64())
+            let after: WfModelState = wf_observe(sut)
+            if !before.signal_latched && after.signal_latched && after.phase is .Running {
+                sut.last_op_woke = true
+            }
+        },
+        WfAct.Cancel => {
+            let _ = cancel_workflow(mut sut.engine, sut.key.clone(), 0u64)
+            let after: WfModelState = wf_observe(sut)
+            if !wf_terminal(before.phase) && after.phase is .Cancelled {
+                sut.last_op_cancel = true
+            }
+        },
+    }
+}
+
+impl verify.Sut<WfModelState, WfAct> for WfSut {
+    fn reset(mut sut: Self) {
+        sut.engine = durable.execution.Engine.new_memory()
+        sut.signal_consumed = false
+        sut.last_phase_before = WfPhase.Absent
+        sut.last_steps_before = 0u8
+        wf_sut_clear(mut sut)
+    }
+
+    fn apply(mut sut: Self, a: WfAct) fails { verify.Refused } {
+        provide { std.sys.MemFs } {
+            apply_wf(mut sut, a)?
+        }
+    }
+
+    fn observe(sut: Self) -> WfModelState {
+        provide { std.sys.MemFs } {
+            wf_observe(sut)
+        }
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+fn wf_verdict_text(v: verify.Proof<WfAct>) -> str {
+    match v {
+        .Proved { .. } => "proved",
+        .Bounded { states, edges, depth, .. } => "bounded states=${states} edges=${edges} depth=${depth}",
+        .Sampled { .. } => "sampled",
+        .Violated { detail, .. } => "violated ${detail}",
+        .Unknown { detail, .. } => "unknown ${detail}",
+    }
+}
+
+fn wf_break_text(r: Result<u64, str>) -> str {
+    match r {
+        .Ok(n) => "ok:${n}",
+        .Err(e) => "err:${e}",
+    }
+}
+
+test "workflow replay model: exhaustive safety and conformance over real run_workflow" {
+    let sp = verify.spec<WfSpec, WfModelState, WfAct>(WfSpec { bug: WfBug.None })
+    let found = sp.try_explore(.{ name: "durable.workflow_replay", deadlock: true })
+    let vt: str = wf_verdict_text(found.verdict)
+    assert vt == "proved"
+    let sut: WfSut = WfSut.fresh()
+    let conformed = sp.try_conform(found.space, mut sut, .{ name: "durable.workflow_replay_engine" })
+    let ct: str = wf_verdict_text(conformed)
+    assert ct == "proved"
+}
+
+test "workflow replay mutation gate: all ten planted bugs are caught" {
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("replay_calls_step", verify.spec<WfSpec, WfModelState, WfAct>(WfSpec { bug: WfBug.ReplayCallsStep }).try_explore(.{ name: "durable.workflow_replay", deadlock: true }).verdict, op: .Some("steps"), kind: .Some(verify.FailureKind.Custom("steps_bounded"))),
+        verify.breaks("sleep_does_not_park", verify.spec<WfSpec, WfModelState, WfAct>(WfSpec { bug: WfBug.SleepDoesNotPark }).try_explore(.{ name: "durable.workflow_replay", deadlock: true }).verdict, op: .Some("sleep"), kind: .Some(verify.FailureKind.Custom("sleep_parks"))),
+        verify.breaks("wake_does_not_resume", verify.spec<WfSpec, WfModelState, WfAct>(WfSpec { bug: WfBug.WakeDoesNotResume }).try_explore(.{ name: "durable.workflow_replay", deadlock: true }).verdict, op: .Some("wake"), kind: .Some(verify.FailureKind.Custom("wake_resumes"))),
+        verify.breaks("divergence_runs_handler", verify.spec<WfSpec, WfModelState, WfAct>(WfSpec { bug: WfBug.DivergenceRunsHandler }).try_explore(.{ name: "durable.workflow_replay", deadlock: true }).verdict, op: .Some("diverge"), kind: .Some(verify.FailureKind.Custom("divergence_no_steps"))),
+        verify.breaks("version_mismatch_runs_handler", verify.spec<WfSpec, WfModelState, WfAct>(WfSpec { bug: WfBug.VersionMismatchRunsHandler }).try_explore(.{ name: "durable.workflow_replay", deadlock: true }).verdict, op: .Some("version"), kind: .Some(verify.FailureKind.Custom("version_no_steps"))),
+        verify.breaks("rollback_wrong_order", verify.spec<WfSpec, WfModelState, WfAct>(WfSpec { bug: WfBug.RollbackWrongOrder }).try_explore(.{ name: "durable.workflow_replay", deadlock: true }).verdict, op: .Some("rollback"), kind: .Some(verify.FailureKind.Custom("rollback_complete"))),
+        verify.breaks("rollback_skips", verify.spec<WfSpec, WfModelState, WfAct>(WfSpec { bug: WfBug.RollbackSkips }).try_explore(.{ name: "durable.workflow_replay", deadlock: true }).verdict, op: .Some("rollback"), kind: .Some(verify.FailureKind.Custom("rollback_complete"))),
+        verify.breaks("failed_not_terminal", verify.spec<WfSpec, WfModelState, WfAct>(WfSpec { bug: WfBug.FailedNotTerminal }).try_explore(.{ name: "durable.workflow_replay", deadlock: true }).verdict, op: .Some("failed"), kind: .Some(verify.FailureKind.Custom("failed_terminal"))),
+        verify.breaks("signal_not_consumed", verify.spec<WfSpec, WfModelState, WfAct>(WfSpec { bug: WfBug.SignalNotConsumed }).try_explore(.{ name: "durable.workflow_replay", deadlock: true }).verdict, op: .Some("signal"), kind: .Some(verify.FailureKind.Custom("signal_consumed"))),
+        verify.breaks("cancel_not_terminal", verify.spec<WfSpec, WfModelState, WfAct>(WfSpec { bug: WfBug.CancelNotTerminal }).try_explore(.{ name: "durable.workflow_replay", deadlock: true }).verdict, op: .Some("cancel"), kind: .Some(verify.FailureKind.Custom("cancel_terminal"))),
+    ]
+    let res: str = wf_break_text(verify.all_break(checks))
+    assert res == "ok:10"
+}
+
+// ── Property tests ───────────────────────────────────────────────────────────
+
+test "workflow definitions build with defaults and overrides" {
+    verify.property(seed: 401u64, trials: 100) { mut t =>
+        let n: u64 = t.draw<u64>() % 1000u64
+        let name: str = "wf-${n}"
+        let d: WorkflowDef = workflow_def(name.clone(), "{}")
+        let v: str = "v${n}"
+        let d2: WorkflowDef = WorkflowDef.with_version(d.clone(), v.clone())
+        let d3: WorkflowDef = WorkflowDef.with_max_attempts(d2.clone(), n + 1u64)
+        d.name == name && d.version == "1" && d.max_attempts == 4u64 && d.initial_state == "{}" && d2.version == v && d3.max_attempts == n + 1u64 && d3.name == name
+    }
+}
+
+test "registry register and lookup round-trip" {
+    verify.property(seed: 402u64, trials: 100) { mut t =>
+        let n: u64 = t.draw<u64>() % 5u64 + 1u64
+        let reg: Registry = setup([], [])
+        for i in 0..n {
+            let name: str = "wf-${i}"
+            Registry.register(mut reg, workflow_def(name.clone(), ""))
+            Registry.register_action(mut reg, action_def("act-${i}", name.clone(), "desc"))
+        }
+        let ok: bool = Registry.names(reg).len() == n
+        for i in 0..n {
+            let name: str = "wf-${i}"
+            ok = ok && Registry.has(reg, name.clone()) && Registry.get(reg, name.clone()) is .Some(_)
+            ok = ok && Registry.actions_for(reg, name.clone()).len() == 1u64
+            ok = ok && Registry.find_action(reg, name.clone(), "act-${i}".clone()) is .Some(_)
+        }
+        ok && !Registry.has(reg, "missing")
+    }
+}
+
+test "workflow history steps match recorded non-reserved effects" {
+    provide { std.sys.MemFs } {
+    verify.property(seed: 403u64, trials: 50) { mut t =>
+        let n: u64 = t.draw<u64>() % 4u64 + 1u64
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let def: WorkflowDef = workflow_def("hist", "")
+        let key: str = "hist-${n}"
+        let res: Result<WorkflowResult, durable.execution.EngineError> = run_workflow(mut e, def, key.clone(), "in", 0u64, wf_hello)
+        let ok_run: bool = res is .Ok(r) && r.status is .Completed
+        let hist: Result<WorkflowHistory, durable.execution.EngineError> = workflow_history(e, key.clone())
+        let ok_hist: bool = hist is .Ok(h) && h.steps.len() == 2u64 && h.input == "in" && h.version == "1" && h.status is .Completed
+        ok_run && ok_hist
+    }
+    }
+}
+
+
+
+
+
+
