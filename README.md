@@ -14,6 +14,25 @@ All 407 tests pass, all 7 `pkg/verify` models pass exhaustive safety and
 conformance over the real code, and all 39 planted bugs are caught by
 `verify.breaks`.
 
+## Documentation
+
+- [Documentation hub](docs/README.md) — start here for all guides and
+  references.
+- [Getting started](docs/guides/getting-started.md) — install, run the
+  workspace, and choose a package.
+- [Durable streams](docs/guides/durable-streams.md),
+  [durable execution](docs/guides/durable-execution.md),
+  [durable workflows](docs/guides/durable-workflows.md), and
+  [XState](docs/guides/xstate.md) — package guides.
+- [Rivet mapping](docs/guides/rivet-mapping.md) — Rivet concepts and guide
+  topics translated to these Blood APIs.
+- [Recipes](docs/guides/recipes.md) — workflows, approvals, cron, SSE,
+  webhooks, recovery, and statecharts.
+- [Testing and verification](docs/guides/testing-and-verification.md) — test
+  layout, `pkg/verify` models, mutation gates, and pre-change checks.
+- [Skills](skills/README.md) — repo-local agent skills for the umbrella
+  package and each package.
+
 ## Quick start
 
 ```sh
@@ -49,12 +68,13 @@ server layer (`DurableStreamsApp`), a streaming `http.Exchange` layer
 (`DurableStreamsExchange`) for live SSE, and a typed `Client` over
 `http.Call`.
 
-See [durable_stream/README.md](durable_stream/README.md).
+See [durable_stream/README.md](durable_stream/README.md) and the
+[durable streams guide](docs/guides/durable-streams.md).
 
 ### durable_execution
 
 Durable execution primitives: an 18-edge run/effect state machine, leases and
-generation fences, fixed/linear/exponential backoff and retry planning, parks
+generation fences, fixed/exponential backoff and retry planning, parks
 and latched signals, 5-field cron parsing and tick planning, a journal with
 atomic snapshots and per-run `durable_stream` journal streams, crash recovery
 from snapshot or stream log, idempotent journaled effects with replay
@@ -62,7 +82,8 @@ divergence detection, a `RunCtx` runtime (`step`, `step_retry`, `park`,
 `signal`, `await_signal`, `set_state`), `execute_run` / `tick` / `recover`,
 LIFO saga rollback planning, joins, guarded starts and continue-as-new.
 
-See [durable_execution/README.md](durable_execution/README.md).
+See [durable_execution/README.md](durable_execution/README.md) and the
+[durable execution guide](docs/guides/durable-execution.md).
 
 ### durable_workflow
 
@@ -74,7 +95,8 @@ from journaled effects, version and input pinning, persisted state, LIFO saga
 compensation on terminal failure, `query_workflow`, `workflow_history`,
 `cancel_workflow`, `signal_workflow`, `invoke_action` and `join_workflows`.
 
-See [durable_workflow/README.md](durable_workflow/README.md).
+See [durable_workflow/README.md](durable_workflow/README.md) and the
+[durable workflows guide](docs/guides/durable-workflows.md).
 
 ### xstate
 
@@ -88,7 +110,8 @@ Covers compound/parallel/final/history/choice states, guards, actions, context,
 delays, `after`, `timeout`, `invoke`, `route`, rejections, and 176 differential
 cases captured from `xstate@6.0.0-beta.15`.
 
-See [xstate/README.md](xstate/README.md).
+See [xstate/README.md](xstate/README.md) and the
+[XState guide](docs/guides/xstate.md).
 
 ## Verification
 
@@ -273,6 +296,8 @@ can be added as Git dependencies (or vendored) without FFI or a Rust build:
 ```text
 workspace.blood          workspace members + http grants
 package.lock             pinned http/schedule/tls/tls.io dependencies
+docs/                    documentation hub and guides
+skills/                  repo-local agent skills
 durable_stream/          protocol engine, server, client, tests, verify, bench, README
 durable_execution/       state, cron, journal, engine, runtime, tests, verify, bench, README
 durable_workflow/        types, ctx, engine, tests, verify, README

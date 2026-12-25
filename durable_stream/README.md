@@ -6,6 +6,9 @@ a typed HTTP client, and the `__ds` subscription/wakeup control plane.
 
 No Rust, C, or FFI. Built on Blood 0.0.21 and the first-party `http` package.
 
+Full guide: [`docs/guides/durable-streams.md`](../docs/guides/durable-streams.md).
+Agent skill: [`skills/durable-stream/SKILL.md`](../skills/durable-stream/SKILL.md).
+
 ## What it does
 
 - **Streams**: create (idempotent, config-checked), append, close, delete

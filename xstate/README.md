@@ -4,6 +4,9 @@ A Blood-native port of the core XState v6 statechart semantics: a pure statechar
 
 The package is deliberately scoped to the pure core. It does not embed a JavaScript runtime, observables, framework adapters, the inspector, the codemod, SCXML, or `xstate/store`. Expressions and guards are JSON AST values evaluated by the Blood engine rather than JavaScript functions.
 
+Full guide: [`docs/guides/xstate.md`](../docs/guides/xstate.md).
+Agent skill: [`skills/xstate/SKILL.md`](../skills/xstate/SKILL.md).
+
 ## Layout
 
 | File | Purpose |

@@ -7,6 +7,9 @@ state, version/input pinning, LIFO saga rollback, history and joins.
 
 No Rust, C, or FFI.
 
+Full guide: [`docs/guides/durable-workflows.md`](../docs/guides/durable-workflows.md).
+Agent skill: [`skills/durable-workflow/SKILL.md`](../skills/durable-workflow/SKILL.md).
+
 ## What it does
 
 - **Definitions**: `workflow_def(name, initial_state)` with `with_version`,

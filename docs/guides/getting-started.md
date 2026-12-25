@@ -1,0 +1,202 @@
+# Getting started
+
+This guide gets you from a fresh checkout to running the demos and choosing
+the right package for a new feature.
+
+## Prerequisites
+
+- Blood 0.0.21 on `PATH` (the repository is developed with `$HOME/.blood/bin`).
+- A checkout of `bangedorrunt/bloody-durable`.
+- No Rust toolchain, C compiler, or FFI setup is required.
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+cd bloody-durable
+blood check
+blood test
+blood lint
+blood run examples
+```
+
+`blood run examples` runs the stream, execution, workflow, and xstate demos,
+plus a loopback HTTP client/server round trip. The repository currently has
+407 tests across the four packages.
+
+To run the Durable Streams HTTP server:
+
+```sh
+blood build examples_server -o ./durable-server
+./durable-server
+# in another shell:
+curl -N 'http://127.0.0.1:8080/demo?offset=now&live=sse'
+```
+
+## Choose a package
+
+| If the problem is... | Use | Start with |
+| --- | --- | --- |
+| An append-only log, event feed, replayable journal, SSE endpoint, or webhook fan-out | `durable_stream` | [Durable streams guide](durable-streams.md) |
+| A background job that must survive retries, crashes, leases, parks, or cron ticks | `durable_execution` | [Durable execution guide](durable-execution.md) |
+| A multi-step business process with named steps, sleeps, signals, sagas, and history | `durable_workflow` | [Durable workflows guide](durable-workflows.md) |
+| Finite modes, guards, parallel states, timers, or deterministic actors | `xstate` | [XState guide](xstate.md) |
+
+The packages compose naturally:
+
+- `durable_stream` is the storage and transport layer.
+- `durable_execution` adds run state, leases, retries, journals, and recovery.
+- `durable_workflow` is a workflow-shaped API over `durable_execution`.
+- `xstate` models statechart-shaped flows and can be driven by any of the
+  above; it does not depend on the durable packages.
+
+## Minimal tour
+
+### Durable stream
+
+```blood
+let e: durable_stream.Engine = durable_stream.Engine.new_memory()
+let _ = durable_stream.Engine.create(
+    mut e,
+    "events/a".clone(),
+    durable_stream.CreateOptions {
+        content_type: .Some("text/plain".clone()),
+        ..durable_stream.CreateOptions.empty()
+    },
+    1000u64,
+)?
+let _ = durable_stream.Engine.append(
+    mut e,
+    "events/a".clone(),
+    std.bytes.of_str("hello".clone()),
+    durable_stream.AppendOptions {
+        content_type: .Some("text/plain".clone()),
+        ..durable_stream.AppendOptions.empty()
+    },
+    1001u64,
+)?
+let r: durable_stream.ReadOutcome = durable_stream.Engine.read(
+    mut e,
+    "events/a".clone(),
+    durable_stream.ReadOptions.catch_up(.None),
+    1002u64,
+)?
+```
+
+### Durable execution
+
+```blood
+fn step_upper(input: str) -> Result<str, str> {
+    .Ok("${input}!")
+}
+
+fn handler(mut ctx: durable_execution.RunCtx) -> Result<str, str> {
+    let a: str = ctx.step("greet", "hello", step_upper)?
+    let b: str = ctx.step("shout", a.clone(), step_upper)?
+    .Ok("${a}|${b}")
+}
+
+let e: durable_execution.Engine = durable_execution.Engine.new_memory()
+let rep: durable_execution.RunReport = durable_execution.execute_run(
+    mut e,
+    "run-1".clone(),
+    1000u64,
+    durable_execution.StartOptions.default(),
+    .Fixed { delay_ms: 100u64 },
+    handler,
+)?
+```
+
+### Durable workflow
+
+```blood
+fn step_ok(input: str) -> Result<str, str> {
+    .Ok("out:${input}")
+}
+
+fn hello(mut ctx: durable_workflow.WfCtx) -> Result<str, str> {
+    let a: str = ctx.step("greet", "world", step_ok)?
+    let b: str = ctx.step("shout", a.clone(), step_ok)?
+    .Ok("${a}|${b}")
+}
+
+let e: durable_execution.Engine = durable_execution.Engine.new_memory()
+let def: durable_workflow.WorkflowDef = durable_workflow.workflow_def("hello".clone(), "".clone())
+let res: durable_workflow.WorkflowResult = durable_workflow.run_workflow(
+    mut e,
+    def,
+    "wf-1".clone(),
+    "in".clone(),
+    1000u64,
+    hello,
+)?
+```
+
+### XState machine
+
+```blood
+let m: xstate.Machine = xstate.machineFromJSON("""
+{
+  "id": "player",
+  "initial": "stopped",
+  "states": {
+    "stopped": { "on": { "play": { "target": "playing" } } },
+    "playing": { "on": { "pause": { "target": "paused" }, "stop": { "target": "stopped" } } },
+    "paused": { "on": { "play": { "target": "playing" }, "stop": { "target": "stopped" } } }
+  }
+}
+""")?
+
+let out = m.initial(.Null)
+let next = m.step(move out.state, xstate.Event.new("play"))
+assert next.state.matches(m, "playing")
+```
+
+## Add the packages to another project
+
+Workspace members can depend on the packages directly:
+
+```blood
+Dep { name: "durable_stream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "durable_execution", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "durable_workflow", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "xstate" }
+```
+
+For a Git dependency, pin a tag, branch, or revision and point at the package
+directory:
+
+```blood
+Dep {
+    name: "durable_workflow"
+    source: .Git {
+        url: "https://github.com/bangedorrunt/bloody-durable.git",
+        tag: "v0.1.0",
+        path: "durable_workflow"
+    }
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+}
+```
+
+The durable packages depend on `http` from Blood's own packages. A consuming
+package needs grants for that transitive tree; the root
+[README](../../README.md#using-the-packages-from-another-project) has the
+complete `Package` example with grants. After editing `package.blood`, run
+`blood pkg lock` and `blood check`.
+
+## Determinism and capabilities
+
+- All engines take `now_ms` explicitly; they do not read the wall clock.
+- In-memory engines and journals are available for tests; file-backed engines
+  persist under a directory you choose.
+- `durable_stream` and `durable_execution` declare `.Clock`, `.Fs`, `.Net`,
+  `.Process`, `.Random`, and `.Scheduler` capabilities. `xstate` is pure and
+  needs no capabilities.
+- HTTP server/client code needs the `http` capabilities and grants shown in
+  the root README. The examples use `http.Call.Loopback` for socket-free tests.
+
+## Next steps
+
+- Read the package guide for the layer you are using.
+- Copy a pattern from [Recipes](recipes.md).
+- If you are coming from Rivet, read [Rivet mapping](rivet-mapping.md).
+- Before sending a change, run the checks in
+  [Testing and verification](testing-and-verification.md).

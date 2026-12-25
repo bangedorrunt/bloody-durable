@@ -1,0 +1,167 @@
+---
+name: durable-stream
+description: Builds and reviews durable streams, HTTP/SSE endpoints, typed clients, and subscriptions with the bloody-durable durable_stream package. Use when a task involves append-only logs, offsets, producers, JSON mode, forks, TTL, SSE, webhooks, or the __ds subscription control plane.
+---
+
+# durable_stream
+
+## Overview
+
+`durable_stream` implements the Durable Streams protocol in pure Blood: a
+deterministic in-memory/file-backed engine, HTTP server layers, a typed
+client, and the `__ds` subscription control plane.
+
+Read the full guide at
+[`docs/guides/durable-streams.md`](../../docs/guides/durable-streams.md) and
+the package reference at [`durable_stream/README.md`](../../durable_stream/README.md).
+
+## When to use
+
+- Append-only event logs, replayable journals, or session capture streams.
+- Catch-up, long-poll, or SSE reads.
+- An HTTP server or client for the Durable Streams protocol.
+- Pull-wake workers or HMAC-signed webhook fan-out.
+- Producers with idempotent dedupe, epoch fencing, and sequence gaps.
+
+**Do NOT use when:**
+
+- You need job leases, retries, parks, or workflow replay; use
+  `durable_execution` or `durable_workflow` on top of streams.
+- You need WebSockets or a hosted stream service; this package provides HTTP
+  and SSE layers only.
+
+## Workflow
+
+### 1. Pick the engine
+
+- Tests and examples: `durable_stream.Engine.new_memory()`.
+- Persistence: `durable_stream.Engine.new_file(root)`; streams live under
+  `<root>/streams/<id>/...` with atomic metadata and an append-only log.
+
+### 2. Create, append, and read
+
+```blood
+let e: durable_stream.Engine = durable_stream.Engine.new_memory()
+let _ = durable_stream.Engine.create(
+    mut e,
+    "events/a".clone(),
+    durable_stream.CreateOptions {
+        content_type: .Some("text/plain".clone()),
+        ..durable_stream.CreateOptions.empty()
+    },
+    1000u64,
+)?
+let _ = durable_stream.Engine.append(
+    mut e,
+    "events/a".clone(),
+    std.bytes.of_str("hello".clone()),
+    durable_stream.AppendOptions {
+        content_type: .Some("text/plain".clone()),
+        ..durable_stream.AppendOptions.empty()
+    },
+    1001u64,
+)?
+let r: durable_stream.ReadOutcome = durable_stream.Engine.read(
+    mut e,
+    "events/a".clone(),
+    durable_stream.ReadOptions.catch_up(.None),
+    1002u64,
+)?
+```
+
+Use `ReadOptions.catch_up`, `ReadOptions.long_poll`, and `ReadOptions.sse`.
+Resume from `ReadOutcome.next_offset` or `cursor`.
+
+### 3. Use offsets and producers correctly
+
+- Format/parse offsets with `format_offset`, `parse_offset`,
+  `compare_offsets`, `offset_add`, and `offset_after_record`.
+- Sentinels are `-1` (begin) and `now`.
+- For idempotent appends, set `producer_id`, `producer_epoch`, and
+  `producer_seq` in `AppendOptions`. Repeats dedupe; stale epochs fail with
+  `stale_epoch`; gaps fail with `producer_gap`.
+- Use `AppendOptions.seq` for `Stream-Seq` strict ordering.
+
+### 4. Serve HTTP and SSE
+
+- `DurableStreamsApp` is the buffered `http.App` layer, including `__ds`
+  subscription routes. Its SSE path sends the current batch plus control
+  events and closes.
+- `DurableStreamsExchange` is the streaming `http.Exchange` layer for live
+  SSE. Pair it with `http.serve_exchange` and a small `tick_ms`.
+
+```blood
+provide {
+    std.sys.Host,
+    std.tasks.Tasks = std.tasks.PoolTasks,
+    http.DnsLookup,
+    durable_stream.DurableStreamsExchange("", seed, "http://127.0.0.1:8080"),
+    http.Client.Live,
+    http.Ticker.None,
+    http.SseHub.None,
+    http.WorkerLane.None,
+    http.PipeLane.None,
+} {
+    http.serve_exchange(8080u16, http.ServeOptions { tick_ms: .Some(5u64), drain_ms: 5000u64 })?
+}
+```
+
+Pass an empty root for memory or a directory for persistence. Try live SSE
+with `curl -N 'http://127.0.0.1:8080/demo?offset=now&live=sse'`.
+
+### 5. Use the client and subscriptions
+
+```blood
+let c: durable_stream.Client = durable_stream.Client.new("http://127.0.0.1:8080".clone())
+let _ = durable_stream.Client.create(
+    c,
+    "events/a".clone(),
+    durable_stream.CreateOptions {
+        content_type: .Some("text/plain".clone()),
+        ..durable_stream.CreateOptions.empty()
+    },
+)?
+```
+
+Client methods cover `create`, `append`, `close`, `head`, `read`, `sse`,
+`delete`, and subscription endpoints (`put_subscription`, `get_subscription`,
+`delete_subscription`, `add_subscription_streams`,
+`remove_subscription_stream`, `claim`, `ack`, `callback`, `release`, `jwks`).
+
+Subscription configs are JSON:
+
+- Pull-wake:
+  `{"type":"pull-wake","pattern":"events/*","wake_stream":"wake/pool","lease_ttl_ms":5000}`
+- Webhook:
+  `{"type":"webhook","pattern":"events/*","webhook":{"url":"http://hook.local/hook"},"lease_ttl_ms":5000}`
+
+Claim returns `wake_id`, `generation`, and `token`. Ack with the token and
+stream offsets; stale tokens/generations are fenced. Webhook callbacks are
+HMAC-signed and auto-ack on `{"done":true}`.
+
+### 6. Test
+
+Use `http.Call.Loopback` with `DurableStreamsApp` and a stub client config for
+socket-free tests. Run `blood test durable_stream`.
+
+## Checklist
+
+- [ ] Offsets use helpers, not hand-rolled formatting.
+- [ ] Reads resume from `next_offset` or `cursor`.
+- [ ] Producer headers are set for idempotent appends.
+- [ ] Live SSE uses `DurableStreamsExchange`; buffered SSE uses
+  `DurableStreamsApp`.
+- [ ] Subscription configs include the required `pattern`/`streams` and
+  `wake_stream` or `webhook.url`.
+- [ ] `blood test durable_stream` passes.
+
+## Common mistakes
+
+| Mistake | Fix |
+| --- | --- |
+| Using `DurableStreamsApp` for long-lived live SSE | Use `DurableStreamsExchange` with `http.serve_exchange` |
+| Reusing an old offset after a fork | Read from the fork's `next_offset`; inherited data comes first |
+| Expecting `head` to slide TTL | TTL slides on reads/writes, not `head` |
+| Claiming a wake twice | A second worker gets `ALREADY_CLAIMED`; ack or release first |
+| Forgetting `lease_ttl_ms` bounds | Must be between 1000 and 600000 ms |
+| Assuming built-in TLS/auth | Terminate TLS in front; stream-level auth is the embedding server's job |

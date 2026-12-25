@@ -7,6 +7,9 @@ with crash recovery, and a journaled-effect runtime.
 Built on `durable_stream` (journal streams and the file store) and Blood's
 standard library. No Rust, C, or FFI.
 
+Full guide: [`docs/guides/durable-execution.md`](../docs/guides/durable-execution.md).
+Agent skill: [`skills/durable-execution/SKILL.md`](../skills/durable-execution/SKILL.md).
+
 ## What it does
 
 - **Runs and phases**: `Pending → Running → Parked → Running → Settled /
@@ -15,7 +18,8 @@ standard library. No Rust, C, or FFI.
 - **Leases and fences**: claim with expected generation, heartbeat that
   extends the lease without moving the fence, settle/expire/reconcile guarded
   by generation, stale-fence rejection, and `Unknown` for uncertain outcomes.
-- **Retries and backoff**: fixed, linear and exponential policies with a cap;
+- **Retries and backoff**: fixed and exponential policies with a cap (factor
+  below 2 is flat; factor 2 doubles);
   `plan_retry` exhausts exactly past the attempt budget; `step_retry` retries
   within one attempt and records the final outcome.
 - **Parks and signals**: `park_until` with a wait ceiling and overdue resume,
