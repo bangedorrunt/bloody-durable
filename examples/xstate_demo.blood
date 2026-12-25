@@ -1,0 +1,26 @@
+//! xstate demo: JSON machine, pure step, actor system, and Mermaid export.
+
+namespace examples
+
+pub fn xstate_demo() needs { std.sys.Stdio } fails { xstate.MachineError } {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "player",
+      "initial": "stopped",
+      "states": {
+        "stopped": { "on": { "play": { "target": "playing" } } },
+        "playing": { "on": { "pause": { "target": "paused" }, "stop": { "target": "stopped" } } },
+        "paused": { "on": { "play": { "target": "playing" }, "stop": { "target": "stopped" } } }
+      }
+    }
+    """)?
+    let out = m.initial(.Null)
+    let next = m.step(move out.state, xstate.Event.new("play"))
+    std.sys.Stdio.eprintln("state: ${std.json.Value.encode(next.state.value(m))}")
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("play"))
+    assert sys.run()
+    std.sys.Stdio.eprintln("actor: ${std.json.Value.encode(sys.value(root))}")
+}

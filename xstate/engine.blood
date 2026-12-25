@@ -1,0 +1,1316 @@
+/// Statechart execution: selection, conflict resolution, exit/entry ordering,
+/// microsteps, history, completion, and the public `Machine` / `MachineState` API.
+namespace xstate
+
+priv fn empty_selected() -> Selected {
+    Selected { source: 0, index: 0, is_always: false, transition: empty_transition() }
+}
+
+priv fn is_descendant(m: Machine, child: u64, ancestor: u64) -> bool {
+    if child == ancestor { return false }
+    let a: StateNode = node(m, ancestor)
+    child > a.order && child <= a.subtree_end
+}
+
+priv fn is_within(m: Machine, child: u64, ancestor: u64) -> bool {
+    child == ancestor || is_descendant(m, child, ancestor)
+}
+
+priv fn is_history_kind(k: NodeKind) -> bool {
+    k is .HistoryShallow || k is .HistoryDeep
+}
+
+priv fn active_contains(state: MachineState, idx: u64) -> bool {
+    for a in state.active {
+        if a == idx { return true }
+    }
+    false
+}
+
+priv fn active_add(mut state: MachineState, idx: u64) {
+    if active_contains(state, idx) { return }
+    state.active.push(idx)
+    state.active.sort()
+}
+
+priv fn active_remove(mut state: MachineState, idx: u64) {
+    let out: Vec<u64> = []
+    for a in state.active {
+        if a != idx { out.push(a) }
+    }
+    state.active = out
+}
+
+priv fn active_leaves(m: Machine, state: MachineState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for a in state.active {
+        let n: StateNode = node(m, a)
+        let has_child: bool = false
+        for c in n.children {
+            if active_contains(state, c) { has_child = true; break }
+        }
+        if !has_child { out.push(a) }
+    }
+    out
+}
+
+priv fn proper_ancestors(m: Machine, idx: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let cur: Option<u64> = node(m, idx).parent
+    loop {
+        if cur is .Some(p) {
+            out.push(p)
+            cur = node(m, p).parent
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn lca(m: Machine, a: u64, b: u64) -> Option<u64> {
+    if a == b { return .Some(a) }
+    if is_descendant(m, a, b) { return .Some(b) }
+    if is_descendant(m, b, a) { return .Some(a) }
+    for anc in proper_ancestors(m, a) {
+        if is_descendant(m, b, anc) { return .Some(anc) }
+    }
+    .None
+}
+
+priv fn narrow_parallel_domain(m: Machine, domain: u64, targets: Vec<u64>) -> u64 {
+    let d: u64 = domain
+    loop {
+        let n: StateNode = node(m, d)
+        if !(n.kind is .Parallel) { break }
+        let found: Option<u64> = .None
+        for c in n.children {
+            if is_history_kind(node(m, c).kind) { continue }
+            let all: bool = true
+            for t in targets {
+                if !is_within(m, t, c) { all = false; break }
+            }
+            if all { found = .Some(c); break }
+        }
+        if found is .Some(r) { d = r } else { break }
+    }
+    d
+}
+
+priv fn effective_targets(m: Machine, state: MachineState, targets: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in targets {
+        let n: StateNode = node(m, t)
+        if n.kind is .HistoryShallow || n.kind is .HistoryDeep {
+            let restored: bool = false
+            if state.history.lookup_str(n.id) is .Some(recorded) {
+                if recorded.len() > 0 {
+                    for r in recorded {
+                        if !out.contains(r) { out.push(r) }
+                    }
+                    restored = true
+                }
+            }
+            if !restored {
+                for d in n.history_target {
+                    if !out.contains(d) { out.push(d) }
+                }
+            }
+        } else {
+            if !out.contains(t) { out.push(t) }
+        }
+    }
+    out
+}
+
+priv fn transition_domain(
+    m: Machine,
+    state: MachineState,
+    src: u64,
+    targets: Vec<u64>,
+    reenter: bool,
+) -> Option<u64> {
+    if targets.len() == 0 { return .None }
+    let eff: Vec<u64> = effective_targets(m, state, targets)
+    if eff.len() == 0 { return .None }
+    let restores: bool = false
+    for rt in targets {
+        let rn: StateNode = node(m, rt)
+        if rn.kind is .HistoryShallow || rn.kind is .HistoryDeep {
+            if eff.contains(src) { restores = true }
+        }
+    }
+    let contained: bool = true
+    for t in eff {
+        if !is_within(m, t, src) { contained = false; break }
+    }
+    if !restores && contained {
+        if reenter { return .Some(src) }
+        return .Some(narrow_parallel_domain(m, src, eff))
+    }
+    let all: Vec<u64> = eff.clone()
+    all.push(src)
+    let head: u64 = all.get_cloned(0) ?? src
+    for anc in proper_ancestors(m, head) {
+        let ok: bool = true
+        for t in all {
+            if !is_within(m, t, anc) { ok = false; break }
+        }
+        if ok {
+            let an: StateNode = node(m, anc)
+            if an.kind is .Parallel && narrow_parallel_domain(m, anc, all) == anc {
+                for p in proper_ancestors(m, anc) {
+                    if node(m, p).kind is .Compound { return .Some(p) }
+                }
+                return .None
+            }
+            if reenter { return .Some(anc) }
+            return .Some(narrow_parallel_domain(m, anc, eff))
+        }
+    }
+    if reenter { return .None }
+    .Some(narrow_parallel_domain(m, 0u64, eff))
+}
+
+priv fn compute_exit_set(m: Machine, state: MachineState, selected: Vec<Selected>, event: Event) -> Vec<u64> {
+    let _ = event
+    let out: Vec<u64> = []
+    for s in selected {
+        let t: Transition = s.transition
+        if t.targets.len() == 0 { continue }
+        let domain: Option<u64> = transition_domain(m, state, s.source, t.targets, t.reenter)
+        if domain is .Some(d) {
+            if t.reenter && s.source == d {
+                if !out.contains(d) { out.push(d) }
+            }
+            for a in state.active {
+                if is_descendant(m, a, d) {
+                    if !out.contains(a) { out.push(a) }
+                }
+            }
+        } else {
+            for a in state.active {
+                if !out.contains(a) { out.push(a) }
+            }
+        }
+    }
+    out.sort()
+    out.reverse()
+    out
+}
+
+priv fn add_unique(mut v: Vec<u64>, x: u64) {
+    if !v.contains(x) { v.push(x) }
+}
+
+priv fn has_descendant_in(m: Machine, v: Vec<u64>, ancestor: u64) -> bool {
+    for x in v {
+        if is_within(m, x, ancestor) { return true }
+    }
+    false
+}
+
+priv fn add_descendants(m: Machine, state: MachineState, event: Event, idx: u64, mut to_enter: Vec<u64>) {
+    let n: StateNode = node(m, idx)
+    match n.kind {
+        .Compound => {
+            if n.initial is .Some(c) {
+                let cn: StateNode = node(m, c)
+                if is_history_kind(cn.kind) {
+                    let eff: Vec<u64> = effective_targets(m, state, [c])
+                    for t in eff {
+                        add_ancestors(m, state, event, t, .Some(idx), eff, mut to_enter)
+                        add_unique(mut to_enter, t)
+                        add_descendants(m, state, event, t, mut to_enter)
+                    }
+                } else {
+                    add_unique(mut to_enter, c)
+                    add_descendants(m, state, event, c, mut to_enter)
+                }
+            }
+        },
+        .Parallel => {
+            for c in n.children {
+                if is_history_kind(node(m, c).kind) { continue }
+                add_unique(mut to_enter, c)
+                add_descendants(m, state, event, c, mut to_enter)
+            }
+        },
+        .Atomic | .Final | .HistoryShallow | .HistoryDeep | .Choice => (),
+    }
+}
+
+priv fn add_ancestors(
+    m: Machine,
+    state: MachineState,
+    event: Event,
+    target: u64,
+    domain: Option<u64>,
+    targets: Vec<u64>,
+    mut to_enter: Vec<u64>,
+) {
+    if domain is .Some(d) && target == d { return }
+    let cur: Option<u64> = node(m, target).parent
+    loop {
+        if cur is .Some(a) {
+            if domain is .Some(d) && a == d { break }
+            add_unique(mut to_enter, a)
+            let an: StateNode = node(m, a)
+            if an.kind is .Parallel {
+                for c in an.children {
+                    if is_history_kind(node(m, c).kind) { continue }
+                    if !has_descendant_in(m, targets, c) && !has_descendant_in(m, to_enter, c) {
+                        add_unique(mut to_enter, c)
+                        add_descendants(m, state, event, c, mut to_enter)
+                    }
+                }
+            }
+            cur = an.parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn compute_entry_set(m: Machine, state: MachineState, selected: Vec<Selected>, event: Event) -> Vec<u64> {
+    let to_enter: Vec<u64> = []
+    for s in selected {
+        let t: Transition = s.transition
+        if t.targets.len() == 0 { continue }
+        let domain: Option<u64> = transition_domain(m, state, s.source, t.targets, t.reenter)
+        let eff: Vec<u64> = effective_targets(m, state, t.targets)
+        for rt in t.targets {
+            let rn: StateNode = node(m, rt)
+            if rn.kind is .HistoryShallow || rn.kind is .HistoryDeep { continue }
+            if domain is .Some(d) && rt == d && active_contains(state, rt) {
+                add_descendants(m, state, event, rt, mut to_enter)
+            } else {
+                add_unique(mut to_enter, rt)
+                add_descendants(m, state, event, rt, mut to_enter)
+            }
+        }
+        for et in eff {
+            if domain is .Some(d) && et == d && active_contains(state, et) {
+                add_descendants(m, state, event, et, mut to_enter)
+            } else {
+                add_unique(mut to_enter, et)
+                add_descendants(m, state, event, et, mut to_enter)
+            }
+            add_ancestors(m, state, event, et, domain, eff, mut to_enter)
+        }
+        if t.reenter && domain is .Some(d) && d == s.source {
+            add_unique(mut to_enter, s.source)
+        }
+    }
+    to_enter.sort()
+    to_enter
+}
+
+priv fn initial_entry_set(m: Machine, state: MachineState, event: Event) -> Vec<u64> {
+    let to_enter: Vec<u64> = []
+    add_unique(mut to_enter, 0u64)
+    add_descendants(m, state, event, 0u64, mut to_enter)
+    to_enter.sort()
+    to_enter
+}
+
+priv fn wildcard_match(pattern: str, kind: str) -> bool {
+    if pattern == "*" { return true }
+    if pattern.ends_with(".*") {
+        let prefix: str = pattern[0..pattern.len() - 2u64].clone()
+        if !kind.starts_with(prefix) { return false }
+        if kind.len() == prefix.len() { return true }
+        return kind.byte(prefix.len()) == '.'
+    }
+    false
+}
+
+priv fn select_event_transitions_ex(m: Machine, state: MachineState, event: Event) -> SelectionResult {
+    let leaves: Vec<u64> = active_leaves(m, state)
+    let out: Vec<Selected> = []
+    let hits: Vec<RejectionHit> = []
+    for leaf in leaves {
+        let cur: Option<u64> = if node(m, leaf).kind is .Final { node(m, leaf).parent } else { .Some(leaf) }
+        loop {
+            if cur is .Some(idx) {
+                let n: StateNode = node(m, idx)
+                let found: Option<Selected> = .None
+                let blocked: bool = false
+                let rejected: Option<RejectionHit> = .None
+                for i in 0..n.on.len() {
+                    let t: Transition = n.on.get_cloned(i) ?? empty_transition()
+                    if t.event == event.kind {
+                        if t.forbidden { blocked = true; break }
+                        if t.matches is .Some(pat) && !event.matches(pat) { continue }
+                        if !eval_guard(t.guard, state.context, event, .Null, m.guards, m, state) { continue }
+                        if t.reject.len() > 0 {
+                            rejected = .Some(RejectionHit { source: idx, index: i, reasons: t.reject.clone() })
+                            blocked = true
+                            break
+                        }
+                        found = .Some(Selected { source: idx, index: i, is_always: false, transition: t })
+                        break
+                    }
+                }
+                if !blocked && found is .None {
+                    let cand: Vec<u64> = []
+                    for i in 0..n.on.len() {
+                        let t: Transition = n.on.get_cloned(i) ?? empty_transition()
+                        if t.event != event.kind && wildcard_match(t.event, event.kind) {
+                            cand.push(i)
+                        }
+                    }
+                    cand.sort_by { a, b =>
+                        let ta: Transition = n.on.get_cloned(a) ?? empty_transition()
+                        let tb: Transition = n.on.get_cloned(b) ?? empty_transition()
+                        if ta.event.len() > tb.event.len() { .Less }
+                        else if ta.event.len() < tb.event.len() { .Greater }
+                        else if a < b { .Less }
+                        else if a > b { .Greater }
+                        else { .Equal }
+                    }
+                    for i in cand {
+                        let t: Transition = n.on.get_cloned(i) ?? empty_transition()
+                        if t.forbidden { blocked = true; break }
+                        if t.matches is .Some(pat) && !event.matches(pat) { continue }
+                        if !eval_guard(t.guard, state.context, event, .Null, m.guards, m, state) { continue }
+                        if t.reject.len() > 0 {
+                            rejected = .Some(RejectionHit { source: idx, index: i, reasons: t.reject.clone() })
+                            blocked = true
+                            break
+                        }
+                        found = .Some(Selected { source: idx, index: i, is_always: false, transition: t })
+                        break
+                    }
+                }
+                if blocked {
+                    if rejected is .Some(hit) {
+                        let dup: bool = false
+                        for h in hits {
+                            if h.source == hit.source && h.index == hit.index {
+                                dup = true
+                                break
+                            }
+                        }
+                        if !dup { hits.push(hit.clone()) }
+                    }
+                    break
+                }
+                if found is .Some(sel) {
+                    out.push(sel)
+                    break
+                }
+                cur = n.parent
+            } else {
+                break
+            }
+        }
+    }
+    let dedup: Vec<Selected> = []
+    for s in out {
+        let dup: bool = false
+        for d in dedup {
+            if d.source == s.source && d.index == s.index && d.is_always == s.is_always {
+                dup = true
+                break
+            }
+        }
+        if !dup { dedup.push(s.clone()) }
+    }
+    let resolved: Vec<Selected> = resolve_conflicts(m, state, dedup, event)
+    SelectionResult { selected: resolved, rejections: hits }
+}
+
+priv fn select_event_transitions(m: Machine, state: MachineState, event: Event) -> Vec<Selected> {
+    select_event_transitions_ex(m, state, event).selected
+}
+
+priv fn select_eventless_transitions(m: Machine, state: MachineState, event: Event) -> Vec<Selected> {
+    let leaves: Vec<u64> = active_leaves(m, state)
+    let out: Vec<Selected> = []
+    for leaf in leaves {
+        let cur: Option<u64> = if node(m, leaf).kind is .Final { node(m, leaf).parent } else { .Some(leaf) }
+        loop {
+            if cur is .Some(idx) {
+                let n: StateNode = node(m, idx)
+                let found: Option<Selected> = .None
+                for i in 0..n.always.len() {
+                    let t: Transition = n.always.get_cloned(i) ?? empty_transition()
+                    if t.forbidden { continue }
+                    if eval_guard(t.guard, state.context, event, .Null, m.guards, m, state) {
+                        found = .Some(Selected { source: idx, index: i, is_always: true, transition: t })
+                        break
+                    }
+                }
+                if found is .Some(sel) {
+                    out.push(sel)
+                    break
+                }
+                cur = n.parent
+            } else {
+                break
+            }
+        }
+    }
+    let dedup: Vec<Selected> = []
+    for s in out {
+        let dup: bool = false
+        for d in dedup {
+            if d.source == s.source && d.index == s.index && d.is_always == s.is_always {
+                dup = true
+                break
+            }
+        }
+        if !dup { dedup.push(s.clone()) }
+    }
+    resolve_conflicts(m, state, dedup, event)
+}
+
+priv fn resolve_conflicts(m: Machine, state: MachineState, selected: Vec<Selected>, event: Event) -> Vec<Selected> {
+    let n: u64 = selected.len()
+    if n <= 1 { return selected.clone() }
+    let exit_sets: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let s: Selected = selected.get_cloned(i) ?? empty_selected()
+        let one: Vec<Selected> = [s.clone()]
+        let es: Vec<u64> = compute_exit_set(m, state, one, event)
+        if es.len() == 0 && s.transition.targets.len() > 0 {
+            let domain: Option<u64> = transition_domain(m, state, s.source, s.transition.targets, s.transition.reenter)
+            if domain is .Some(d) && d != s.source { es.push(d) }
+        }
+        exit_sets.push(es)
+    }
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    order.sort_by { a, b =>
+        let sa: Selected = selected.get_cloned(a) ?? empty_selected()
+        let sb: Selected = selected.get_cloned(b) ?? empty_selected()
+        let da: u64 = node(m, sa.source).depth
+        let db: u64 = node(m, sb.source).depth
+        if da > db { .Less }
+        else if da < db { .Greater }
+        else if sa.source < sb.source { .Less }
+        else if sa.source > sb.source { .Greater }
+        else { .Equal }
+    }
+    let kept: Vec<bool> = []
+    for i in 0..n { kept.push(false) }
+    let claimed: Vec<u64> = []
+    for oi in order {
+        let es: Vec<u64> = exit_sets.get_cloned(oi) ?? []
+        let conflict: bool = false
+        for x in es {
+            if claimed.contains(x) { conflict = true; break }
+        }
+        if !conflict {
+            let slot = kept.items.slice_mut(oi, oi + 1u64)
+            slot[0] = true
+            for x in es {
+                if !claimed.contains(x) { claimed.push(x) }
+            }
+        }
+    }
+    let out: Vec<Selected> = []
+    for i in 0..n {
+        if kept.get(i) ?? false {
+            out.push(selected.get_cloned(i) ?? empty_selected())
+        }
+    }
+    out
+}
+
+priv fn choice_stuck(m: Machine, state: MachineState, event: Event) -> Option<str> {
+    for a in state.active {
+        let n: StateNode = node(m, a)
+        if n.kind is .Choice {
+            let any: bool = false
+            for t in n.always {
+                if eval_guard(t.guard, state.context, event, .Null, m.guards, m, state) {
+                    any = true
+                    break
+                }
+            }
+            if !any { return .Some(n.id) }
+        }
+    }
+    .None
+}
+
+priv fn run_actions(
+    m: Machine,
+    mut run: Run,
+    actions: Vec<Action>,
+    event: Event,
+    output: std.json.Value,
+) {
+    let _ = m
+    for a in actions {
+        match a {
+            Action.Assign { path, value } => {
+                let v: std.json.Value = eval(value, run.state.context, event, output)
+                let p: str = if path == "context" {
+                    ""
+                } else if path.starts_with("context.") {
+                    path[8..path.len()].clone()
+                } else {
+                    path.clone()
+                }
+                run.state.context = set_path(run.state.context, p, v)
+                run.context_touched = true
+            },
+            Action.AssignMerge { value } => {
+                let v: std.json.Value = eval(value, run.state.context, event, output)
+                run.state.context = merge_context(run.state.context, v)
+                run.context_touched = true
+            },
+            Action.Raise { event: ev } => {
+                run.internal.push(ev.clone())
+            },
+            Action.RaiseExpr { kind, data } => {
+                let d: std.json.Value = eval(data, run.state.context, event, output)
+                run.internal.push(Event.with_data(kind, d))
+            },
+            Action.SendTo { target, event: ev } => {
+                run.effects.push(Effect.SendTo { target: target.clone(), event: ev.clone() })
+            },
+            Action.SendToExpr { target, kind, data } => {
+                let d: std.json.Value = eval(data, run.state.context, event, output)
+                run.effects.push(Effect.SendTo { target: target.clone(), event: Event.with_data(kind, d) })
+            },
+            Action.Emit { event: ev } => {
+                run.effects.push(Effect.Emit { event: ev.clone() })
+            },
+            Action.EmitExpr { kind, data } => {
+                let d: std.json.Value = eval(data, run.state.context, event, output)
+                run.effects.push(Effect.Emit { event: Event.with_data(kind, d) })
+            },
+            Action.Spawn { id, src, input } => {
+                let v: std.json.Value = eval(input, run.state.context, event, output)
+                run.effects.push(Effect.Spawn { id: id.clone(), src: src.clone(), input: v })
+            },
+            Action.Stop { id } => {
+                run.effects.push(Effect.Stop { id: id.clone(), strict: true })
+            },
+            Action.Cancel { id } => {
+                run.effects.push(Effect.TimerCancel { id: id.clone() })
+            },
+            Action.TimerStart { id, delay_ms, event: ev } => {
+                run.effects.push(Effect.TimerStart { id: id.clone(), delay_ms, event: ev.clone() })
+            },
+            Action.Exec { name, args } => {
+                let v: std.json.Value = eval(args, run.state.context, event, output)
+                run.effects.push(Effect.Exec { name: name.clone(), args: v })
+            },
+            Action.Log { value, label } => {
+                let v: std.json.Value = eval(value, run.state.context, event, output)
+                run.effects.push(Effect.Log { value: v, label: label.clone() })
+            },
+        }
+    }
+}
+
+priv fn eval_output(m: Machine, idx: u64, ctx: std.json.Value, event: Event, output: std.json.Value) -> std.json.Value {
+    let n: StateNode = node(m, idx)
+    if n.output is .Some(expr) {
+        return eval(expr, ctx, event, output)
+    }
+    output.clone()
+}
+
+priv fn region_is_final(m: Machine, state: MachineState, reg: u64) -> bool {
+    let n: StateNode = node(m, reg)
+    if n.kind is .Final { return true }
+    if n.kind is .Parallel {
+        for c in n.children {
+            if is_history_kind(node(m, c).kind) { continue }
+            if !region_is_final(m, state, c) { return false }
+        }
+        return true
+    }
+    for c in n.children {
+        if active_contains(state, c) && node(m, c).kind is .Final { return true }
+    }
+    false
+}
+
+priv fn region_output(m: Machine, state: MachineState, reg: u64, event: Event) -> std.json.Value {
+    let n: StateNode = node(m, reg)
+    if n.kind is .Final {
+        return eval_output(m, reg, state.context, event, .Null)
+    }
+    if n.kind is .Parallel {
+        let o = std.json.object()
+        for c in n.children {
+            if is_history_kind(node(m, c).kind) { continue }
+            let cn: StateNode = node(m, c)
+            o.push(cn.key, region_output(m, state, c, event))
+        }
+        return o.finish()
+    }
+    for c in n.children {
+        if active_contains(state, c) && node(m, c).kind is .Final {
+            return eval_output(m, c, state.context, event, .Null)
+        }
+    }
+    .Null
+}
+
+priv fn check_parallel_completion(
+    m: Machine,
+    mut state: MachineState,
+    p: u64,
+    event: Event,
+    mut internal: Vec<Event>,
+) {
+    let pn: StateNode = node(m, p)
+    if !(pn.kind is .Parallel) { return }
+    let all: bool = true
+    for c in pn.children {
+        if is_history_kind(node(m, c).kind) { continue }
+        if !region_is_final(m, state, c) { all = false; break }
+    }
+    if !all { return }
+    let o = std.json.object()
+    for c in pn.children {
+        if is_history_kind(node(m, c).kind) { continue }
+        let cn: StateNode = node(m, c)
+        let ro: std.json.Value = region_output(m, state, c, event)
+        o.push(cn.key, ro)
+    }
+    let agg: std.json.Value = o.finish()
+    internal.push(Event.with_data("xstate.done.state", done_state_data(pn.id, agg)))
+    if p == 0u64 {
+        let out: std.json.Value = if m.output is .Some(_) {
+            eval_output(m, 0u64, state.context, event, agg)
+        } else {
+            .Null
+        }
+        state.status = .Done
+        state.output = out
+    } else if pn.parent is .Some(g) && node(m, g).kind is .Parallel {
+        check_parallel_completion(m, mut state, g, event, mut internal)
+    }
+}
+
+priv fn handle_final(
+    m: Machine,
+    mut state: MachineState,
+    final_idx: u64,
+    event: Event,
+    mut internal: Vec<Event>,
+) {
+    let fn_node: StateNode = node(m, final_idx)
+    let final_output: std.json.Value = eval_output(m, final_idx, state.context, event, .Null)
+    if fn_node.parent is .None {
+        let out: std.json.Value = eval_output(m, 0u64, state.context, event, final_output)
+        state.status = .Done
+        state.output = out
+        return
+    }
+    let p: u64 = fn_node.parent ?? 0u64
+    let pn: StateNode = node(m, p)
+    if pn.kind is .Compound || (p == 0u64 && pn.kind is .Choice) {
+        internal.push(Event.with_data("xstate.done.state", done_state_data(pn.id, final_output)))
+        if p == 0u64 {
+            let out: std.json.Value = eval_output(m, 0u64, state.context, event, final_output)
+            state.status = .Done
+            state.output = out
+        } else if pn.parent is .Some(g) && node(m, g).kind is .Parallel {
+            check_parallel_completion(m, mut state, g, event, mut internal)
+        }
+    } else if pn.kind is .Parallel {
+        check_parallel_completion(m, mut state, p, event, mut internal)
+    }
+}
+
+priv fn microstep(m: Machine, mut run: Run, selected: Vec<Selected>, event: Event, is_initial: bool) {
+    if selected.len() == 0 && !is_initial { return }
+    run.context_touched = false
+    let kept: Vec<Selected> = if selected.len() > 0 {
+        resolve_conflicts(m, run.state, selected, event)
+    } else {
+        []
+    }
+    let changes_state: bool = false
+    for i in 0..kept.len() {
+        let s: Selected = kept.get_cloned(i) ?? empty_selected()
+        if s.transition.targets.len() > 0 {
+            changes_state = true
+            break
+        }
+    }
+    if !is_initial && changes_state {
+        let exit_set: Vec<u64> = compute_exit_set(m, run.state, kept, event)
+        for e in exit_set {
+            let en: StateNode = node(m, e)
+            for h in en.children {
+                let hn: StateNode = node(m, h)
+                if hn.kind is .HistoryShallow || hn.kind is .HistoryDeep {
+                    let recorded: Vec<u64> = []
+                    if hn.kind is .HistoryShallow {
+                        for a in run.state.active {
+                            if node(m, a).parent is .Some(p) && p == e { recorded.push(a) }
+                        }
+                    } else {
+                        for a in run.state.active {
+                            let an: StateNode = node(m, a)
+                            if (an.kind is .Atomic || an.kind is .Final) && is_descendant(m, a, e) {
+                                recorded.push(a)
+                            }
+                        }
+                    }
+                    run.state.history.insert(hn.id.clone(), recorded)
+                }
+            }
+        }
+        for e in exit_set {
+            let en: StateNode = node(m, e)
+            run_actions(m, mut run, en.exit, event, .Null)
+            for inv in en.invoke {
+                run.effects.push(Effect.Stop { id: inv.id.clone(), strict: false })
+                if inv.timeout is .Some(_) {
+                    run.effects.push(Effect.TimerCancel { id: invoke_timeout_timer_id(inv.id) })
+                }
+            }
+            for a in en.after {
+                run.effects.push(Effect.TimerCancel { id: after_timer_id_for(en.id, a.delay_ms, a.delay_key) })
+            }
+            if en.timeout is .Some(to) {
+                run.effects.push(Effect.TimerCancel { id: timeout_timer_id(en.id) })
+            }
+            active_remove(mut run.state, e)
+        }
+    }
+    for i in 0..kept.len() {
+        let s: Selected = kept.get_cloned(i) ?? empty_selected()
+        let t: Transition = s.transition
+        if t.context is .Some(expr) {
+            let patch: std.json.Value = eval(expr, run.state.context, event, .Null)
+            run.state.context = merge_context(run.state.context, patch)
+            run.context_touched = true
+        }
+        run_actions(m, mut run, t.actions, event, .Null)
+        let src: StateNode = node(m, s.source)
+        let targets: Vec<str> = []
+        for ti in t.targets {
+            targets.push(node(m, ti).id.clone())
+        }
+        run.taken.push(Taken { source: src.id.clone(), event: event.kind.clone(), targets })
+    }
+    if is_initial || changes_state {
+        let entry_set: Vec<u64> = if is_initial {
+            initial_entry_set(m, run.state, event)
+        } else {
+            compute_entry_set(m, run.state, kept, event)
+        }
+        for idx in entry_set {
+            active_add(mut run.state, idx)
+            let n: StateNode = node(m, idx)
+            let saved_effects: Vec<Effect> = run.effects.clone()
+            run.effects = []
+            run_actions(m, mut run, n.entry, event, .Null)
+            let entry_effects: Vec<Effect> = run.effects.clone()
+            run.effects = saved_effects
+            if n.kind is .Final {
+                for e in entry_effects { run.effects.push(e.clone()) }
+                handle_final(m, mut run.state, idx, event, mut run.internal)
+            } else {
+                for inv in n.invoke {
+                    let input: std.json.Value = if inv.input is .Some(expr) {
+                        eval(expr, run.state.context, event, .Null)
+                    } else {
+                        .Null
+                    }
+                    run.effects.push(Effect.Spawn { id: inv.id.clone(), src: inv.src.clone(), input })
+                }
+                for e in entry_effects { run.effects.push(e.clone()) }
+                for a in n.after {
+                    let delay: u64 = resolve_after_delay(m, a, run.state.context, event)
+                    let ev: Event = if a.delay_key != "" {
+                        Event.with_data("xstate.after", after_event_data_named(n.id, a.delay_key))
+                    } else {
+                        Event.with_data("xstate.after", after_event_data(n.id, delay))
+                    }
+                    run.effects.push(Effect.TimerStart {
+                        id: after_timer_id_for(n.id, a.delay_ms, a.delay_key),
+                        delay_ms: delay,
+                        event: ev,
+                    })
+                }
+                if n.timeout is .Some(to) {
+                    let ev: Event = Event.with_data("xstate.timeout.state", timeout_event_data(n.id))
+                    let delay: u64 = resolve_timeout_delay(m, to, run.state.context, event)
+                    run.effects.push(Effect.TimerStart {
+                        id: timeout_timer_id(n.id),
+                        delay_ms: delay,
+                        event: ev,
+                    })
+                }
+                for inv in n.invoke {
+                    if inv.timeout is .Some(to) {
+                        let tev: Event = Event.with_data("xstate.timeout.actor", invoke_timeout_event_data(inv.id))
+                        let delay: u64 = resolve_timeout_delay(m, to, run.state.context, event)
+                        run.effects.push(Effect.TimerStart {
+                            id: invoke_timeout_timer_id(inv.id),
+                            delay_ms: delay,
+                            event: tev,
+                        })
+                    }
+                }
+            }
+        }
+        if run.state.status is .Done && !run.completed {
+            let active_sorted: Vec<u64> = run.state.active.clone()
+            active_sorted.sort()
+            active_sorted.reverse()
+            for a in active_sorted {
+                let an: StateNode = node(m, a)
+                run_actions(m, mut run, an.exit, event, .Null)
+                for inv in an.invoke {
+                    run.effects.push(Effect.Stop { id: inv.id.clone(), strict: false })
+                    if inv.timeout is .Some(_) {
+                        run.effects.push(Effect.TimerCancel { id: invoke_timeout_timer_id(inv.id) })
+                    }
+                }
+                for af in an.after {
+                    run.effects.push(Effect.TimerCancel { id: after_timer_id_for(an.id, af.delay_ms, af.delay_key) })
+                }
+                if an.timeout is .Some(to) {
+                    run.effects.push(Effect.TimerCancel { id: timeout_timer_id(an.id) })
+                }
+            }
+            run.completed = true
+        }
+    }
+}
+
+priv fn has_invoke_timeout(m: Machine, actor_id: str) -> bool {
+    for n in m.nodes {
+        for inv in n.invoke {
+            if inv.id == actor_id && inv.timeout is .Some(_) { return true }
+        }
+    }
+    false
+}
+
+priv fn state_same(a: MachineState, b: MachineState) -> bool {
+    if a.active.len() != b.active.len() { return false }
+    for i in 0..a.active.len() {
+        if (a.active.get_cloned(i) ?? 0u64) != (b.active.get_cloned(i) ?? 0u64) { return false }
+    }
+    if a.status != b.status { return false }
+    if !json_equal(a.context, b.context) { return false }
+    if !json_equal(a.output, b.output) { return false }
+    if a.error != b.error { return false }
+    let ak: Vec<str> = a.history.keys()
+    let bk: Vec<str> = b.history.keys()
+    if ak.len() != bk.len() { return false }
+    ak.sort()
+    bk.sort()
+    for i in 0..ak.len() {
+        let k: str = ak.get_cloned(i) ?? ""
+        if k != (bk.get_cloned(i) ?? "") { return false }
+        let av: Vec<u64> = a.history.lookup_str(k) ?? []
+        let bv: Vec<u64> = b.history.lookup_str(k) ?? []
+        if av.len() != bv.len() { return false }
+        for j in 0..av.len() {
+            if (av.get_cloned(j) ?? 0u64) != (bv.get_cloned(j) ?? 0u64) { return false }
+        }
+    }
+    true
+}
+
+priv fn effects_change_state_from(effects: Vec<Effect>, start: u64) -> bool {
+    for i in start..effects.len() {
+        if effects.get_cloned(i) is .Some(e) {
+            match e {
+                Effect.Spawn { .. } | Effect.Stop { .. } | Effect.TimerStart { .. } | Effect.TimerCancel { .. } => return true,
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+priv fn recover_execution_error(m: Machine, mut run: Run, message: str) -> bool {
+    if run.recovering { return false }
+    let any_on_error: bool = false
+    for a in run.state.active {
+        if node(m, a).has_on_error {
+            any_on_error = true
+            break
+        }
+    }
+    if !any_on_error { return false }
+    let err_ev: Event = Event.with_data("xstate.error.execution", execution_error_data(message))
+    let selected: Vec<Selected> = select_event_transitions(m, run.state, err_ev)
+    if selected.len() == 0 { return false }
+    run.recovering = true
+    run.iterations = 0u64
+    microstep(m, mut run, selected, err_ev, false)
+    true
+}
+
+priv fn macrostep_loop(m: Machine, mut run: Run, event: Event) {
+    let cur_event: Event = event.clone()
+    let should_select_eventless: bool = true
+    loop {
+        if !(run.state.status is .Active) { break }
+        run.iterations += 1u64
+        if run.iterations > m.max_iterations {
+            if !recover_execution_error(m, mut run, "InfiniteTransition") {
+                run.state.status = .Error
+                run.state.error = "InfiniteTransition"
+                break
+            }
+            should_select_eventless = true
+            continue
+        }
+        if should_select_eventless {
+            let eventless: Vec<Selected> = select_eventless_transitions(m, run.state, cur_event)
+            if eventless.len() > 0 {
+                let before_state: MachineState = run.state.clone()
+                let before_effects: u64 = run.effects.len()
+                microstep(m, mut run, eventless, cur_event, false)
+                should_select_eventless = !state_same(before_state, run.state) || effects_change_state_from(run.effects, before_effects) || run.context_touched
+                continue
+            }
+            if choice_stuck(m, run.state, cur_event) is .Some(cid) {
+                let msg: str = "InvalidChoice: "
+                msg.push(cid)
+                if !recover_execution_error(m, mut run, msg.clone()) {
+                    run.state.status = .Error
+                    run.state.error = msg
+                    break
+                }
+                should_select_eventless = true
+                continue
+            }
+        }
+        if run.internal.len() > 0 {
+            let ev: Event = run.internal.remove(0) ?? Event.new("xstate.none")
+            cur_event = ev.clone()
+            let selected: Vec<Selected> = select_event_transitions(m, run.state, ev)
+            if selected.len() > 0 {
+                microstep(m, mut run, selected, ev, false)
+            }
+            should_select_eventless = true
+            continue
+        }
+        break
+    }
+}
+
+/// Starts a machine from its initial configuration.
+pub fn Machine.initial(m: Machine, input: std.json.Value) -> StepOutcome {
+    let ctx: std.json.Value = if input is .Null {
+        if m.context is .Null { .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } } else { m.context.clone() }
+    } else if m.context is .Null {
+        input.clone()
+    } else {
+        merge_context(m.context, input)
+    }
+    let run = Run {
+        state: MachineState.new(ctx),
+        effects: [],
+        internal: [],
+        taken: [],
+        iterations: 0,
+        completed: false,
+        recovering: false,
+        context_touched: false,
+    }
+    let init_obj = std.json.object()
+    init_obj.push("input", input)
+    let init_event: Event = Event.with_data("xstate.init", init_obj.finish())
+    let none: Vec<Selected> = []
+    microstep(m, mut run, none, init_event, true)
+    macrostep_loop(m, mut run, init_event)
+    StepOutcome { state: run.state, effects: run.effects, handled: true, taken: run.taken }
+}
+
+/// Processes one external event, including all eventless and raised microsteps.
+pub fn Machine.step(m: Machine, move state: MachineState, event: Event) -> StepOutcome {
+    if !(state.status is .Active) {
+        return StepOutcome { state, effects: [], handled: false, taken: [] }
+    }
+    let before_status: Status = state.status
+    let run = Run {
+        state,
+        effects: [],
+        internal: [],
+        taken: [],
+        iterations: 0,
+        completed: false,
+        recovering: false,
+        context_touched: false,
+    }
+    if event.kind == "xstate.done.actor" {
+        if event.get("actorId") is .Some(v) {
+            if v is .Str { value } {
+                if has_invoke_timeout(m, value) {
+                    run.effects.push(Effect.TimerCancel { id: invoke_timeout_timer_id(value) })
+                }
+            }
+        }
+    }
+    let sel: SelectionResult = select_event_transitions_ex(m, run.state, event)
+    let selected: Vec<Selected> = sel.selected.clone()
+    let rejections: Vec<RejectionHit> = sel.rejections.clone()
+    let had_event: bool = selected.len() > 0 || rejections.len() > 0
+    if event.kind == "xstate.error.actor" && had_event {
+        let invoke_error_selected: bool = false
+        for i in 0..selected.len() {
+            let s: Selected = selected.get_cloned(i) ?? empty_selected()
+            if s.transition.kind is .InvokeError {
+                invoke_error_selected = true
+                break
+            }
+        }
+        if invoke_error_selected {
+            if event.get("actorId") is .Some(v) {
+                if v is .Str { value } {
+                    run.effects.push(Effect.TimerCancel { id: invoke_timeout_timer_id(value) })
+                }
+            }
+        }
+    }
+    if event.kind.starts_with("xstate.error.") && !had_event {
+        let err: str = ""
+        if event.get("error") is .Some(v) {
+            if v is .Str { value } { err = value.clone() } else { err = std.json.Value.encode(v) }
+        }
+        run.state.status = .Error
+        run.state.error = err
+        return StepOutcome { state: run.state, effects: run.effects, handled: true, taken: [] }
+    }
+    if selected.len() > 0 {
+        microstep(m, mut run, selected, event, false)
+    }
+    if rejections.len() > 0 {
+        let groups: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for h in rejections {
+            let go = std.json.object()
+            go.push("source", .Str { value: node(m, h.source).id.clone() })
+            let rs: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for r in h.reasons { rs.push(r.clone()) }
+            go.push("reasons", .List { items: rs })
+            groups.push(go.finish())
+        }
+        let data = std.json.object()
+        data.push("event", event_value(event))
+        data.push("rejections", .List { items: groups })
+        run.effects.push(Effect.Emit { event: Event.with_data("xstate.rejection", data.finish()) })
+    }
+    macrostep_loop(m, mut run, event)
+    let handled: bool = had_event || run.taken.len() > 0 || run.effects.len() > 0 || run.state.status != before_status
+    StepOutcome { state: run.state, effects: run.effects, handled, taken: run.taken }
+}
+
+/// Checks whether `event` would be accepted, rejected, partial, or unhandled.
+pub fn Machine.check(m: Machine, state: MachineState, event: Event) -> CheckResult {
+    if !(state.status is .Active) {
+        return CheckResult { status: .Unhandled, rejections: [] }
+    }
+    let sel: SelectionResult = select_event_transitions_ex(m, state, event)
+    let accepted: bool = sel.selected.len() > 0
+    let rejected: bool = sel.rejections.len() > 0
+    let status: CheckStatus = if accepted && rejected { .Partial }
+        else if accepted { .Accepted }
+        else if rejected { .Rejected }
+        else { .Unhandled }
+    let groups: Vec<RejectionGroup> = []
+    for h in sel.rejections {
+        let reasons: Vec<std.json.Value> = []
+        for r in h.reasons { reasons.push(r.clone()) }
+        groups.push(RejectionGroup { source: node(m, h.source).id.clone(), reasons })
+    }
+    CheckResult { status, rejections: groups }
+}
+
+/// Whether the machine would take a transition for `event` in `state`.
+pub fn Machine.can(m: Machine, state: MachineState, event: Event) -> bool {
+    if !(state.status is .Active) { return false }
+    select_event_transitions(m, state, event).len() > 0
+}
+
+/// Whether `path` (a dotted state path or `#id`) is active in `state`.
+pub fn Machine.matches(m: Machine, state: MachineState, path: str) -> bool {
+    if path == "" { return false }
+    if path.starts_with("#") {
+        if m.index.lookup_str(path[1..path.len()]) is .Some(idx) {
+            return active_contains(state, idx)
+        }
+        return false
+    }
+    let parts: Vec<str> = path.split(".")
+    let cur: u64 = 0u64
+    for part in parts {
+        if part == "" { return false }
+        let n: StateNode = node(m, cur)
+        let found: Option<u64> = .None
+        for c in n.children {
+            if node(m, c).key == part {
+                found = .Some(c)
+                break
+            }
+        }
+        if found is .Some(next) { cur = next } else { return false }
+    }
+    active_contains(state, cur)
+}
+
+/// Whether `path` is active in `state`.
+pub fn MachineState.matches(state: MachineState, m: Machine, path: str) -> bool {
+    Machine.matches(m, state, path)
+}
+
+priv fn value_of(m: Machine, state: MachineState, idx: u64) -> std.json.Value {
+    let n: StateNode = node(m, idx)
+    if n.kind is .Compound {
+        let active_child: Option<u64> = .None
+        for c in n.children {
+            if active_contains(state, c) {
+                active_child = .Some(c)
+                break
+            }
+        }
+        if active_child is .Some(c) {
+            let cn: StateNode = node(m, c)
+            if cn.kind is .Atomic || cn.kind is .Final || cn.kind is .Choice {
+                return .Str { value: cn.key.clone() }
+            }
+            let o = std.json.object()
+            o.push(cn.key, value_of(m, state, c))
+            return o.finish()
+        }
+        return .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    }
+    if n.kind is .Parallel {
+        let o = std.json.object()
+        for c in n.children {
+            if is_history_kind(node(m, c).kind) { continue }
+            if active_contains(state, c) {
+                let cn: StateNode = node(m, c)
+                o.push(cn.key, value_of(m, state, c))
+            }
+        }
+        return o.finish()
+    }
+    if n.kind is .Choice {
+        if idx != 0u64 {
+            return .Str { value: n.key.clone() }
+        }
+        let o = std.json.object()
+        for c in n.children {
+            if active_contains(state, c) {
+                let cn: StateNode = node(m, c)
+                o.push(cn.key, value_of(m, state, c))
+            }
+        }
+        return o.finish()
+    }
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+/// The XState-style state value of `state`.
+pub fn MachineState.value(state: MachineState, m: Machine) -> std.json.Value {
+    value_of(m, state, 0u64)
+}
+
+/// Reads a dotted context path from `state`.
+pub fn MachineState.context_get(state: MachineState, path: str) -> std.json.Value {
+    path_walk(state.context, path)
+}
+
+/// Builds the `xstate.after` event for a state and numeric delay.
+pub fn after_event(state_id: str, delay_ms: u64) -> Event {
+    Event.with_data("xstate.after", after_event_data(state_id, delay_ms))
+}
+
+/// Builds the `xstate.after` event for a state and named delay.
+pub fn after_event_named(state_id: str, delay_name: str) -> Event {
+    Event.with_data("xstate.after", after_event_data_named(state_id, delay_name))
+}
+
+priv fn eval_delay_expr(m: Machine, expr: Expr, context: std.json.Value, event: Event) -> u64 {
+    let v: std.json.Value = eval(expr, context, event, .Null)
+    if v.as_u64() is .Some(n) { return n }
+    if v.as_f64() is .Some(f) {
+        if f >= 0.0 { return f.to_u64() }
+    }
+    if v is .Str { value } {
+        if parse_delay_ms(value) is .Some(n) { return n }
+        for d in m.delays {
+            if d.name == value { return d.delay_ms }
+        }
+    }
+    0
+}
+
+priv fn resolve_timeout_delay(m: Machine, to: TimeoutTransition, context: std.json.Value, event: Event) -> u64 {
+    if to.delay_expr is .Some(expr) {
+        return eval_delay_expr(m, expr, context, event)
+    }
+    to.delay_ms
+}
+
+priv fn resolve_after_delay(m: Machine, a: AfterTransition, context: std.json.Value, event: Event) -> u64 {
+    if a.delay_expr is .Some(expr) {
+        return eval_delay_expr(m, expr, context, event)
+    }
+    a.delay_ms
+}
+
+/// Builds the `xstate.timeout.state` event for a state.
+pub fn timeout_event(state_id: str) -> Event {
+    Event.with_data("xstate.timeout.state", timeout_event_data(state_id))
+}
+
+priv fn mermaid_id(s: str) -> str {
+    s.replace(".", "_").replace("#", "_")
+}
+
+/// Renders the machine as a Mermaid `stateDiagram-v2` diagram.
+pub fn Machine.to_mermaid(m: Machine) -> str {
+    let out: str = "stateDiagram-v2\n"
+    let root: StateNode = node(m, 0u64)
+    if root.initial is .Some(c) {
+        out.push("    [*] --> ")
+        out.push(mermaid_id(node(m, c).id))
+        out.push("\n")
+    }
+    for i in 0..m.nodes.len() {
+        let n: StateNode = node(m, i)
+        if n.kind is .Final {
+            out.push("    ")
+            out.push(mermaid_id(n.id))
+            out.push(" --> [*]\n")
+        }
+        for t in n.on {
+            if t.targets.len() > 0 {
+                for ti in t.targets {
+                    out.push("    ")
+                    out.push(mermaid_id(n.id))
+                    out.push(" --> ")
+                    out.push(mermaid_id(node(m, ti).id))
+                    out.push(" : ")
+                    out.push(t.event)
+                    out.push("\n")
+                }
+            }
+        }
+        for t in n.always {
+            if t.targets.len() > 0 {
+                for ti in t.targets {
+                    out.push("    ")
+                    out.push(mermaid_id(n.id))
+                    out.push(" --> ")
+                    out.push(mermaid_id(node(m, ti).id))
+                    out.push(" : always\n")
+                }
+            }
+        }
+    }
+    out
+}

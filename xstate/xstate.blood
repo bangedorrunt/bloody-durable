@@ -1,0 +1,702 @@
+/// XState v6 semantics for Blood: pure statecharts, a host-driven actor system,
+/// JSON machine definitions, and model-checking integration.
+///
+/// The engine is pure: `Machine.step` takes a state and an event and returns the
+/// next state plus data effects. Nothing here reads a clock, spawns a thread, or
+/// performs I/O. `ActorSystem` drives mailboxes and virtual timers deterministically.
+namespace xstate
+
+/// Lifecycle status of a machine state or actor.
+@derive(Eq, Copy, Show)
+pub enum Status {
+    Active,
+    Done,
+    Error,
+    Stopped,
+}
+
+/// The outcome of checking an event against a state without running it.
+@derive(Eq, Copy, Show)
+pub enum CheckStatus {
+    Accepted,
+    Rejected,
+    Partial,
+    Unhandled,
+}
+
+/// One rejecting state and the reasons it rejected an event.
+pub struct RejectionGroup {
+    pub source: str
+    pub reasons: Vec<std.json.Value>
+}
+
+/// The result of `Machine.check`.
+pub struct CheckResult {
+    pub status: CheckStatus
+    pub rejections: Vec<RejectionGroup>
+}
+
+/// The kind of a state node.
+@derive(Eq, Copy, Show)
+pub enum NodeKind {
+    Atomic,
+    Compound,
+    Parallel,
+    Final,
+    HistoryShallow,
+    HistoryDeep,
+    Choice,
+}
+
+/// Operators for the small pure expression language used by JSON machines.
+@derive(Eq, Copy, Show)
+pub enum Op {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+    Not,
+    Neg,
+    Concat,
+    Len,
+    Coalesce,
+}
+
+/// An event sent to a machine or actor. `kind` is the event type; `data` is its payload.
+@derive(Eq)
+pub struct Event {
+    pub kind: str
+    pub data: std.json.Value = .Null
+}
+
+/// A pure expression evaluated against context, the current event, and an output value.
+pub enum Expr {
+    Literal { value: std.json.Value },
+    Path { path: str },
+    Call { op: Op, args: Vec<Expr> },
+    Object { keys: Vec<str>, values: Vec<Expr> },
+    List { items: Vec<Expr> },
+}
+
+/// A guard on a transition, choice branch, or named guard.
+pub enum Guard {
+    Always,
+    Named { name: str, params: Option<Expr> = .None },
+    Expr { expr: Expr },
+    In { state: str },
+    Not { inner: std.Box<Guard> },
+    And { guards: Vec<Guard> },
+    Or { guards: Vec<Guard> },
+}
+
+/// A data action. `Assign` updates context directly; the rest become effects.
+pub enum Action {
+    Assign { path: str, value: Expr },
+    AssignMerge { value: Expr },
+    Raise { event: Event },
+    RaiseExpr { kind: str, data: Expr },
+    SendTo { target: str, event: Event },
+    SendToExpr { target: str, kind: str, data: Expr },
+    Emit { event: Event },
+    EmitExpr { kind: str, data: Expr },
+    Spawn { id: str, src: str, input: Expr },
+    Stop { id: str },
+    Cancel { id: str },
+    TimerStart { id: str, delay_ms: u64, event: Event },
+    Exec { name: str, args: Expr },
+    Log { value: Expr, label: str },
+}
+
+/// A runtime effect returned by the pure engine for a host or `ActorSystem` to execute.
+pub enum Effect {
+    SendTo { target: str, event: Event },
+    Emit { event: Event },
+    Spawn { id: str, src: str, input: std.json.Value },
+    Stop { id: str, strict: bool },
+    TimerStart { id: str, delay_ms: u64, event: Event },
+    TimerCancel { id: str },
+    Exec { name: str, args: std.json.Value },
+    Log { value: std.json.Value, label: str },
+}
+
+/// A transition as authored in a machine config.
+pub struct TransitionConfig {
+    pub event: str = ""
+    pub target: str = ""
+    pub guard: Guard = .Always
+    pub actions: Vec<Action> = []
+    pub context: Option<Expr> = .None
+    pub reenter: bool = false
+    pub matches: Option<std.json.Value> = .None
+    pub forbidden: bool = false
+    pub delay_ms: u64 = 0
+    pub delay_name: str = ""
+    pub description: str = ""
+    pub reject: Vec<std.json.Value> = []
+}
+
+/// A delayed (`after`) transition.
+pub struct AfterConfig {
+    pub delay_ms: u64 = 0
+    pub delay_name: str = ""
+    pub delay_key: str = ""
+    pub transition: TransitionConfig = TransitionConfig {}
+}
+
+/// A state deadline (`timeout` + `onTimeout`).
+pub struct TimeoutConfig {
+    pub delay_ms: u64 = 0
+    pub delay_name: str = ""
+    pub delay_expr: Option<Expr> = .None
+    pub transitions: Vec<TransitionConfig> = []
+}
+
+/// An invoked child machine.
+pub struct InvokeConfig {
+    pub id: str = ""
+    pub src: str = ""
+    pub input: Option<Expr> = .None
+    pub on_done: Vec<TransitionConfig> = []
+    pub on_error: Vec<TransitionConfig> = []
+    pub timeout: Option<TimeoutConfig> = .None
+}
+
+/// One branch of a choice state.
+pub struct ChoiceBranch {
+    pub guard: Guard = .Always
+    pub target: str = ""
+    pub context: Option<Expr> = .None
+    pub reenter: bool = false
+}
+
+/// A routable state: `xstate.route` with `to: "#id"` jumps here.
+pub struct RouteConfig {
+    pub guard: Guard = .Always
+    pub context: Option<Expr> = .None
+    pub input: Option<Expr> = .None
+    pub reenter: bool = false
+    pub description: str = ""
+}
+
+/// A state node as authored in a machine config.
+pub struct StateNodeConfig {
+    pub key: str = ""
+    pub id: str = ""
+    pub kind: NodeKind = .Atomic
+    pub initial: str = ""
+    pub states: Vec<StateNodeConfig> = []
+    pub choice: Vec<ChoiceBranch> = []
+    pub on: Vec<TransitionConfig> = []
+    pub always: Vec<TransitionConfig> = []
+    pub after: Vec<AfterConfig> = []
+    pub timeout: Option<TimeoutConfig> = .None
+    pub on_done: Vec<TransitionConfig> = []
+    pub on_error: Vec<TransitionConfig> = []
+    pub entry: Vec<Action> = []
+    pub exit: Vec<Action> = []
+    pub invoke: Vec<InvokeConfig> = []
+    pub output: Option<Expr> = .None
+    pub history_target: str = ""
+    pub description: str = ""
+    pub route: Option<RouteConfig> = .None
+}
+
+/// A named guard in a machine config.
+pub struct NamedGuard {
+    pub name: str
+    pub guard: Guard
+}
+
+/// A named delay in a machine config.
+pub struct NamedDelay {
+    pub name: str
+    pub delay_ms: u64
+    pub delay_expr: Option<Expr> = .None
+}
+
+/// A complete machine definition as authored (or parsed from JSON).
+pub struct MachineConfig {
+    pub id: str = ""
+    pub version: str = ""
+    pub kind: NodeKind = .Atomic
+    pub initial: str = ""
+    pub context: std.json.Value = .Null
+    pub states: Vec<StateNodeConfig> = []
+    pub choice: Vec<ChoiceBranch> = []
+    pub on: Vec<TransitionConfig> = []
+    pub always: Vec<TransitionConfig> = []
+    pub after: Vec<AfterConfig> = []
+    pub on_error: Vec<TransitionConfig> = []
+    pub timeout: Option<TimeoutConfig> = .None
+    pub invoke: Vec<InvokeConfig> = []
+    pub entry: Vec<Action> = []
+    pub exit: Vec<Action> = []
+    pub output: Option<Expr> = .None
+    pub max_iterations: u64 = 1000
+    pub guards: Vec<NamedGuard> = []
+    pub delays: Vec<NamedDelay> = []
+}
+
+/// Construction, parsing, or execution failure.
+@derive(Eq, Show)
+pub enum MachineError {
+    DuplicateId { id: str },
+    UnknownTarget { from: str, target: str },
+    MissingInitial { state: str },
+    MissingHistoryTarget { state: str },
+    UnknownGuard { name: str },
+    UnknownDelay { name: str },
+    InvalidChoice { state: str },
+    InvalidConfig { detail: str },
+    BadJson { detail: str },
+    InfiniteTransition { state: str, limit: u64 },
+    UnknownMachine { name: str },
+    UnknownActor { id: str },
+}
+
+pub fn Event.new(kind: str) -> Event {
+    Event { kind: kind.clone(), data: .Null }
+}
+
+pub fn Event.with_data(kind: str, data: std.json.Value) -> Event {
+    Event { kind: kind.clone(), data: data.clone() }
+}
+
+/// Reads a payload field from an object event, or `.None`.
+pub fn Event.get(e: Event, key: str) -> Option<std.json.Value> {
+    if e.data.get_view(key) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+
+priv fn value_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    if num_f64(a) is .Some(x) && num_f64(b) is .Some(y) { return x == y }
+    a == b
+}
+
+priv fn match_value_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    if num_f64(a) is .Some(x) && num_f64(b) is .Some(y) { return x == y }
+    match (a, b) {
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Null, .Null) => true,
+        _ => false,
+    }
+}
+
+/// Shallow partial match of the event payload against `pattern`.
+pub fn Event.matches(e: Event, pattern: std.json.Value) -> bool {
+    match pattern {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let key: str = keys.get(i)
+                let want: std.json.Value = values.get(i)
+                if key == "type" {
+                    if !match_value_eq(.Str { value: e.kind.clone() }, want) { return false }
+                } else if e.data.get_view(key) is .Some(have) {
+                    if !match_value_eq(have.to_owned(), want) { return false }
+                } else {
+                    return false
+                }
+            }
+            true
+        },
+        _ => match_value_eq(e.data, pattern),
+    }
+}
+
+/// Deep JSON equality that ignores object key order.
+pub fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Object { keys: ak, values: av }, .Object { keys: bk, values: bv }) => {
+            if ak.len() != bk.len() { return false }
+            for i in 0..ak.len() {
+                let k: str = ak.get(i)
+                let avv: std.json.Value = av.get(i)
+                if b.get_view(k) is .Some(bvv) {
+                    if !json_equal(avv, bvv.to_owned()) { return false }
+                } else {
+                    return false
+                }
+            }
+            true
+        },
+        (.List { items: ai }, .List { items: bi }) => {
+            if ai.len() != bi.len() { return false }
+            for i in 0..ai.len() {
+                let av: std.json.Value = ai.get(i).clone()
+                let bv: std.json.Value = bi.get(i).clone()
+                if !json_equal(av, bv) { return false }
+            }
+            true
+        },
+        _ => value_eq(a, b),
+    }
+}
+
+/// Truthiness of a JSON value.
+pub fn truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { value } => {
+            let text: str = value.text
+            if text == "0" || text == "0.0" || text == "-0" { false }
+            else { (std.num.parse_f64(text) ?? 0.0) != 0.0 }
+        },
+        .Str { value } => value.len() > 0,
+        .List { .. } => true,
+        .Object { .. } => true,
+    }
+}
+
+priv fn num_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_i64(value.text)?) } catch { std.Malformed { .. } => .None, std.Overflow => .None },
+        _ => .None,
+    }
+}
+
+priv fn num_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        .Number { value } => try { .Some(std.num.parse_f64(value.text)?) } catch { std.Malformed { .. } => .None },
+        _ => .None,
+    }
+}
+
+priv fn value_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .Null => "null",
+        .Bool { value } => if value { "true" } else { "false" },
+        .Number { value } => value.text.clone(),
+        .List { .. } | .Object { .. } => std.json.Value.encode(v),
+    }
+}
+
+priv fn object_get(v: std.json.Value, key: str) -> std.json.Value {
+    if v.get_view(key) is .Some(x) { x.to_owned() } else { .Null }
+}
+
+priv fn path_walk(root: std.json.Value, path: str) -> std.json.Value {
+    if path == "" { return root.clone() }
+    let parts: Vec<str> = path.split(".")
+    let cur: std.json.Value = root.clone()
+    for part in parts {
+        if part == "" { continue }
+        let next: std.json.Value = object_get(cur, part)
+        if next is .Null { return .Null }
+        cur = next
+    }
+    cur.clone()
+}
+
+/// The event as an XState-shaped object: `type` plus payload fields.
+priv fn event_value(e: Event) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", .Str { value: e.kind.clone() })
+    if e.data is .Object { keys, values } {
+        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            let k: str = keys.get(i)
+            if k == "type" { continue }
+            o.push(k, values.get(i))
+        }
+    }
+    o.finish()
+}
+
+/// Evaluates `expr` against `ctx`, `event`, and `output`.
+priv fn expr_or_null(e: Option<Expr>) -> Expr {
+    if e is .Some(x) { x.clone() } else { Expr.Literal { value: .Null } }
+}
+
+pub fn eval(expr: Expr, ctx: std.json.Value, event: Event, output: std.json.Value, params: std.json.Value = .Null) -> std.json.Value {
+    match expr {
+        Expr.Literal { value } => value.clone(),
+        Expr.Path { path } => {
+            if path == "context" { ctx.clone() }
+            else if path == "event" { event_value(event) }
+            else if path == "event.type" { .Str { value: event.kind.clone() } }
+            else if path == "output" { output.clone() }
+            else if path == "params" { params.clone() }
+            else if path.starts_with("context.") { path_walk(ctx, path[8..path.len()]) }
+            else if path.starts_with("event.") { path_walk(event.data, path[6..path.len()]) }
+            else if path.starts_with("output.") { path_walk(output, path[7..path.len()]) }
+            else if path.starts_with("params.") { path_walk(params, path[7..path.len()]) }
+            else { path_walk(ctx, path) }
+        },
+        Expr.Call { op, args } => eval_call(op, args, ctx, event, output, params),
+        Expr.Object { keys, values } => {
+            let o = std.json.object()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get_cloned(i) ?? ""
+                let v: std.json.Value = eval(expr_or_null(values.get_cloned(i)), ctx, event, output, params)
+                o.push(k, v)
+            }
+            o.finish()
+        },
+        Expr.List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for item in items {
+                out.push(eval(item, ctx, event, output, params))
+            }
+            .List { items: out }
+        },
+    }
+}
+
+priv fn eval_call(op: Op, args: Vec<Expr>, ctx: std.json.Value, event: Event, output: std.json.Value, params: std.json.Value = .Null) -> std.json.Value {
+    let n: u64 = args.len()
+    if op is Op.Not {
+        if n == 0 { return .Bool { value: false } }
+        return .Bool { value: !truthy(eval(expr_or_null(args.get_cloned(0)), ctx, event, output, params)) }
+    }
+    if op is Op.Neg {
+        if n == 0 { return .Null }
+        let v: std.json.Value = eval(expr_or_null(args.get_cloned(0)), ctx, event, output, params)
+        if num_i64(v) is .Some(i) { return std.json.Value.from_i64(-i) }
+        if num_f64(v) is .Some(f) { return std.json.Value.from_f64(-f) }
+        return .Null
+    }
+    if op is Op.Len {
+        if n == 0 { return std.json.Value.from_u64(0) }
+        let v: std.json.Value = eval(expr_or_null(args.get_cloned(0)), ctx, event, output, params)
+        return std.json.Value.from_u64(v.len())
+    }
+    if op is Op.Coalesce {
+        for i in 0..n {
+            let v: std.json.Value = eval(expr_or_null(args.get_cloned(i)), ctx, event, output, params)
+            if !(v is .Null) { return v }
+        }
+        return .Null
+    }
+    if op is Op.And {
+        for i in 0..n {
+            if !truthy(eval(expr_or_null(args.get_cloned(i)), ctx, event, output, params)) { return .Bool { value: false } }
+        }
+        return .Bool { value: true }
+    }
+    if op is Op.Or {
+        for i in 0..n {
+            if truthy(eval(expr_or_null(args.get_cloned(i)), ctx, event, output, params)) { return .Bool { value: true } }
+        }
+        return .Bool { value: false }
+    }
+    if op is Op.Concat {
+        let s: str = ""
+        for i in 0..n {
+            s.push(value_str(eval(expr_or_null(args.get_cloned(i)), ctx, event, output, params)))
+        }
+        return .Str { value: s }
+    }
+    if op is Op.Add {
+        if n == 0 { return .Null }
+        let vals: Vec<std.json.Value> = []
+        for i in 0..n {
+            vals.push(eval(expr_or_null(args.get_cloned(i)), ctx, event, output, params))
+        }
+        let any_str: bool = false
+        for v in vals {
+            if v is .Str { any_str = true; break }
+        }
+        if any_str {
+            let s: str = ""
+            for v in vals {
+                s.push(value_str(v))
+            }
+            return .Str { value: s }
+        }
+        let all_int: bool = true
+        let sum_i: i64 = 0
+        let sum_f: f64 = 0.0
+        for v in vals {
+            if num_i64(v) is .Some(x) {
+                sum_i += x
+                sum_f += x.to_f64()
+            } else if num_f64(v) is .Some(x) {
+                all_int = false
+                sum_f += x
+            } else {
+                return .Null
+            }
+        }
+        if all_int { return std.json.Value.from_i64(sum_i) }
+        return std.json.Value.from_f64(sum_f)
+    }
+    if n == 0 { return .Null }
+    let a: std.json.Value = eval(expr_or_null(args.get_cloned(0)), ctx, event, output, params)
+    if n == 1 { return a }
+    let b: std.json.Value = eval(expr_or_null(args.get_cloned(1)), ctx, event, output, params)
+    match op {
+        Op.Sub => {
+            if num_i64(a) is .Some(x) && num_i64(b) is .Some(y) { return std.json.Value.from_i64(x - y) }
+            if num_f64(a) is .Some(x) && num_f64(b) is .Some(y) { return std.json.Value.from_f64(x - y) }
+            .Null
+        },
+        Op.Mul => {
+            if num_i64(a) is .Some(x) && num_i64(b) is .Some(y) { return std.json.Value.from_i64(x * y) }
+            if num_f64(a) is .Some(x) && num_f64(b) is .Some(y) { return std.json.Value.from_f64(x * y) }
+            .Null
+        },
+        Op.Div => {
+            if num_f64(a) is .Some(x) && num_f64(b) is .Some(y) {
+                if y == 0.0 { return .Null }
+                if num_i64(a) is .Some(xi) && num_i64(b) is .Some(yi) && yi != 0 && xi % yi == 0 {
+                    return std.json.Value.from_i64(xi / yi)
+                }
+                return std.json.Value.from_f64(x / y)
+            }
+            .Null
+        },
+        Op.Mod => {
+            if num_i64(a) is .Some(x) && num_i64(b) is .Some(y) {
+                if y == 0 { return .Null }
+                return std.json.Value.from_i64(x % y)
+            }
+            .Null
+        },
+        Op.Eq => .Bool { value: value_eq(a, b) },
+        Op.Ne => .Bool { value: !value_eq(a, b) },
+        Op.Lt => .Bool { value: compare(a, b) is .Less },
+        Op.Le => .Bool { value: compare(a, b) is .Less | .Equal },
+        Op.Gt => .Bool { value: compare(a, b) is .Greater },
+        Op.Ge => .Bool { value: compare(a, b) is .Greater | .Equal },
+        Op.Add | Op.And | Op.Or | Op.Concat | Op.Not | Op.Neg | Op.Len | Op.Coalesce => .Null,
+    }
+}
+
+priv fn compare(a: std.json.Value, b: std.json.Value) -> std.Ordering {
+    if num_f64(a) is .Some(x) && num_f64(b) is .Some(y) {
+        if x < y { return .Less }
+        if x > y { return .Greater }
+        return .Equal
+    }
+    let sa: str = value_str(a)
+    let sb: str = value_str(b)
+    sa.cmp(sb)
+}
+
+/// Evaluates a guard against the machine's named guards and active state.
+pub fn eval_guard(
+    g: Guard,
+    ctx: std.json.Value,
+    event: Event,
+    output: std.json.Value,
+    guards: Vec<NamedGuard>,
+    m: Machine,
+    state: MachineState,
+    depth: u64 = 0u64,
+    params: std.json.Value = .Null,
+) -> bool {
+    if depth > 64u64 { return false }
+    match g {
+        Guard.Always => true,
+        Guard.Named { name, params: p } => {
+            let pv: std.json.Value = if p is .Some(expr) {
+                eval(expr, ctx, event, output, params)
+            } else {
+                .Null
+            }
+            for ng in guards {
+                if ng.name == name {
+                    return eval_guard(ng.guard, ctx, event, output, guards, m, state, depth + 1u64, pv)
+                }
+            }
+            false
+        },
+        Guard.Expr { expr } => truthy(eval(expr, ctx, event, output, params)),
+        Guard.In { state: path } => Machine.matches(m, state, path),
+        Guard.Not { inner } => !eval_guard(inner.get(), ctx, event, output, guards, m, state, depth + 1u64, params),
+        Guard.And { guards: gs } => {
+            for x in gs {
+                if !eval_guard(x, ctx, event, output, guards, m, state, depth + 1u64, params) { return false }
+            }
+            true
+        },
+        Guard.Or { guards: gs } => {
+            for x in gs {
+                if eval_guard(x, ctx, event, output, guards, m, state, depth + 1u64, params) { return true }
+            }
+            false
+        },
+    }
+}
+
+/// Shallow-merges `patch` into `base` like object spread.
+pub fn merge_context(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let b: std.json.Value = base.clone()
+    let p: std.json.Value = patch.clone()
+    match (b, p) {
+        (.Object { keys: bk, values: bv }, .Object { keys: pk, values: pv }) => {
+            let o = std.json.object()
+            let seen: Vec<str> = []
+            let bn: u64 = std.num.min<u64>(bk.len(), bv.len())
+            for i in 0..bn {
+                let k: str = bk.get(i)
+                if seen.contains(k) { continue }
+                seen.push(k.clone())
+                if p.get_view(k) is .Some(pv2) {
+                    o.push(k, pv2.to_owned())
+                } else {
+                    let v: std.json.Value = bv.get(i)
+                    o.push(k, v)
+                }
+            }
+            let pn: u64 = std.num.min<u64>(pk.len(), pv.len())
+            for i in 0..pn {
+                let k: str = pk.get(i)
+                if seen.contains(k) { continue }
+                seen.push(k.clone())
+                let v: std.json.Value = pv.get(i)
+                o.push(k, v)
+            }
+            o.finish()
+        },
+        (.Object { .. }, _) => b.clone(),
+        (_, .Object { .. }) => p.clone(),
+        _ => .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() },
+    }
+}
+
+/// Sets a dotted path in an object context, creating intermediate objects as needed.
+pub fn set_path(base: std.json.Value, path: str, value: std.json.Value) -> std.json.Value {
+    if path == "" { return value.clone() }
+    let parts: Vec<str> = path.split(".")
+    set_path_parts(base, parts, 0u64, value)
+}
+
+priv fn set_path_parts(base: std.json.Value, parts: Vec<str>, at: u64, value: std.json.Value) -> std.json.Value {
+    if at >= parts.len() { return value.clone() }
+    let key: str = parts.get_cloned(at) ?? ""
+    let o = std.json.object()
+    match base {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let k: str = keys.get(i)
+                if k == key { continue }
+                let v: std.json.Value = values.get(i)
+                o.push(k, v)
+            }
+        },
+        _ => (),
+    }
+    let child: std.json.Value = if at + 1 < parts.len() {
+        let existing: std.json.Value = object_get(base, key)
+        set_path_parts(existing, parts, at + 1, value)
+    } else {
+        value
+    }
+    o.push(key, child)
+    o.finish()
+}

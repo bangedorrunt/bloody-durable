@@ -1,0 +1,400 @@
+namespace xstate.tests
+
+test "machineFromJSON parses the quick-start player" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "player",
+      "initial": "stopped",
+      "states": {
+        "stopped": { "on": { "play": { "target": "playing" } } },
+        "playing": {
+          "on": {
+            "pause": { "target": "paused" },
+            "stop": { "target": "stopped" }
+          }
+        },
+        "paused": {
+          "on": {
+            "play": { "target": "playing" },
+            "stop": { "target": "stopped" }
+          }
+        }
+      }
+    }
+    """)?
+    let out = m.initial(.Null)
+    assert out.state.matches(m, "stopped")
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("play"))
+    assert out2.state.matches(m, "playing")
+    let st2: xstate.MachineState = out2.state.clone()
+    let out3 = m.step(move st2, xstate.Event.new("pause"))
+    assert out3.state.matches(m, "paused")
+}
+
+test "machineFromJSON parses guards, actions, after, and named delays" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "counter",
+      "initial": "idle",
+      "context": { "count": 0 },
+      "delays": { "short": "250ms" },
+      "guards": { "ready": { "op": "eq", "args": [ { "path": "context.count" }, { "literal": 1 } ] } },
+      "states": {
+        "idle": {
+          "on": {
+            "inc": {
+              "actions": [
+                { "type": "assign", "path": "count", "value": { "op": "add", "args": [ { "path": "context.count" }, { "literal": 1 } ] } }
+              ]
+            },
+            "go": { "target": "done", "guard": "ready" }
+          },
+          "after": { "short": { "target": "timedOut" } }
+        },
+        "done": {},
+        "timedOut": {}
+      }
+    }
+    """)?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("inc"))
+    assert out2.state.context_get("count") == std.json.Value.from_i64(1)
+    let st2: xstate.MachineState = out2.state.clone()
+    let out3 = m.step(move st2, xstate.Event.new("go"))
+    assert out3.state.matches(m, "done")
+    let st3: xstate.MachineState = out.state.clone()
+    let out4 = m.step(move st3, xstate.after_event_named("counter.idle", "short"))
+    assert out4.state.matches(m, "timedOut")
+}
+
+test "machineToJSON round-trips through machineFromJSON" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "round",
+      "initial": "a",
+      "context": { "n": 0 },
+      "states": {
+        "a": {
+          "on": {
+            "next": {
+              "target": "b",
+              "actions": [
+                { "type": "assign", "path": "n", "value": { "op": "add", "args": [ { "path": "context.n" }, { "literal": 2 } ] } }
+              ]
+            }
+          }
+        },
+        "b": { "type": "final" }
+      },
+      "onDone": { "target": "a" }
+    }
+    """)?
+    let text: str = xstate.machineToJSON(m)
+    let m2: xstate.Machine = xstate.machineFromJSON(text)?
+    let out = m2.initial(.Null)
+    assert out.state.matches(m2, "a")
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m2.step(move st, xstate.Event.new("next"))
+    assert out2.state.context_get("n") == std.json.Value.from_i64(2)
+}
+
+test "machineFromJSON accepts XState serialized actions and guards" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "xstate-json",
+      "initial": "idle",
+      "context": { "count": 0 },
+      "delays": { "short": "50ms" },
+      "guards": {
+        "isIdle": { "when": { "type": "@xstate.stateIn", "params": { "stateId": "xstate-json.idle" } } },
+        "notIdle": { "when": { "type": "@xstate.not", "params": { "guard": "isIdle" } } }
+      },
+      "states": {
+        "idle": {
+          "on": {
+            "inc": {
+              "guard": "isIdle",
+              "actions": [
+                { "type": "@xstate.assign", "context": { "count": 1 } },
+                { "type": "@xstate.raise", "event": { "type": "raised" } },
+                { "type": "@xstate.emit", "event": { "type": "emitted" } }
+              ]
+            },
+            "raised": { "target": "done", "guard": "isIdle" }
+          },
+          "timeout": "short",
+          "onTimeout": { "target": "timedOut" }
+        },
+        "done": {
+          "on": { "back": { "target": "idle", "guard": "notIdle" } }
+        },
+        "timedOut": {}
+      }
+    }
+    """)?
+    let out = m.initial(.Null)
+    assert out.state.matches(m, "idle")
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("inc"))
+    assert out2.state.matches(m, "done")
+    assert out2.state.context_get("count") == std.json.Value.from_i64(1)
+    let has_emit: bool = false
+    for e in out2.effects {
+        if e is xstate.Effect.Emit { event } && event.kind == "emitted" { has_emit = true }
+    }
+    assert has_emit
+    let st2: xstate.MachineState = out2.state.clone()
+    let out3 = m.step(move st2, xstate.Event.new("back"))
+    assert out3.state.matches(m, "idle")
+    let out4 = m.initial(.Null)
+    let st4: xstate.MachineState = out4.state.clone()
+    let out5 = m.step(move st4, xstate.timeout_event("xstate-json.idle"))
+    assert out5.state.matches(m, "timedOut")
+}
+
+test "machineFromJSON parses choice when" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "choice-json",
+      "initial": "routing",
+      "guards": {
+        "isVip": { "when": { "type": "@xstate.not", "params": { "guard": { "type": "@xstate.stateIn", "params": { "stateId": "choice-json.vip" } } } } }
+      },
+      "states": {
+        "routing": {
+          "type": "choice",
+          "choice": [
+            { "when": { "type": "isVip" }, "target": "vip" },
+            { "target": "standard" }
+          ]
+        },
+        "vip": {},
+        "standard": {}
+      }
+    }
+    """)?
+    let out = m.initial(.Null)
+    assert out.state.matches(m, "vip")
+}
+
+test "null always is ignored" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "null-always",
+      "initial": "a",
+      "states": {
+        "a": { "always": null }
+      }
+    }
+    """)?
+    let out = m.initial(.Null)
+    assert out.state.matches(m, "a")
+    assert out.state.status is .Active
+}
+
+
+test "machineFromJSON rejects invalid duration keys" {
+    let keys: Vec<str> = ["P1M", "P", "PT", "1M", "1H"]
+    for key in keys {
+        let rejected: bool = try {
+            let _m = xstate.machineFromJSON("{\"id\":\"d\",\"initial\":\"a\",\"states\":{\"a\":{\"after\":{\"${key}\":{\"target\":\"b\"}}},\"b\":{}}}")?
+            false
+        } catch {
+            xstate.MachineError.UnknownDelay { .. } => true
+            e => fail e
+        }
+        assert rejected
+    }
+}
+
+test "machineFromJSON accepts uppercase and ISO duration keys" {
+    let keys: Vec<str> = ["500MS", "2S", "PT1S", "P1W", "1m30s", "1.5s", ".5s"]
+    for key in keys {
+        let m: xstate.Machine = xstate.machineFromJSON("{\"id\":\"d\",\"initial\":\"a\",\"states\":{\"a\":{\"after\":{\"${key}\":{\"target\":\"b\"}}},\"b\":{}}}")?
+        let out = m.initial(.Null)
+        let st: xstate.MachineState = out.state.clone()
+        let out2 = m.step(move st, xstate.after_event_named("d.a", key))
+        assert out2.state.matches(m, "b")
+    }
+}
+
+test "choice branch actions are ignored" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "choice_actions",
+      "initial": "routing",
+      "context": { "n": 0 },
+      "states": {
+        "routing": {
+          "type": "choice",
+          "choice": [
+            { "target": "a", "actions": [ { "type": "@xstate.assign", "context": { "n": 5 } } ] }
+          ]
+        },
+        "a": {}
+      }
+    }
+    """)?
+    let out = m.initial(.Null)
+    assert out.state.matches(m, "a")
+    assert out.state.context_get("n") == std.json.Value.from_i64(0)
+}
+
+test "machineToJSON round-trips route, named guard params, and duration after" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "round_route",
+      "initial": "home",
+      "context": { "ready": true, "visits": 0 },
+      "guards": {
+        "canRoute": { "when": { "op": "eq", "args": [ { "path": "context.ready" }, { "path": "params.expected" } ] } }
+      },
+      "states": {
+        "home": { "id": "home", "route": {} },
+        "profile": {
+          "id": "profile",
+          "route": {
+            "guard": { "type": "canRoute", "params": { "expected": true } },
+            "context": { "object": { "visits": { "op": "add", "args": [ { "path": "context.visits" }, { "literal": 1 } ] } } }
+          },
+          "after": { "1s": { "target": "home" } }
+        }
+      }
+    }
+    """)?
+    let text: str = xstate.machineToJSON(m)
+    let m2: xstate.Machine = xstate.machineFromJSON(text)?
+    let out = m2.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m2.step(move st, xstate.Event.with_data("xstate.route", std.json.Value.parse("{\"to\":\"#profile\"}")?))
+    assert out2.state.matches(m2, "profile")
+    assert out2.state.context_get("visits") == std.json.Value.from_i64(1)
+    let st2: xstate.MachineState = out2.state.clone()
+    let out3 = m2.step(move st2, xstate.after_event_named("profile", "1s"))
+    assert out3.state.matches(m2, "home")
+}
+
+test "machineToJSON round-trips state onError" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "round_onerror",
+      "initial": "a",
+      "states": {
+        "a": { "onError": { "target": "failed" } },
+        "failed": {}
+      }
+    }
+    """)?
+    let text: str = xstate.machineToJSON(m)
+    let m2: xstate.Machine = xstate.machineFromJSON(text)?
+    let out = m2.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m2.step(move st, xstate.Event.with_data("xstate.error.execution", std.json.Value.parse("{\"error\":\"boom\"}")?))
+    assert out2.state.matches(m2, "failed")
+}
+
+
+test "machineToJSON round-trips rejecting branches" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "round_reject",
+      "initial": "a",
+      "states": {
+        "a": { "on": { "go": { "reject": [ { "type": "not.ready", "need": 2 } ] } } }
+      }
+    }
+    """)?
+    let text: str = xstate.machineToJSON(m)
+    let m2: xstate.Machine = xstate.machineFromJSON(text)?
+    let out = m2.initial(.Null)
+    let res = m2.check(out.state, xstate.Event.new("go"))
+    assert res.status is .Rejected
+    assert res.rejections.len() == 1
+    let g = res.rejections.get_cloned(0) ?? xstate.RejectionGroup { source: "", reasons: [] }
+    assert g.source == "round_reject.a"
+    assert xstate.json_equal(g.reasons.get_cloned(0) ?? .Null, std.json.Value.parse("{\"type\":\"not.ready\",\"need\":2}")?)
+}
+
+
+test "machineToJSON round-trips root timeout and invoke" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "root_round",
+      "initial": "a",
+      "timeout": 500,
+      "onTimeout": { "target": ".b" },
+      "invoke": { "id": "kid", "src": "child", "onDone": { "target": ".b" } },
+      "states": { "a": {}, "b": {} }
+    }
+    """)?
+    let text: str = xstate.machineToJSON(m)
+    let m2: xstate.Machine = xstate.machineFromJSON(text)?
+    let out = m2.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m2.step(move st, xstate.timeout_event("root_round"))
+    assert out2.state.matches(m2, "b")
+}
+
+test "machineToJSON round-trips timeout expressions" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "expr_timeout",
+      "initial": "a",
+      "context": { "slaMs": 250 },
+      "states": {
+        "a": { "timeout": { "path": "context.slaMs" }, "onTimeout": { "target": "b" } },
+        "b": {}
+      }
+    }
+    """)?
+    let text: str = xstate.machineToJSON(m)
+    let m2: xstate.Machine = xstate.machineFromJSON(text)?
+    let out = m2.initial(.Null)
+    assert effect_names(out.effects) == ["timerStart"]
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m2.step(move st, xstate.timeout_event("expr_timeout.a"))
+    assert out2.state.matches(m2, "b")
+}
+
+test "machineToJSON round-trips root choice" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "root_choice_round",
+      "type": "choice",
+      "context": { "flag": true },
+      "choice": [
+        { "guard": { "path": "context.flag" }, "target": ".a" },
+        { "target": ".b" }
+      ],
+      "states": { "a": {}, "b": {} }
+    }
+    """)?
+    let text: str = xstate.machineToJSON(m)
+    let m2: xstate.Machine = xstate.machineFromJSON(text)?
+    let out = m2.initial(.Null)
+    assert out.state.matches(m2, "a")
+}
+
+test "machineToJSON round-trips named delay expressions" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "delay_expr",
+      "initial": "a",
+      "context": { "ms": 250 },
+      "delays": { "d": { "path": "context.ms" } },
+      "states": {
+        "a": { "after": { "d": { "target": "b" } } },
+        "b": {}
+      }
+    }
+    """)?
+    let text: str = xstate.machineToJSON(m)
+    let m2: xstate.Machine = xstate.machineFromJSON(text)?
+    let out = m2.initial(.Null)
+    assert effect_names(out.effects) == ["timerStart"]
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m2.step(move st, xstate.after_event_named("delay_expr.a", "d"))
+    assert out2.state.matches(m2, "b")
+}

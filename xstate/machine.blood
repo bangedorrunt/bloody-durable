@@ -1,0 +1,907 @@
+/// Pure statechart engine: compile a `MachineConfig` into a state-node graph,
+/// then run `initial` / `step` as pure transitions that return data effects.
+namespace xstate
+
+/// Where a compiled transition came from.
+@derive(Eq, Copy, Show)
+pub enum TransitionKind {
+    Event,
+    Always,
+    After,
+    Timeout,
+    Done,
+    InvokeDone,
+    InvokeError,
+    InvokeTimeout,
+}
+
+/// A compiled transition.
+pub struct Transition {
+    pub kind: TransitionKind
+    pub event: str
+    pub targets: Vec<u64>
+    pub guard: Guard
+    pub actions: Vec<Action>
+    pub context: Option<Expr>
+    pub reenter: bool
+    pub matches: Option<std.json.Value>
+    pub forbidden: bool
+    pub delay_ms: u64
+    pub delay_name: str
+    pub description: str
+    pub reject: Vec<std.json.Value>
+}
+
+/// A compiled delayed transition plus the delay that arms its timer.
+pub struct AfterTransition {
+    pub delay_ms: u64
+    pub delay_expr: Option<Expr> = .None
+    pub delay_name: str
+    pub delay_key: str
+    pub transition: Transition
+}
+
+/// A compiled state deadline.
+pub struct TimeoutTransition {
+    pub delay_ms: u64
+    pub delay_expr: Option<Expr> = .None
+    pub transitions: Vec<Transition>
+}
+
+/// A compiled invoked child machine.
+pub struct Invoke {
+    pub id: str
+    pub src: str
+    pub input: Option<Expr>
+    pub on_done: Vec<Transition>
+    pub on_error: Vec<Transition>
+    pub timeout: Option<TimeoutTransition>
+}
+
+/// A compiled state node.
+pub struct StateNode {
+    pub id: str
+    pub key: str
+    pub parent: Option<u64>
+    pub children: Vec<u64>
+    pub kind: NodeKind
+    pub initial: Option<u64>
+    pub on: Vec<Transition>
+    pub always: Vec<Transition>
+    pub after: Vec<AfterTransition>
+    pub timeout: Option<TimeoutTransition>
+    pub entry: Vec<Action>
+    pub exit: Vec<Action>
+    pub invoke: Vec<Invoke>
+    pub has_on_error: bool
+    pub output: Option<Expr>
+    pub history_target: Vec<u64>
+    pub order: u64
+    pub depth: u64
+    pub subtree_end: u64
+}
+
+/// A compiled machine.
+pub struct Machine {
+    pub id: str
+    pub version: str
+    pub nodes: Vec<StateNode>
+    pub index: Map<str, u64>
+    pub context: std.json.Value
+    pub output: Option<Expr>
+    pub max_iterations: u64
+    pub guards: Vec<NamedGuard>
+    pub delays: Vec<NamedDelay>
+    pub config: MachineConfig
+}
+
+/// A machine snapshot: the active configuration, context, status, output, and history.
+pub struct MachineState {
+    pub active: Vec<u64>
+    pub context: std.json.Value
+    pub status: Status
+    pub output: std.json.Value
+    pub history: Map<str, Vec<u64>>
+    pub error: str
+}
+
+/// A transition that ran in a step, for tracing and tests.
+@derive(Eq, Show)
+pub struct Taken {
+    pub source: str
+    pub event: str
+    pub targets: Vec<str>
+}
+
+/// The result of `Machine.initial` or `Machine.step`.
+pub struct StepOutcome {
+    pub state: MachineState
+    pub effects: Vec<Effect>
+    pub handled: bool
+    pub taken: Vec<Taken>
+}
+
+/// A transition selected for a microstep.
+priv struct Selected {
+    source: u64
+    index: u64
+    is_always: bool
+    transition: Transition,
+}
+
+priv struct RejectionHit {
+    source: u64
+    index: u64
+    reasons: Vec<std.json.Value>,
+}
+
+priv struct SelectionResult {
+    selected: Vec<Selected>
+    rejections: Vec<RejectionHit>,
+}
+
+/// Mutable run context threaded through a macrostep.
+priv struct Run {
+    state: MachineState,
+    effects: Vec<Effect>,
+    internal: Vec<Event>,
+    taken: Vec<Taken>,
+    iterations: u64,
+    completed: bool,
+    recovering: bool,
+    context_touched: bool,
+}
+
+priv struct Skeleton {
+    id: str,
+    key: str,
+    parent: Option<u64>,
+    children: Vec<u64>,
+    kind: NodeKind,
+    initial: Option<u64>,
+    order: u64,
+    depth: u64,
+    subtree_end: u64,
+    cfg: StateNodeConfig,
+}
+
+priv struct Builder {
+    skeletons: Vec<Skeleton>,
+    index: Map<str, u64>,
+    guards: Vec<NamedGuard>,
+    delays: Vec<NamedDelay>,
+}
+
+pub fn MachineState.new(context: std.json.Value) -> MachineState {
+    MachineState {
+        active: [],
+        context: context.clone(),
+        status: .Active,
+        output: .Null,
+        history: Map.new<str, Vec<u64>>(),
+        error: "",
+    }
+}
+
+priv fn empty_node() -> StateNode {
+    StateNode {
+        id: "",
+        key: "",
+        parent: .None,
+        children: [],
+        kind: .Atomic,
+        initial: .None,
+        on: [],
+        always: [],
+        after: [],
+        timeout: .None,
+        entry: [],
+        exit: [],
+        invoke: [],
+        has_on_error: false,
+        output: .None,
+        history_target: [],
+        order: 0,
+        depth: 0,
+        subtree_end: 0,
+    }
+}
+
+priv fn empty_transition() -> Transition {
+    Transition {
+        kind: .Event,
+        event: "",
+        targets: [],
+        guard: .Always,
+        actions: [],
+        context: .None,
+        reenter: false,
+        matches: .None,
+        forbidden: false,
+        delay_ms: 0,
+        delay_name: "",
+        description: "",
+        reject: [],
+    }
+}
+
+priv fn node(m: Machine, idx: u64) -> StateNode {
+    m.nodes.get_cloned(idx) ?? empty_node()
+}
+
+priv fn skeleton(b: Builder, idx: u64) -> Skeleton {
+    b.skeletons.get_cloned(idx) ?? Skeleton {
+        id: "",
+        key: "",
+        parent: .None,
+        children: [],
+        kind: .Atomic,
+        initial: .None,
+        order: 0,
+        depth: 0,
+        subtree_end: 0,
+        cfg: StateNodeConfig {},
+    }
+}
+
+priv fn validate_guard(b: Builder, g: Guard) fails { MachineError } {
+    match g {
+        Guard.Named { name, .. } => {
+            let found: bool = false
+            for ng in b.guards {
+                if ng.name == name {
+                    found = true
+                    break
+                }
+            }
+            if !found { fail MachineError.UnknownGuard { name: name.clone() } }
+        },
+        Guard.Not { inner } => validate_guard(b, inner.get())?,
+        Guard.And { guards } => {
+            for x in guards { validate_guard(b, x)? }
+        },
+        Guard.Or { guards } => {
+            for x in guards { validate_guard(b, x)? }
+        },
+        _ => (),
+    }
+}
+
+/// Compiles a machine config, resolving every target, guard, and delay.
+pub fn compile(config: MachineConfig) -> Machine fails { MachineError } {
+    let b = Builder {
+        skeletons: [],
+        index: Map.new<str, u64>(),
+        guards: config.guards.clone(),
+        delays: config.delays.clone(),
+    }
+    for ng in config.guards {
+        validate_guard(b, ng.guard)?
+    }
+    let root_kind: NodeKind = if config.kind is .Atomic && config.states.len() > 0 { .Compound } else { config.kind }
+    let root_cfg = StateNodeConfig {
+        key: "",
+        id: config.id.clone(),
+        kind: root_kind,
+        initial: config.initial.clone(),
+        states: config.states.clone(),
+        choice: config.choice.clone(),
+        on: config.on.clone(),
+        always: config.always.clone(),
+        after: config.after.clone(),
+        on_error: config.on_error.clone(),
+        timeout: config.timeout.clone(),
+        invoke: config.invoke.clone(),
+        entry: config.entry.clone(),
+        exit: config.exit.clone(),
+        output: config.output.clone(),
+    }
+    let _ = compile_node(mut b, root_cfg, "", .None, config.id, 0u64)?
+    compute_subtree_ends(mut b)
+    let nodes: Vec<StateNode> = []
+    for i in 0..b.skeletons.len() {
+        let sk: Skeleton = skeleton(b, i)
+        let n: StateNode = compile_node_transitions(b, sk)?
+        nodes.push(n)
+    }
+    Machine {
+        id: config.id.clone(),
+        version: config.version.clone(),
+        nodes,
+        index: b.index,
+        context: config.context.clone(),
+        output: config.output.clone(),
+        max_iterations: config.max_iterations,
+        guards: config.guards.clone(),
+        delays: config.delays.clone(),
+        config: config.clone(),
+    }
+}
+
+priv fn compile_node(
+    mut b: Builder,
+    cfg: StateNodeConfig,
+    key: str,
+    parent: Option<u64>,
+    machine_id: str,
+    depth: u64,
+) -> u64 fails { MachineError } {
+    let id: str = if cfg.id != "" {
+        cfg.id.clone()
+    } else if parent is .None {
+        if machine_id != "" { machine_id.clone() } else { "root" }
+    } else if parent is .Some(p) && p == 0u64 {
+        if machine_id != "" {
+            let s: str = machine_id.clone()
+            s.push(".")
+            s.push(key)
+            s
+        } else {
+            key.clone()
+        }
+    } else {
+        let p: u64 = parent ?? 0u64
+        let pid: str = skeleton(b, p).id
+        let s: str = pid.clone()
+        s.push(".")
+        s.push(key)
+        s
+    }
+    if b.index.contains_str(id) {
+        fail MachineError.DuplicateId { id }
+    }
+    let kind: NodeKind = if cfg.kind is .Atomic && cfg.states.len() > 0 { .Compound } else { cfg.kind }
+    let idx: u64 = b.skeletons.len()
+    b.index.insert(id.clone(), idx)
+    b.skeletons.push(Skeleton {
+        id: id.clone(),
+        key: key.clone(),
+        parent,
+        children: [],
+        kind,
+        initial: .None,
+        order: idx,
+        depth,
+        subtree_end: idx,
+        cfg: cfg.clone(),
+    })
+    let child_cfgs: Vec<StateNodeConfig> = cfg.states.clone()
+    for ci in 0..child_cfgs.len() {
+        let child: StateNodeConfig = child_cfgs.get_cloned(ci) ?? StateNodeConfig {}
+        let ck: str = if child.key != "" {
+            child.key.clone()
+        } else if child.id != "" {
+            child.id.clone()
+        } else {
+            let s: str = "state"
+            s.push_u64(ci)
+            s
+        }
+        let cidx: u64 = compile_node(mut b, child, ck, .Some(idx), machine_id, depth + 1u64)?
+        let slot = b.skeletons.items.slice_mut(idx, idx + 1u64)
+        slot[0].children.push(cidx)
+    }
+    if kind is .Compound {
+        if cfg.initial == "" {
+            fail MachineError.MissingInitial { state: id }
+        }
+        if resolve_path(b, idx, cfg.initial) is .Some(child) {
+            let slot = b.skeletons.items.slice_mut(idx, idx + 1u64)
+            slot[0].initial = .Some(child)
+        } else {
+            fail MachineError.UnknownTarget { from: id, target: cfg.initial.clone() }
+        }
+    }
+    idx
+}
+
+priv fn compute_subtree_ends(mut b: Builder) {
+    let n: u64 = b.skeletons.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let sk: Skeleton = skeleton(b, i)
+        let end: u64 = i
+        for c in sk.children {
+            let ce: u64 = skeleton(b, c).subtree_end
+            if ce > end { end = ce }
+        }
+        let slot = b.skeletons.items.slice_mut(i, i + 1u64)
+        slot[0].subtree_end = end
+    }
+}
+
+priv fn resolve_path(b: Builder, from: u64, path: str) -> Option<u64> {
+    if path == "" { return .Some(from) }
+    let parts: Vec<str> = path.split(".")
+    let cur: u64 = from
+    for part in parts {
+        if part == "" { continue }
+        let sk: Skeleton = skeleton(b, cur)
+        let found: Option<u64> = .None
+        for c in sk.children {
+            if skeleton(b, c).key == part {
+                found = .Some(c)
+                break
+            }
+        }
+        if found is .Some(next) { cur = next } else { return .None }
+    }
+    .Some(cur)
+}
+
+priv fn resolve_target(b: Builder, sk: Skeleton, target: str) -> Option<u64> {
+    let t: str = target.trim()
+    if t == "" { return .None }
+    if t.starts_with("#") {
+        return b.index.lookup_str(t[1..t.len()])
+    }
+    if sk.parent is .None {
+        if !t.starts_with(".") { return .None }
+        let path: str = t[1..t.len()].clone()
+        return resolve_path(b, 0u64, path)
+    }
+    let parent: u64 = sk.parent ?? 0u64
+    if t.starts_with(".") {
+        let path: str = sk.key.clone()
+        path.push(t)
+        return resolve_path(b, parent, path)
+    }
+    resolve_path(b, parent, t)
+}
+
+priv fn is_descendant_sk(b: Builder, child: u64, ancestor: u64) -> bool {
+    let cur: Option<u64> = .Some(child)
+    loop {
+        if cur is .Some(c) {
+            if c == ancestor { return true }
+            cur = skeleton(b, c).parent
+        } else {
+            return false
+        }
+    }
+}
+
+priv fn lca_sk(b: Builder, a: u64, c: u64) -> Option<u64> {
+    let cur: Option<u64> = .Some(a)
+    loop {
+        if cur is .Some(x) {
+            if is_descendant_sk(b, c, x) { return .Some(x) }
+            cur = skeleton(b, x).parent
+        } else {
+            return .None
+        }
+    }
+}
+
+priv fn validate_target_set(b: Builder, targets: Vec<u64>) fails { MachineError } {
+    if targets.len() < 2 { return }
+    for i in 0..targets.len() {
+        for j in i + 1u64..targets.len() {
+            let left: u64 = targets.get_cloned(i) ?? 0u64
+            let right: u64 = targets.get_cloned(j) ?? 0u64
+            if left == right || is_descendant_sk(b, left, right) || is_descendant_sk(b, right, left) {
+                fail MachineError.InvalidConfig { detail: "target set is not a legal configuration" }
+            }
+            if lca_sk(b, left, right) is .Some(l) {
+                if !(skeleton(b, l).kind is .Parallel) {
+                    fail MachineError.InvalidConfig { detail: "target set is not a legal configuration" }
+                }
+            } else {
+                fail MachineError.InvalidConfig { detail: "target set is not a legal configuration" }
+            }
+        }
+    }
+}
+
+priv fn resolve_targets(b: Builder, sk: Skeleton, target: str) -> Vec<u64> fails { MachineError } {
+    let out: Vec<u64> = []
+    if target.trim() == "" { return out }
+    let parts: Vec<str> = target.split(",")
+    for part in parts {
+        let t: str = part.trim()
+        if t == "" { continue }
+        if resolve_target(b, sk, t) is .Some(idx) {
+            if !out.contains(idx) { out.push(idx) }
+        } else {
+            fail MachineError.UnknownTarget { from: sk.id.clone(), target: t }
+        }
+    }
+    validate_target_set(b, out)?
+    out
+}
+
+priv fn named_delay_expr(b: Builder, name: str) -> Option<Expr> {
+    for d in b.delays {
+        if d.name == name { return d.delay_expr.clone() }
+    }
+    .None
+}
+
+priv fn resolve_delay(b: Builder, delay_ms: u64, delay_name: str) -> u64 fails { MachineError } {
+    if delay_name != "" {
+        for d in b.delays {
+            if d.name == delay_name { return d.delay_ms }
+        }
+        fail MachineError.UnknownDelay { name: delay_name.clone() }
+    }
+    delay_ms
+}
+
+priv fn merge_matches(a: Option<std.json.Value>, b: std.json.Value) -> std.json.Value {
+    if a is .Some(av) {
+        if av is .Object { .. } && b is .Object { .. } {
+            return merge_context(av, b)
+        }
+    }
+    b.clone()
+}
+
+priv fn compile_node_transitions(b: Builder, sk: Skeleton) -> StateNode fails { MachineError } {
+    let on: Vec<Transition> = []
+    let cfg_always: Vec<Transition> = []
+    let choice_always: Vec<Transition> = []
+    let after_out: Vec<AfterTransition> = []
+    let timeout_out: Option<TimeoutTransition> = .None
+    let invoke_out: Vec<Invoke> = []
+
+    for tc in sk.cfg.on {
+        if tc.event == "xstate.error.*" && sk.cfg.on_error.len() > 0 { continue }
+        let t: Transition = compile_transition(b, sk, tc, .Event, tc.event, .None)?
+        on.push(t)
+    }
+    for tc in sk.cfg.on_error {
+        let t: Transition = compile_transition(b, sk, tc, .Event, "xstate.error.*", .None)?
+        on.push(t)
+    }
+    for tc in sk.cfg.always {
+        let t: Transition = compile_transition(b, sk, tc, .Always, "", .None)?
+        cfg_always.push(t)
+    }
+    for ac in sk.cfg.after {
+        let named_expr: Option<Expr> = if ac.delay_name != "" { named_delay_expr(b, ac.delay_name) } else { .None }
+        let delay_expr: Option<Expr> = if named_expr is .Some(_) { named_expr } else { .None }
+        let delay: u64 = if delay_expr is .Some(_) { 0 } else { resolve_delay(b, ac.delay_ms, ac.delay_name)? }
+        let tc: TransitionConfig = ac.transition.clone()
+        let dkey: str = if ac.delay_key != "" {
+            ac.delay_key.clone()
+        } else if ac.delay_name != "" {
+            ac.delay_name.clone()
+        } else {
+            ""
+        }
+        let pattern: std.json.Value = if dkey != "" {
+            after_event_data_named(sk.id, dkey)
+        } else {
+            after_event_data(sk.id, delay)
+        }
+        let t: Transition = compile_transition(b, sk, tc, .After, "xstate.after", .Some(pattern))?
+        on.push(t.clone())
+        after_out.push(AfterTransition { delay_ms: delay, delay_expr: delay_expr.clone(), delay_name: ac.delay_name.clone(), delay_key: dkey, transition: t })
+    }
+    if sk.cfg.timeout is .Some(to) {
+        if to.transitions.len() == 0 {
+            fail MachineError.InvalidConfig { detail: "timeout requires onTimeout" }
+        }
+        let named_expr: Option<Expr> = if to.delay_name != "" { named_delay_expr(b, to.delay_name) } else { .None }
+        let delay_expr: Option<Expr> = if to.delay_expr is .Some(_) { to.delay_expr.clone() } else { named_expr }
+        let delay: u64 = if delay_expr is .Some(_) { 0 } else { resolve_delay(b, to.delay_ms, to.delay_name)? }
+        let pattern: std.json.Value = timeout_event_data(sk.id)
+        let ts: Vec<Transition> = []
+        for tc in to.transitions {
+            let t: Transition = compile_transition(b, sk, tc, .Timeout, "xstate.timeout.state", .Some(pattern.clone()))?
+            on.push(t.clone())
+            ts.push(t)
+        }
+        timeout_out = .Some(TimeoutTransition { delay_ms: delay, delay_expr: delay_expr.clone(), transitions: ts })
+    }
+    for tc in sk.cfg.on_done {
+        let pattern: std.json.Value = done_state_match(sk.id)
+        let t: Transition = compile_transition(b, sk, tc, .Done, "xstate.done.state", .Some(pattern))?
+        on.push(t)
+    }
+    let inv_cfgs: Vec<InvokeConfig> = sk.cfg.invoke.clone()
+    for ii in 0..inv_cfgs.len() {
+        let ic: InvokeConfig = inv_cfgs.get_cloned(ii) ?? InvokeConfig {}
+        let inv_id: str = if ic.id != "" {
+            ic.id.clone()
+        } else {
+            let s: str = sk.id.clone()
+            s.push(":")
+            s.push_u64(ii)
+            s
+        }
+        let on_done: Vec<Transition> = []
+        for tc in ic.on_done {
+            let pattern: std.json.Value = done_actor_match(inv_id)
+            let t: Transition = compile_transition(b, sk, tc, .InvokeDone, "xstate.done.actor", .Some(pattern))?
+            on.push(t.clone())
+            on_done.push(t)
+        }
+        let on_error: Vec<Transition> = []
+        for tc in ic.on_error {
+            let pattern: std.json.Value = error_actor_match(inv_id)
+            let t: Transition = compile_transition(b, sk, tc, .InvokeError, "xstate.error.actor", .Some(pattern))?
+            on.push(t.clone())
+            on_error.push(t)
+        }
+        let timeout_out: Option<TimeoutTransition> = .None
+        if ic.timeout is .Some(to) {
+            if to.delay_name != "" {
+                fail MachineError.InvalidConfig { detail: "invoke timeout must be a duration" }
+            }
+            if to.transitions.len() == 0 {
+                fail MachineError.InvalidConfig { detail: "invoke timeout requires onTimeout" }
+            }
+            let pattern: std.json.Value = done_actor_match(inv_id)
+            let ts: Vec<Transition> = []
+            for tc in to.transitions {
+                let t: Transition = compile_transition(b, sk, tc, .InvokeTimeout, "xstate.timeout.actor", .Some(pattern.clone()))?
+                on.push(t.clone())
+                ts.push(t)
+            }
+            timeout_out = .Some(TimeoutTransition { delay_ms: to.delay_ms, delay_expr: to.delay_expr.clone(), transitions: ts })
+        }
+        invoke_out.push(Invoke { id: inv_id, src: ic.src.clone(), input: ic.input.clone(), on_done, on_error, timeout: timeout_out })
+    }
+    if sk.kind is .Choice {
+        if sk.cfg.choice.len() == 0 {
+            fail MachineError.InvalidChoice { state: sk.id.clone() }
+        }
+        for br in sk.cfg.choice {
+            if br.target.trim() == "" {
+                fail MachineError.InvalidChoice { state: sk.id.clone() }
+            }
+            validate_guard(b, br.guard)?
+            let targets: Vec<u64> = resolve_targets(b, sk, br.target)?
+            choice_always.push(Transition {
+                kind: .Always,
+                event: "",
+                targets,
+                guard: br.guard.clone(),
+                actions: [],
+                context: br.context.clone(),
+                reenter: br.reenter,
+                matches: .None,
+                forbidden: false,
+                delay_ms: 0,
+                delay_name: "",
+                description: "",
+                reject: [],
+            })
+        }
+    }
+    if sk.kind != .Choice && sk.cfg.choice.len() > 0 {
+        fail MachineError.InvalidConfig { detail: "choice branches require a choice state" }
+    }
+    let always: Vec<Transition> = []
+    for t in choice_always {
+        always.push(t.clone())
+    }
+    for t in cfg_always {
+        always.push(t.clone())
+    }
+    if sk.parent is .None {
+        let route_transitions: Vec<Transition> = []
+        for ri in 1..b.skeletons.len() {
+            let rs: Skeleton = skeleton(b, ri)
+            if rs.cfg.id == "" { continue }
+            if rs.cfg.route is .Some(rc) {
+                let target: str = "#"
+                target.push(rs.cfg.id)
+                let pat = std.json.object()
+                pat.push("to", .Str { value: target.clone() })
+                let tc: TransitionConfig = TransitionConfig {
+                    event: "xstate.route",
+                    target,
+                    guard: rc.guard.clone(),
+                    context: rc.context.clone(),
+                    reenter: rc.reenter,
+                    matches: .Some(pat.finish()),
+                    description: rc.description.clone(),
+                }
+                let rt: Transition = compile_transition(b, sk, tc, .Event, "xstate.route", .None)?
+                route_transitions.push(rt)
+            }
+        }
+        if route_transitions.len() > 0 {
+            let kept: Vec<Transition> = []
+            for t in on {
+                if t.event != "xstate.route" { kept.push(t.clone()) }
+            }
+            on = kept
+            for rt in route_transitions { on.push(rt.clone()) }
+        }
+    }
+    let history_target: Vec<u64> = []
+    if sk.kind is .HistoryShallow || sk.kind is .HistoryDeep {
+        if sk.cfg.history_target.trim() == "" {
+            fail MachineError.MissingHistoryTarget { state: sk.id.clone() }
+        }
+        let parts: Vec<str> = sk.cfg.history_target.split(",")
+        for part in parts {
+            let t: str = part.trim()
+            if t == "" { continue }
+            if resolve_target(b, sk, t) is .Some(idx) {
+                if !history_target.contains(idx) { history_target.push(idx) }
+            } else {
+                fail MachineError.UnknownTarget { from: sk.id.clone(), target: t }
+            }
+        }
+        validate_target_set(b, history_target)?
+    }
+    StateNode {
+        id: sk.id.clone(),
+        key: sk.key.clone(),
+        parent: sk.parent,
+        children: sk.children.clone(),
+        kind: sk.kind,
+        initial: sk.initial,
+        on,
+        always,
+        after: after_out,
+        timeout: timeout_out,
+        entry: sk.cfg.entry.clone(),
+        exit: sk.cfg.exit.clone(),
+        invoke: invoke_out,
+        has_on_error: sk.cfg.on_error.len() > 0,
+        output: sk.cfg.output.clone(),
+        history_target,
+        order: sk.order,
+        depth: sk.depth,
+        subtree_end: sk.subtree_end,
+    }
+}
+
+priv fn compile_transition(
+    b: Builder,
+    sk: Skeleton,
+    tc: TransitionConfig,
+    kind: TransitionKind,
+    event: str,
+    extra_matches: Option<std.json.Value>,
+) -> Transition fails { MachineError } {
+    validate_guard(b, tc.guard)?
+    if tc.reject.len() > 0 && (tc.target != "" || tc.context is .Some(_) || tc.actions.len() > 0 || tc.reenter) {
+        fail MachineError.InvalidConfig { detail: "rejecting transition cannot declare target, context, actions, or reenter" }
+    }
+    let targets: Vec<u64> = resolve_targets(b, sk, tc.target)?
+    let matches: Option<std.json.Value> = if extra_matches is .Some(m) {
+        .Some(merge_matches(tc.matches, m))
+    } else {
+        tc.matches.clone()
+    }
+    Transition {
+        kind,
+        event: event.clone(),
+        targets,
+        guard: tc.guard.clone(),
+        actions: tc.actions.clone(),
+        context: tc.context.clone(),
+        reenter: tc.reenter,
+        matches,
+        forbidden: tc.forbidden,
+        delay_ms: tc.delay_ms,
+        delay_name: tc.delay_name.clone(),
+        description: tc.description.clone(),
+        reject: tc.reject.clone(),
+    }
+}
+
+/// Builds the `xstate.after` event payload for a state and numeric delay.
+pub fn after_event_data(state_id: str, delay_ms: u64) -> std.json.Value {
+    let o = std.json.object()
+    o.push("stateId", .Str { value: state_id.clone() })
+    o.push("delay", std.json.Value.from_u64(delay_ms))
+    o.finish()
+}
+
+/// Builds the `xstate.after` event payload for a state and named delay.
+pub fn after_event_data_named(state_id: str, delay_name: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("stateId", .Str { value: state_id.clone() })
+    o.push("delay", .Str { value: delay_name.clone() })
+    o.finish()
+}
+
+/// Builds the `xstate.timeout.state` event payload for a state.
+pub fn timeout_event_data(state_id: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("stateId", .Str { value: state_id.clone() })
+    o.finish()
+}
+
+/// Builds the `xstate.done.state` event payload for a completed state.
+pub fn done_state_data(state_id: str, output: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("stateId", .Str { value: state_id.clone() })
+    o.push("output", output)
+    o.finish()
+}
+
+/// Builds the `onDone` match pattern for a completed state.
+pub fn done_state_match(state_id: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("stateId", .Str { value: state_id.clone() })
+    o.finish()
+}
+
+/// Builds the `onDone` match pattern for a completed child actor.
+pub fn done_actor_match(actor_id: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("actorId", .Str { value: actor_id.clone() })
+    o.finish()
+}
+
+/// Builds the `xstate.error.execution` event payload.
+pub fn execution_error_data(message: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("error", .Str { value: message.clone() })
+    o.finish()
+}
+
+/// Builds the `onError` match pattern for a failed child actor.
+pub fn error_actor_match(actor_id: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("actorId", .Str { value: actor_id.clone() })
+    o.finish()
+}
+
+/// Builds the `xstate.done.actor` event payload for a completed child actor.
+pub fn done_actor_data(actor_id: str, output: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("actorId", .Str { value: actor_id.clone() })
+    o.push("output", output)
+    o.finish()
+}
+
+/// Builds the `xstate.error.actor` event payload for a failed child actor.
+pub fn error_actor_data(actor_id: str, error: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("actorId", .Str { value: actor_id.clone() })
+    o.push("error", error)
+    o.finish()
+}
+
+/// The timer id for an `after` transition with a numeric delay.
+pub fn after_timer_id(state_id: str, delay_ms: u64) -> str {
+    let s: str = "xstate.after."
+    s.push(state_id)
+    s.push("#")
+    s.push_u64(delay_ms)
+    s
+}
+
+/// The timer id for an `after` transition, including a named delay key.
+pub fn after_timer_id_for(state_id: str, delay_ms: u64, delay_name: str) -> str {
+    if delay_name != "" {
+        let s: str = "xstate.after."
+        s.push(state_id)
+        s.push("#")
+        s.push(delay_name)
+        s
+    } else {
+        after_timer_id(state_id, delay_ms)
+    }
+}
+
+/// The timer id for a state `timeout`.
+pub fn timeout_timer_id(state_id: str) -> str {
+    let s: str = "xstate.timeout."
+    s.push(state_id)
+    s
+}
+
+/// Builds the `xstate.timeout.actor` event payload for an invocation timeout.
+pub fn invoke_timeout_event_data(actor_id: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("actorId", .Str { value: actor_id.clone() })
+    o.finish()
+}
+
+/// The timer id for an invocation timeout.
+pub fn invoke_timeout_timer_id(actor_id: str) -> str {
+    let s: str = "xstate.timeout.actor."
+    s.push(actor_id)
+    s
+}

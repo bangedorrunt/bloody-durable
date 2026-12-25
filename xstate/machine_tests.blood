@@ -1,0 +1,130 @@
+namespace xstate.tests
+
+priv fn player_machine() -> xstate.Machine fails { xstate.MachineError } {
+    xstate.compile(xstate.MachineConfig {
+        id: "player",
+        initial: "stopped",
+        states: [
+            xstate.StateNodeConfig {
+                key: "stopped",
+                on: [xstate.TransitionConfig { event: "play", target: "playing" }],
+            },
+            xstate.StateNodeConfig {
+                key: "playing",
+                on: [
+                    xstate.TransitionConfig { event: "pause", target: "paused" },
+                    xstate.TransitionConfig { event: "stop", target: "stopped" },
+                ],
+            },
+            xstate.StateNodeConfig {
+                key: "paused",
+                on: [
+                    xstate.TransitionConfig { event: "play", target: "playing" },
+                    xstate.TransitionConfig { event: "stop", target: "stopped" },
+                ],
+            },
+        ],
+    })?
+}
+
+test "player starts stopped and follows transitions" {
+    let m: xstate.Machine = player_machine()?
+    let out = m.initial(.Null)
+    assert out.state.matches(m, "stopped")
+    assert out.state.value(m) == .Str { value: "stopped" }
+    let st = out.state
+    let out2 = m.step(move st, xstate.Event.new("play"))
+    assert out2.handled
+    assert out2.state.matches(m, "playing")
+    let st2 = out2.state
+    let out3 = m.step(move st2, xstate.Event.new("pause"))
+    assert out3.state.matches(m, "paused")
+    let st3 = out3.state
+    let out4 = m.step(move st3, xstate.Event.new("stop"))
+    assert out4.state.matches(m, "stopped")
+}
+
+test "unhandled event leaves state unchanged" {
+    let m: xstate.Machine = player_machine()?
+    let out = m.initial(.Null)
+    let st = out.state
+    let out2 = m.step(move st, xstate.Event.new("pause"))
+    assert !out2.handled
+    assert out2.state.matches(m, "stopped")
+    assert out2.effects.len() == 0
+}
+
+test "unknown named guards are rejected at compile time" {
+    let rejected: bool = try {
+        let _m = xstate.compile(xstate.MachineConfig {
+            id: "unknown_guard",
+            initial: "a",
+            states: [
+                xstate.StateNodeConfig {
+                    key: "a",
+                    on: [xstate.TransitionConfig {
+                        event: "go",
+                        target: "a",
+                        guard: xstate.Guard.Named { name: "missing", params: .None },
+                    }],
+                },
+            ],
+        })?
+        false
+    } catch {
+        xstate.MachineError.UnknownGuard { .. } => true
+        e => fail e
+    }
+    assert rejected
+}
+
+test "illegal multi-target transition sets are rejected" {
+    let rejected: bool = try {
+        let _m = xstate.compile(xstate.MachineConfig {
+            id: "bad_targets",
+            kind: .Parallel,
+            states: [
+                xstate.StateNodeConfig {
+                    key: "r1",
+                    kind: .Compound,
+                    initial: "a",
+                    states: [
+                        xstate.StateNodeConfig { key: "a" },
+                        xstate.StateNodeConfig { key: "b" },
+                    ],
+                },
+                xstate.StateNodeConfig {
+                    key: "r2",
+                    kind: .Compound,
+                    initial: "a",
+                    states: [xstate.StateNodeConfig { key: "a" }],
+                },
+            ],
+            on: [xstate.TransitionConfig { event: "go", target: ".r1.a,.r1.b" }],
+        })?
+        false
+    } catch {
+        xstate.MachineError.InvalidConfig { .. } => true
+        e => fail e
+    }
+    assert rejected
+}
+
+test "root transitions require a dotted or id target" {
+    let rejected: bool = try {
+        let _m = xstate.compile(xstate.MachineConfig {
+            id: "root_target",
+            initial: "a",
+            states: [
+                xstate.StateNodeConfig { key: "a" },
+                xstate.StateNodeConfig { key: "b" },
+            ],
+            on: [xstate.TransitionConfig { event: "go", target: "b" }],
+        })?
+        false
+    } catch {
+        xstate.MachineError.UnknownTarget { .. } => true
+        e => fail e
+    }
+    assert rejected
+}

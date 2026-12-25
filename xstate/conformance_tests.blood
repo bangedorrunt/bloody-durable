@@ -1,0 +1,3366 @@
+namespace xstate.tests
+
+test "conformance: player" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "player", "initial": "stopped", "states": {"stopped": {"on": {"play": {"target": "playing"}}}, "playing": {"on": {"pause": {"target": "paused"}, "stop": {"target": "stopped"}}}, "paused": {"on": {"play": {"target": "playing"}, "stop": {"target": "stopped"}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("play"))
+    sys.send(root, xstate.Event.new("pause"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"paused"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: hierarchy_actions" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "hier", "initial": "a", "states": {"a": {"type": "compound", "initial": "a1", "entry": [{"type": "exec", "name": "enter_a"}], "exit": [{"type": "exec", "name": "exit_a"}], "states": {"a1": {"entry": [{"type": "exec", "name": "enter_a1"}], "exit": [{"type": "exec", "name": "exit_a1"}], "on": {"next": {"target": "a2"}}}, "a2": {"entry": [{"type": "exec", "name": "enter_a2"}], "exit": [{"type": "exec", "name": "exit_a2"}], "on": {"leave": {"target": "#hier.b"}}}}}, "b": {"entry": [{"type": "exec", "name": "enter_b"}]}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("next"))
+    sys.send(root, xstate.Event.new("leave"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["enter_a", "enter_a1", "exit_a1", "enter_a2", "exit_a2", "exit_a", "enter_b"]
+}
+
+test "conformance: parallel_broadcast" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "par", "initial": "active", "states": {"active": {"type": "parallel", "states": {"playback": {"type": "compound", "initial": "stopped", "states": {"stopped": {"on": {"play": {"target": "playing"}}}, "playing": {"on": {"stop": {"target": "stopped"}}}}}, "volume": {"type": "compound", "initial": "audible", "states": {"audible": {"on": {"mute": {"target": "muted"}}}, "muted": {"on": {"unmute": {"target": "audible"}}}}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("play"))
+    sys.send(root, xstate.Event.new("mute"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"active": {"playback": "playing", "volume": "muted"}}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: history_shallow" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "hist", "initial": "offline", "states": {"offline": {"on": {"reconnect": {"target": "player.hist"}}}, "player": {"type": "compound", "initial": "stopped", "on": {"disconnect": {"target": "offline"}}, "states": {"stopped": {"on": {"play": {"target": "playing"}}}, "playing": {"on": {"stop": {"target": "stopped"}}}, "hist": {"type": "history", "target": "stopped"}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("reconnect"))
+    sys.send(root, xstate.Event.new("play"))
+    sys.send(root, xstate.Event.new("disconnect"))
+    sys.send(root, xstate.Event.new("reconnect"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"player": "playing"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: history_deep" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "deep", "initial": "form", "states": {"form": {"type": "compound", "initial": "details", "on": {"leave": {"target": "away"}}, "states": {"details": {"type": "compound", "initial": "name", "states": {"name": {"on": {"next": {"target": "address"}}}, "address": {}}}, "payment": {}, "hist": {"type": "history", "history": "deep", "target": "details"}}}, "away": {"on": {"back": {"target": "form.hist"}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("next"))
+    sys.send(root, xstate.Event.new("leave"))
+    sys.send(root, xstate.Event.new("back"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"form": {"details": "address"}}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: final_ondone_output" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "upload", "initial": "uploading", "states": {"uploading": {"type": "compound", "initial": "sending", "onDone": {"target": "uploaded", "actions": [{"type": "assign", "path": "result", "value": {"path": "event.output"}}]}, "states": {"sending": {"on": {"finish": {"target": "sent"}}}, "sent": {"type": "final", "output": {"literal": "ok"}}}}, "uploaded": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("finish"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"uploaded"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"result": "ok"}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: always_raise" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "always", "initial": "a", "states": {"a": {"on": {"go": {"target": "b", "actions": [{"type": "raise", "event": "tick"}]}}}, "b": {"on": {"tick": {"target": "d"}}}, "d": {"always": {"target": "e"}}, "e": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"e"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_timer" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "timer", "initial": "waiting", "states": {"waiting": {"after": {"500": {"target": "timedOut"}}}, "timedOut": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(500)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"timedOut"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: timeout_timer" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "deadline", "initial": "waiting", "states": {"waiting": {"timeout": 1000, "onTimeout": {"target": "escalated"}}, "escalated": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(1000)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"escalated"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: guards_named" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "guards", "initial": "idle", "context": {"score": 85}, "guards": {"a": {"op": "ge", "args": [{"path": "context.score"}, {"literal": 90}]}, "b": {"op": "ge", "args": [{"path": "context.score"}, {"literal": 80}]}}, "states": {"idle": {"on": {"evaluate": [{"target": "gradeA", "guard": "a", "actions": [{"type": "exec", "name": "reward_a"}]}, {"target": "gradeB", "guard": "b", "actions": [{"type": "exec", "name": "reward_b"}]}, {"target": "fail", "actions": [{"type": "exec", "name": "reward_fail"}]}]}}, "gradeA": {}, "gradeB": {}, "fail": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("evaluate"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"gradeB"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"score": 85}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["reward_b"]
+}
+
+test "conformance: assign_context" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "counter", "initial": "idle", "context": {"count": 0}, "states": {"idle": {"on": {"inc": {"actions": [{"type": "assign", "path": "count", "value": {"op": "add", "args": [{"path": "context.count"}, {"literal": 1}]}}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("inc"))
+    sys.send(root, xstate.Event.new("inc"))
+    sys.send(root, xstate.Event.new("inc"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"idle"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"count": 3}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: choice" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "choice", "initial": "routing", "context": {"vip": true}, "states": {"routing": {"type": "choice", "choice": [{"guard": {"path": "context.vip"}, "target": "vipFlow"}, {"target": "standardFlow"}]}, "vipFlow": {}, "standardFlow": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"vipFlow"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"vip": true}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: forbidden_event" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "forbid", "initial": "a", "states": {"a": {"type": "compound", "initial": "a1", "on": {"cancel": {"target": "cancelled"}}, "states": {"a1": {"on": {"cancel": null}}}}, "cancelled": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("cancel"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"a": "a1"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: wildcard" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "wild", "initial": "a", "states": {"a": {"on": {"foo": {"target": "b"}, "*": {"target": "c"}}}, "b": {}, "c": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("bar"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"c"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: matches_payload" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "match", "initial": "a", "states": {"a": {"on": {"job.done": {"matches": {"actorId": "job"}, "target": "done"}}}, "done": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("job.done", std.json.Value.parse("""
+{"actorId": "other"}
+""")?))
+    sys.send(root, xstate.Event.with_data("job.done", std.json.Value.parse("""
+{"actorId": "job"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"done"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reenter" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "reenter", "initial": "a", "states": {"a": {"entry": [{"type": "exec", "name": "enter_a"}], "exit": [{"type": "exec", "name": "exit_a"}], "on": {"restart": {"target": "a", "reenter": true}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("restart"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["enter_a", "exit_a", "enter_a"]
+}
+
+test "conformance: parallel_completion" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parDone", "initial": "active", "states": {"active": {"type": "parallel", "onDone": {"target": "ready", "actions": [{"type": "assign", "path": "out", "value": {"path": "event.output"}}]}, "states": {"upload": {"type": "compound", "initial": "busy", "states": {"busy": {"on": {"ok": {"target": "done"}}}, "done": {"type": "final", "output": {"literal": "up"}}}}, "scan": {"type": "compound", "initial": "busy", "states": {"busy": {"on": {"ok": {"target": "done"}}}, "done": {"type": "final", "output": {"literal": "clean"}}}}}}, "ready": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("ok"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"ready"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"out": {"upload": "up", "scan": "clean"}}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: targetless" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "targetless", "initial": "a", "context": {"name": ""}, "states": {"a": {"entry": [{"type": "exec", "name": "enter_a"}], "exit": [{"type": "exec", "name": "exit_a"}], "on": {"rename": {"actions": [{"type": "assign", "path": "name", "value": {"path": "event.name"}}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("rename", std.json.Value.parse("""
+{"name": "Ada"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"name": "Ada"}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["enter_a"]
+}
+
+test "conformance: self_target_compound" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "self", "initial": "a", "states": {"a": {"type": "compound", "initial": "a1", "entry": [{"type": "exec", "name": "enter_a"}], "exit": [{"type": "exec", "name": "exit_a"}], "on": {"reset": {"target": "a"}}, "states": {"a1": {"entry": [{"type": "exec", "name": "enter_a1"}], "exit": [{"type": "exec", "name": "exit_a1"}], "on": {"next": {"target": "a2"}}}, "a2": {"entry": [{"type": "exec", "name": "enter_a2"}], "exit": [{"type": "exec", "name": "exit_a2"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("next"))
+    sys.send(root, xstate.Event.new("reset"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"a": "a1"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["enter_a", "enter_a1", "exit_a1", "enter_a2", "exit_a2", "enter_a1"]
+}
+
+test "conformance: invoke_child" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "loading", "states": {"loading": {"invoke": [{"id": "job", "src": "worker", "onDone": {"target": "complete", "actions": [{"type": "assign", "path": "result", "value": {"path": "event.output"}}]}}]}, "complete": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_worker: xstate.Machine = xstate.machineFromJSON("""
+{"id": "worker", "initial": "working", "states": {"working": {"on": {"finish": {"target": "done"}}, "always": {"target": "done"}}, "done": {"type": "final", "output": {"literal": "ok"}}}}
+""")?
+    sys.register("worker", move cm_worker)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"complete"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"result": "ok"}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: multiple_raises" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "raises", "initial": "a", "states": {"a": {"on": {"go": {"target": "b", "actions": [{"type": "raise", "event": {"type": "first"}}, {"type": "raise", "event": {"type": "second"}}]}}}, "b": {"on": {"first": {"target": "c"}, "second": {"target": "d"}}}, "c": {"on": {"second": {"target": "e"}}}, "d": {"on": {"first": {"target": "f"}}}, "e": {}, "f": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"e"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: targetless_reenter" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "targetless", "initial": "a", "states": {"a": {"entry": [{"type": "exec", "name": "enter_a"}], "exit": [{"type": "exec", "name": "exit_a"}], "on": {"ping": {"reenter": true, "actions": [{"type": "exec", "name": "ping"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("ping"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["enter_a", "ping"]
+}
+
+test "conformance: in_guard" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "in_guard", "initial": "a", "states": {"a": {"on": {"go": {"target": "b", "guard": {"in": "a"}}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: nested_timers" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "nested", "initial": "a", "states": {"a": {"after": {"500": {"target": "b"}}}, "b": {"after": {"100": {"target": "c"}}}, "c": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(600)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"c"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: wildcard_specificity" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "wild", "initial": "s", "states": {"s": {"on": {"*": {"target": "a"}, "pointer.*": {"target": "b"}}}, "a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("pointer.move"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: parallel_same_event" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "par2", "initial": "active", "states": {"active": {"type": "parallel", "states": {"r1": {"type": "compound", "initial": "a1", "states": {"a1": {"on": {"go": {"target": "a2"}}}, "a2": {}}}, "r2": {"type": "compound", "initial": "b1", "states": {"b1": {"on": {"go": {"target": "b2"}}}, "b2": {}}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"active": {"r1": "a2", "r2": "b2"}}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: parallel_deep_history" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parhist", "initial": "active", "states": {"active": {"type": "parallel", "on": {"leave": {"target": "away"}}, "states": {"r1": {"type": "compound", "initial": "a1", "states": {"a1": {"on": {"next": {"target": "a2"}}}, "a2": {}}}, "r2": {"type": "compound", "initial": "b1", "states": {"b1": {"on": {"next": {"target": "b2"}}}, "b2": {}}}, "hist": {"type": "history", "history": "deep", "target": ["r1.a1", "r2.b1"]}}}, "away": {"on": {"back": {"target": "active.hist"}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("next"))
+    sys.send(root, xstate.Event.new("leave"))
+    sys.send(root, xstate.Event.new("back"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"active": {"r1": "a2", "r2": "b2"}}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: parallel_enclosing_target" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "p", "initial": "active", "states": {"active": {"type": "parallel", "on": {"reset": {"target": ".r1.a2"}}, "states": {"r1": {"type": "compound", "initial": "a1", "states": {"a1": {}, "a2": {}}}, "r2": {"type": "compound", "initial": "b1", "states": {"b1": {"on": {"next": {"target": "b2"}}}, "b2": {}}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("next"))
+    sys.send(root, xstate.Event.new("reset"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"active": {"r1": "a2", "r2": "b2"}}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: parallel_multi_target" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "p2", "initial": "active", "states": {"active": {"type": "parallel", "on": {"reset": {"target": [".r1.a2", ".r2.b2"]}}, "states": {"r1": {"type": "compound", "initial": "a1", "states": {"a1": {}, "a2": {}}}, "r2": {"type": "compound", "initial": "b1", "states": {"b1": {}, "b2": {}}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("reset"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"active": {"r1": "a2", "r2": "b2"}}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: initial_history" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "init_hist", "initial": "player", "states": {"player": {"type": "compound", "initial": "hist", "states": {"stopped": {}, "playing": {"on": {"stop": {"target": "stopped"}}}, "hist": {"type": "history", "target": "stopped"}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"player": "stopped"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: initial_history_nested" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "init_hist_nested", "initial": "form", "states": {"form": {"type": "compound", "initial": "hist", "states": {"details": {"type": "compound", "initial": "name", "states": {"name": {}, "address": {}}}, "hist": {"type": "history", "target": "details.address"}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"form": {"details": "address"}}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: always_sees_unhandled_event" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "always_event", "initial": "a", "states": {"a": {"always": {"target": "b", "guard": {"expr": {"op": "eq", "args": [{"path": "event.type"}, {"literal": "go"}]}}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: invoke_timeout" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "loading", "states": {"loading": {"invoke": [{"id": "job", "src": "slow", "timeout": 100, "onTimeout": {"target": "timedOut"}}]}, "timedOut": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_slow: xstate.Machine = xstate.machineFromJSON("""
+{"id": "slow", "initial": "idle", "states": {"idle": {}}}
+""")?
+    sys.register("slow", move cm_slow)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"timedOut"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: invoke_timeout_canceled" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "loading", "states": {"loading": {"invoke": [{"id": "job", "src": "worker", "timeout": 100, "onTimeout": {"target": "timedOut"}, "onDone": {"target": "complete"}}]}, "complete": {}, "timedOut": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_worker: xstate.Machine = xstate.machineFromJSON("""
+{"id": "worker", "initial": "working", "states": {"working": {"always": {"target": "done"}}, "done": {"type": "final"}}}
+""")?
+    sys.register("worker", move cm_worker)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"complete"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: invoke_timeout_targetless" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "loading", "context": {"timedOut": false}, "states": {"loading": {"invoke": [{"id": "job", "src": "slow", "timeout": 100, "onTimeout": {"actions": [{"type": "assign", "path": "timedOut", "value": {"literal": true}}]}}]}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_slow: xstate.Machine = xstate.machineFromJSON("""
+{"id": "slow", "initial": "idle", "states": {"idle": {}}}
+""")?
+    sys.register("slow", move cm_slow)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"loading"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"timedOut": true}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_zero" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "zero", "initial": "a", "states": {"a": {"after": {"0": {"target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(0)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: matches_type" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "match_type", "initial": "a", "states": {"a": {"on": {"job.done": {"matches": {"type": "job.done", "actorId": "job"}, "target": "done"}}}, "done": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("job.done", std.json.Value.parse("""
+{"actorId": "other"}
+""")?))
+    sys.send(root, xstate.Event.with_data("job.done", std.json.Value.parse("""
+{"actorId": "job"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"done"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: matches_reject" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "match_reject", "initial": "a", "states": {"a": {"on": {"job.done": {"matches": {"actorId": "job"}, "target": "done"}}}, "done": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("job.done", std.json.Value.parse("""
+{"actorId": "other"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: machine_final_output" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"on": {"go": {"target": "done"}}}, "done": {"type": "final", "output": {"literal": "ok"}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"done"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Done
+    assert xstate.json_equal(sys.output(root), std.json.Value.parse("""
+"ok"
+""")?)
+}
+
+test "conformance: machine_root_output" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "output": {"op": "concat", "args": [{"literal": "checkout: "}, {"path": "output"}]}, "states": {"a": {"on": {"go": {"target": "done"}}}, "done": {"type": "final", "output": {"literal": "paid"}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"done"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Done
+    assert xstate.json_equal(sys.output(root), std.json.Value.parse("""
+"checkout: paid"
+""")?)
+}
+
+test "conformance: parallel_root_output" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "p", "type": "parallel", "states": {"r1": {"type": "compound", "initial": "a", "states": {"a": {"on": {"go": {"target": "done"}}}, "done": {"type": "final", "output": {"literal": "one"}}}}, "r2": {"type": "compound", "initial": "a", "states": {"a": {"on": {"go": {"target": "done"}}}, "done": {"type": "final", "output": {"literal": "two"}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"r2": "done", "r1": "done"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Done
+}
+
+test "conformance: parallel_root_output_mapper" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "p", "type": "parallel", "output": {"path": "output"}, "states": {"r1": {"type": "compound", "initial": "a", "states": {"a": {"on": {"go": {"target": "done"}}}, "done": {"type": "final", "output": {"literal": "one"}}}}, "r2": {"type": "compound", "initial": "a", "states": {"a": {"on": {"go": {"target": "done"}}}, "done": {"type": "final", "output": {"literal": "two"}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"r2": "done", "r1": "done"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Done
+    assert xstate.json_equal(sys.output(root), std.json.Value.parse("""
+{"r1": "one", "r2": "two"}
+""")?)
+}
+
+test "conformance: always_self_target" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "self_always", "initial": "a", "states": {"a": {"entry": [{"type": "exec", "name": "enter_a"}], "exit": [{"type": "exec", "name": "exit_a"}], "always": {"target": "a"}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["enter_a"]
+}
+
+test "conformance: always_self_target_effect" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "self_always_effect", "initial": "a", "states": {"a": {"entry": [{"type": "exec", "name": "enter_a"}], "always": {"target": "a", "actions": [{"type": "exec", "name": "tick"}]}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["enter_a", "tick"]
+}
+
+test "conformance: always_self_target_context" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "self_always_context", "initial": "a", "context": {"n": 0}, "states": {"a": {"always": {"target": "a", "guard": {"op": "lt", "args": [{"path": "context.n"}, {"literal": 3}]}, "actions": [{"type": "assign", "path": "n", "value": {"op": "add", "args": [{"path": "context.n"}, {"literal": 1}]}}]}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"n": 3}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: invoke_error_timeout_state_onerror" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "loading", "states": {"loading": {"invoke": [{"id": "job", "src": "bad", "timeout": 100, "onTimeout": {"target": "timedOut"}}], "onError": {}}, "timedOut": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_bad: xstate.Machine = xstate.machineFromJSON("""
+{"id": "bad", "initial": "a", "options": {"maxIterations": 5}, "states": {"a": {"always": {"target": "b"}}, "b": {"always": {"target": "a"}}}}
+""")?
+    sys.register("bad", move cm_bad)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"timedOut"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: invoke_error_timeout_invoke_onerror" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "loading", "states": {"loading": {"invoke": [{"id": "job", "src": "bad", "timeout": 100, "onTimeout": {"target": "timedOut"}, "onError": {}}]}, "timedOut": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_bad: xstate.Machine = xstate.machineFromJSON("""
+{"id": "bad", "initial": "a", "options": {"maxIterations": 5}, "states": {"a": {"always": {"target": "b"}}, "b": {"always": {"target": "a"}}}}
+""")?
+    sys.register("bad", move cm_bad)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"loading"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: invoke_error_timeout_explicit_on" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "loading", "states": {"loading": {"invoke": [{"id": "job", "src": "bad", "timeout": 100, "onTimeout": {"target": "timedOut"}}], "on": {"xstate.error.actor": {}}}, "timedOut": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_bad: xstate.Machine = xstate.machineFromJSON("""
+{"id": "bad", "initial": "a", "options": {"maxIterations": 5}, "states": {"a": {"always": {"target": "b"}}, "b": {"always": {"target": "a"}}}}
+""")?
+    sys.register("bad", move cm_bad)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"timedOut"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: invoke_done_cancels_timeout" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "loading", "states": {"loading": {"invoke": [{"id": "job", "src": "worker", "timeout": 100, "onTimeout": {"target": "timedOut"}}], "on": {"finish": {"actions": [{"type": "sendTo", "target": "job", "event": {"type": "finish"}}]}}}, "timedOut": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_worker: xstate.Machine = xstate.machineFromJSON("""
+{"id": "worker", "initial": "working", "states": {"working": {"on": {"finish": {"target": "done"}}}, "done": {"type": "final"}}}
+""")?
+    sys.register("worker", move cm_worker)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("finish"))
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"loading"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: sendto_effect_order" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "a", "states": {"a": {"invoke": [{"id": "kid", "src": "child"}], "on": {"go": {"actions": [{"type": "sendTo", "target": "kid", "event": {"type": "ping"}}, {"type": "exec", "name": "parent_after"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "idle", "states": {"idle": {"on": {"ping": {"actions": [{"type": "exec", "name": "child_ping"}]}}}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["child_ping", "parent_after"]
+}
+
+test "conformance: sendto_parent_order" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "a", "states": {"a": {"invoke": [{"id": "kid", "src": "child"}], "on": {"go": {"actions": [{"type": "sendTo", "target": "kid", "event": {"type": "ping"}}, {"type": "exec", "name": "parent_after"}]}, "pong": {"actions": [{"type": "exec", "name": "parent_pong"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "idle", "states": {"idle": {"on": {"ping": {"actions": [{"type": "sendTo", "target": "parent", "event": {"type": "pong"}}, {"type": "exec", "name": "child_after"}]}}}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["child_after", "parent_after", "parent_pong"]
+}
+
+test "conformance: spawn_effect_order" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "a", "states": {"a": {"on": {"go": {"actions": [{"type": "spawn", "id": "kid", "src": "child"}, {"type": "exec", "name": "parent_after"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "idle", "states": {"idle": {"entry": [{"type": "exec", "name": "child_entry"}]}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["parent_after", "child_entry"]
+}
+
+test "conformance: simultaneous_timer_order" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "a", "states": {"a": {"entry": [{"type": "spawn", "id": "kid", "src": "child"}], "on": {"go": {"target": "b"}}}, "b": {"after": {"100": {"actions": [{"type": "exec", "name": "parent_after"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "idle", "states": {"idle": {"after": {"100": {"actions": [{"type": "exec", "name": "child_after"}]}}}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["child_after", "parent_after"]
+}
+
+test "conformance: parallel_parent_target_conflict" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "p", "type": "parallel", "states": {"a": {"id": "ra", "on": {"go": {"target": "#rb", "actions": [{"type": "exec", "name": "a_action"}]}}}, "b": {"id": "rb"}}, "on": {"go": {"target": "#ra", "actions": [{"type": "exec", "name": "parent_action"}]}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"a": {}, "b": {}}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["a_action"]
+}
+
+test "conformance: final_exit_actions" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "root", "initial": "a", "entry": [{"type": "exec", "name": "root_entry"}], "exit": [{"type": "exec", "name": "root_exit"}], "states": {"a": {"entry": [{"type": "exec", "name": "a_entry"}], "exit": [{"type": "exec", "name": "a_exit"}], "on": {"go": {"target": "done"}}}, "done": {"type": "final", "entry": [{"type": "exec", "name": "done_entry"}], "exit": [{"type": "exec", "name": "done_exit"}]}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"done"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Done
+    assert sys.executed_names() == ["root_entry", "a_entry", "a_exit", "done_entry", "done_exit", "root_exit"]
+}
+
+test "conformance: after_duration_string" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "after_duration_string", "initial": "a", "states": {"a": {"after": {"1s": {"target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(1000)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_uppercase_ms" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "after_uppercase_ms", "initial": "a", "states": {"a": {"after": {"500MS": {"target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(500)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_uppercase_s" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "after_uppercase_s", "initial": "a", "states": {"a": {"after": {"2S": {"target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(2000)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_iso" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "after_iso", "initial": "a", "states": {"a": {"after": {"PT1S": {"target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(1000)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_iso_week" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "after_iso_week", "initial": "a", "states": {"a": {"after": {"P1W": {"target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(604800000)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_shorthand" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "after_shorthand", "initial": "a", "states": {"a": {"after": {"1m30s": {"target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(90000)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_decimal_seconds" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "after_decimal_seconds", "initial": "a", "states": {"a": {"after": {"1.5s": {"target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(1500)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_leading_dot_seconds" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "after_leading_dot_seconds", "initial": "a", "states": {"a": {"after": {".5s": {"target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(500)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_named_delay" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "after_named_delay", "initial": "a", "states": {"a": {"after": {"d": {"target": "b"}}}, "b": {}}, "delays": {"d": 250}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(250)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_named_precedence" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "after_named_precedence", "initial": "a", "states": {"a": {"after": {"1s": {"target": "b"}}}, "b": {}}, "delays": {"1s": 250}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(250)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: transition_context_merge" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "merge", "context": {"a": 1, "b": 2}, "initial": "idle", "states": {"idle": {"on": {"go": {"target": "done", "context": {"a": 10, "c": 3}}}}, "done": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"done"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"a": 10, "b": 2, "c": 3}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: route_basic" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "app", "initial": "home", "context": {"paid": false}, "states": {"home": {"id": "home", "route": {}}, "checkout": {"id": "checkout", "route": true, "on": {"pay": {"context": {"paid": true}}}}, "receipt": {"id": "receipt", "route": {"guard": "isPaid"}}}, "guards": {"isPaid": {"path": "context.paid"}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#checkout"}
+""")?))
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#receipt"}
+""")?))
+    sys.send(root, xstate.Event.new("pay"))
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#receipt"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"receipt"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"paid": true}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: route_guard_blocked" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "app", "initial": "home", "context": {"paid": false}, "states": {"home": {"id": "home", "route": {}}, "receipt": {"id": "receipt", "route": {"guard": "isPaid"}}}, "guards": {"isPaid": {"path": "context.paid"}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#receipt"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"home"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"paid": false}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: route_same_reenter" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "app", "initial": "home", "states": {"home": {"id": "home", "route": {}, "entry": [{"type": "exec", "name": "home_entry"}], "exit": [{"type": "exec", "name": "home_exit"}]}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#home"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"home"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["home_entry", "home_exit", "home_entry"]
+}
+
+test "conformance: route_parallel_region" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "app", "type": "parallel", "states": {"r1": {"initial": "a", "states": {"a": {"id": "a", "route": {}}, "b": {"id": "b", "route": {}}}}, "r2": {"initial": "c", "states": {"c": {"id": "c", "route": {}}, "d": {"id": "d", "route": {}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#b"}
+""")?))
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#d"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"r1": "b", "r2": "d"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: route_nested" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "app", "initial": "outer", "states": {"outer": {"initial": "inner", "states": {"inner": {"id": "inner", "route": {}}, "other": {}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#inner"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"outer": "inner"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: route_context_patch" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "app", "initial": "home", "context": {"visits": 0}, "states": {"home": {"id": "home", "route": {}}, "profile": {"id": "profile", "route": {"context": {"object": {"visits": {"op": "add", "args": [{"path": "context.visits"}, {"literal": 1}]}}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#profile"}
+""")?))
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#profile"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"profile"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"visits": 2}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: route_reenter_root" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "app", "initial": "home", "entry": [{"type": "exec", "name": "root_entry"}], "exit": [{"type": "exec", "name": "root_exit"}], "states": {"home": {"id": "home", "route": {}}, "profile": {"id": "profile", "route": {"reenter": true}, "entry": [{"type": "exec", "name": "profile_entry"}], "exit": [{"type": "exec", "name": "profile_exit"}]}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#profile"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"profile"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["root_entry", "root_exit", "root_entry", "profile_entry"]
+}
+
+test "conformance: route_unknown_id" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "app", "initial": "home", "states": {"home": {"id": "home", "route": {}}, "profile": {"id": "profile", "route": {}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#missing"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"home"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: route_implicit_id" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "app", "initial": "home", "states": {"home": {"route": {}}, "profile": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#app.home"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"home"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: route_active_compound_resets" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "app", "initial": "outer", "states": {"outer": {"id": "outer", "route": {}, "initial": "a", "entry": [{"type": "exec", "name": "outer_entry"}], "exit": [{"type": "exec", "name": "outer_exit"}], "states": {"a": {"on": {"next": {"target": "b"}}}, "b": {}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("next"))
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#outer"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"outer": "a"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["outer_entry", "outer_exit", "outer_entry"]
+}
+
+test "conformance: reenter_ancestor" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "root", "initial": "a", "entry": [{"type": "exec", "name": "root_entry"}], "exit": [{"type": "exec", "name": "root_exit"}], "states": {"a": {"initial": "a1", "entry": [{"type": "exec", "name": "a_entry"}], "exit": [{"type": "exec", "name": "a_exit"}], "states": {"a1": {"entry": [{"type": "exec", "name": "a1_entry"}], "exit": [{"type": "exec", "name": "a1_exit"}], "on": {"go": {"target": "#root.a", "reenter": true}}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"a": "a1"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["root_entry", "a_entry", "a1_entry", "a1_exit", "a_exit", "a_entry", "a1_entry"]
+}
+
+test "conformance: reenter_descendant" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "root", "initial": "a", "entry": [{"type": "exec", "name": "root_entry"}], "exit": [{"type": "exec", "name": "root_exit"}], "states": {"a": {"initial": "a1", "entry": [{"type": "exec", "name": "a_entry"}], "exit": [{"type": "exec", "name": "a_exit"}], "on": {"go": {"target": ".a1", "reenter": true}}, "states": {"a1": {"entry": [{"type": "exec", "name": "a1_entry"}], "exit": [{"type": "exec", "name": "a1_exit"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"a": "a1"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["root_entry", "a_entry", "a1_entry", "a1_exit", "a_exit", "a_entry", "a1_entry"]
+}
+
+test "conformance: reenter_self_compound_root_entry" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "root", "initial": "a", "entry": [{"type": "exec", "name": "root_entry"}], "exit": [{"type": "exec", "name": "root_exit"}], "states": {"a": {"initial": "a1", "entry": [{"type": "exec", "name": "a_entry"}], "exit": [{"type": "exec", "name": "a_exit"}], "on": {"go": {"target": "a", "reenter": true}}, "states": {"a1": {"entry": [{"type": "exec", "name": "a1_entry"}], "exit": [{"type": "exec", "name": "a1_exit"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"a": "a1"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["root_entry", "a_entry", "a1_entry", "a1_exit", "a_exit", "a_entry", "a1_entry"]
+}
+
+test "conformance: guard_statein" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "g", "initial": "a", "states": {"a": {"id": "a", "on": {"go": {"target": "b", "guard": {"type": "@xstate.stateIn", "params": {"stateId": "a"}}}}}, "b": {"id": "b", "on": {"back": {"target": "a", "guard": {"type": "@xstate.stateIn", "params": {"stateId": "#b"}}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    sys.send(root, xstate.Event.new("back"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: guard_not" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "g", "initial": "a", "context": {"blocked": false}, "guards": {"blocked": {"path": "context.blocked"}}, "states": {"a": {"on": {"go": {"target": "b", "guard": {"type": "@xstate.not", "params": {"guard": "blocked"}}}}}, "b": {"on": {"back": {"target": "a", "guard": {"type": "@xstate.not", "params": {"guard": "blocked"}}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    sys.send(root, xstate.Event.new("back"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"blocked": false}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: guard_and_or" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "g", "initial": "a", "context": {"x": true, "y": false}, "states": {"a": {"on": {"go": {"target": "b", "guard": {"type": "and", "guards": [{"path": "context.x"}, {"type": "@xstate.not", "params": {"guard": {"path": "context.y"}}}]}}}}, "b": {"on": {"back": {"target": "a", "guard": {"type": "or", "guards": [{"path": "context.y"}, {"path": "context.x"}]}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    sys.send(root, xstate.Event.new("back"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"x": true, "y": false}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: guard_in_id" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "g", "initial": "a", "states": {"a": {"id": "a", "on": {"go": {"target": "b", "guard": {"in": "#a"}}}}, "b": {"id": "b", "on": {"back": {"target": "a", "guard": {"in": "#b"}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    sys.send(root, xstate.Event.new("back"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: guard_named_when" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "g", "initial": "a", "context": {"ready": true}, "guards": {"ready": {"when": {"path": "context.ready"}}}, "states": {"a": {"on": {"go": {"target": "b", "guard": "ready"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"ready": true}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: delayed_raise_fires" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "d", "initial": "a", "on": {"ping": {"actions": [{"type": "exec", "name": "ping"}]}}, "states": {"a": {"on": {"go": {"actions": [{"type": "@xstate.raise", "event": {"type": "ping"}, "delay": 100, "id": "d"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["ping"]
+}
+
+test "conformance: delayed_raise_cancel" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "d", "initial": "a", "on": {"ping": {"actions": [{"type": "exec", "name": "ping"}]}}, "states": {"a": {"on": {"go": {"actions": [{"type": "@xstate.raise", "event": {"type": "ping"}, "delay": 100, "id": "d"}, {"type": "@xstate.cancel", "id": "d"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: delayed_raise_survives_exit" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "d", "initial": "a", "on": {"ping": {"actions": [{"type": "exec", "name": "ping"}]}}, "states": {"a": {"on": {"go": {"target": "b", "actions": [{"type": "@xstate.raise", "event": {"type": "ping"}, "delay": 100, "id": "d"}]}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["ping"]
+}
+
+test "conformance: delayed_raise_cancel_after_exit" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "d", "initial": "a", "on": {"ping": {"actions": [{"type": "exec", "name": "ping"}]}}, "states": {"a": {"on": {"go": {"target": "b", "actions": [{"type": "@xstate.raise", "event": {"type": "ping"}, "delay": 100, "id": "d"}]}}}, "b": {"on": {"cancel": {"actions": [{"type": "@xstate.cancel", "id": "d"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    sys.send(root, xstate.Event.new("cancel"))
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: sendto_self" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "s", "initial": "a", "states": {"a": {"on": {"go": {"actions": [{"type": "sendTo", "target": "self", "event": {"type": "ping"}}, {"type": "exec", "name": "after"}]}, "ping": {"actions": [{"type": "exec", "name": "ping"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["after", "ping"]
+}
+
+test "conformance: spawn_send_parent" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "a", "states": {"a": {"entry": [{"type": "spawn", "id": "kid", "src": "child"}], "on": {"hello": {"actions": [{"type": "exec", "name": "parent_hello"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "idle", "states": {"idle": {"entry": [{"type": "sendTo", "target": "parent", "event": {"type": "hello"}}]}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["parent_hello"]
+}
+
+test "conformance: spawn_stop" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "a", "states": {"a": {"on": {"go": {"actions": [{"type": "spawn", "id": "kid", "src": "child"}, {"type": "exec", "name": "spawned"}]}, "stop": {"actions": [{"type": "stop", "id": "kid"}, {"type": "exec", "name": "stopped"}]}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "idle", "states": {"idle": {"entry": [{"type": "exec", "name": "child_entry"}]}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    sys.send(root, xstate.Event.new("stop"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["spawned", "child_entry", "stopped"]
+}
+
+test "conformance: timeout_cancel_on_exit" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "t", "initial": "a", "states": {"a": {"timeout": 100, "onTimeout": {"target": "b"}, "on": {"go": {"target": "c"}}}, "b": {}, "c": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"c"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_cancel_on_exit" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "t", "initial": "a", "states": {"a": {"after": {"100": {"target": "b"}}, "on": {"go": {"target": "c"}}}, "b": {}, "c": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"c"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: invoke_done_targetless" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "a", "states": {"a": {"invoke": [{"id": "kid", "src": "child", "onDone": {"actions": [{"type": "exec", "name": "done"}]}}]}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "idle", "states": {"idle": {"type": "final"}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["done"]
+}
+
+test "conformance: guard_named_params" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "g", "initial": "a", "context": {"retries": 2}, "guards": {"canFinish": {"when": {"op": "lt", "args": [{"path": "context.retries"}, {"path": "params.limit"}]}}}, "states": {"a": {"on": {"go": {"target": "b", "guard": {"type": "canFinish", "params": {"limit": 3}}}}}, "b": {"on": {"back": {"target": "a", "guard": {"type": "canFinish", "params": {"limit": 2}}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    sys.send(root, xstate.Event.new("back"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"retries": 2}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: matches_nested_object" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "match_nested", "initial": "a", "states": {"a": {"on": {"go": {"matches": {"data": {"a": 1}}, "target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("go", std.json.Value.parse("""
+{"data": {"a": 1}}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: route_explicit_root" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "app", "initial": "home", "states": {"home": {"id": "home", "route": {}}, "profile": {"id": "profile", "route": {}}}, "on": {"xstate.route": {"actions": [{"type": "exec", "name": "root_route"}]}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("xstate.route", std.json.Value.parse("""
+{"to": "#profile"}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"profile"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: always_after_internal_noop" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"on": {"go": {"actions": [{"type": "raise", "event": {"type": "E1"}}, {"type": "raise", "event": {"type": "E2"}}]}, "E1": {"actions": [{"type": "exec", "name": "e1"}]}}, "always": {"guard": {"op": "eq", "args": [{"path": "event.type"}, {"literal": "E1"}]}, "target": "b"}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["e1"]
+}
+
+test "conformance: after_named_event_payload" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "delays": {"d": 100}, "states": {"a": {"after": {"d": {"guard": {"op": "eq", "args": [{"path": "event.delay"}, {"literal": "d"}]}, "target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_numeric_event_payload" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"after": {"100": {"guard": {"op": "eq", "args": [{"path": "event.delay"}, {"literal": 100}]}, "target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_duration_event_payload" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"after": {"1s": {"guard": {"op": "eq", "args": [{"path": "event.delay"}, {"literal": "1s"}]}, "target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(1000)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: after_multiple_transitions" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"after": {"100": [{"guard": {"literal": false}, "target": "b"}, {"target": "c"}]}}, "b": {}, "c": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"c"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: timeout_event_payload" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"timeout": 100, "onTimeout": {"guard": {"op": "eq", "args": [{"path": "event.stateId"}, {"literal": "m.a"}]}, "target": "b"}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: invoke_timeout_event_payload" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "a", "states": {"a": {"invoke": [{"id": "kid", "src": "child", "timeout": 100, "onTimeout": {"guard": {"op": "eq", "args": [{"path": "event.actorId"}, {"literal": "kid"}]}, "target": "b"}}]}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "idle", "states": {"idle": {}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: invoke_done_output_payload" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "a", "states": {"a": {"invoke": [{"id": "kid", "src": "child", "onDone": {"guard": {"op": "eq", "args": [{"path": "event.output"}, {"literal": 42}]}, "target": "b"}}]}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "idle", "states": {"idle": {"type": "final", "output": {"literal": 42}}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: choice_context_patch" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "routing", "context": {"n": 1}, "states": {"routing": {"type": "choice", "choice": [{"guard": {"op": "eq", "args": [{"path": "context.n"}, {"literal": 1}]}, "target": "a", "context": {"object": {"n": {"literal": 2}}}}, {"target": "b"}]}, "a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"n": 2}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: target_id_explicit" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"on": {"go": {"target": "#bee"}}}, "b": {"id": "bee"}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: target_id_implicit" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"on": {"go": {"target": "#m.b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: forbidden_wildcard" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"type": "compound", "initial": "a1", "on": {"pointer.*": {"target": "b"}}, "states": {"a1": {"on": {"pointer.*": null}}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("pointer.move"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"a": "a1"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: parallel_ondone_output" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "p", "states": {"p": {"type": "parallel", "onDone": {"target": "done", "context": {"object": {"got": {"path": "event.output"}}}}, "states": {"r1": {"initial": "a", "states": {"a": {"on": {"go": {"target": "f"}}}, "f": {"type": "final", "output": {"literal": 1}}}}, "r2": {"initial": "b", "states": {"b": {"on": {"go": {"target": "g"}}}, "g": {"type": "final", "output": {"literal": 2}}}}}}, "done": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"done"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"got": {"r1": 1, "r2": 2}}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: history_default_id" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"on": {"go": {"target": "b"}}}, "b": {"on": {"back": {"target": "h"}}}, "h": {"type": "history", "target": "#m.a"}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    sys.send(root, xstate.Event.new("back"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_blocks_parent" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"type": "compound", "initial": "a1", "on": {"go": {"target": "b"}}, "states": {"a1": {"on": {"go": {"reject": [{"type": "not.ready"}]}}}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"a": "a1"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_guard_fallback" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"ready": false}, "states": {"a": {"on": {"go": [{"guard": {"path": "context.ready"}, "reject": [{"type": "not.ready"}]}, {"target": "b"}]}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"ready": false}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_guard_consumes" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"ready": true}, "states": {"a": {"on": {"go": [{"guard": {"path": "context.ready"}, "reject": [{"type": "not.ready"}]}, {"target": "b"}]}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"ready": true}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_parallel_partial" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "type": "parallel", "states": {"r1": {"initial": "a", "states": {"a": {"on": {"go": {"reject": [{"type": "r1.no"}]}}}}}, "r2": {"initial": "c", "states": {"c": {"on": {"go": {"target": "d"}}}, "d": {}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"r1": "a", "r2": "d"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_parallel_rejected" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "type": "parallel", "states": {"r1": {"initial": "a", "states": {"a": {"on": {"go": {"reject": [{"type": "r1.no"}]}}}}}, "r2": {"initial": "c", "states": {"c": {"on": {"go": {"reject": [{"type": "r2.no"}]}}}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"r1": "a", "r2": "c"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_wildcard" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"on": {"pointer.*": {"reject": [{"type": "no.pointer"}]}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("pointer.move"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_eventless_runs" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"n": 0}, "states": {"a": {"on": {"go": {"reject": [{"type": "no"}]}}, "always": {"guard": {"op": "eq", "args": [{"path": "context.n"}, {"literal": 0}]}, "target": "b"}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"n": 0}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_matches" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"on": {"go": {"matches": {"x": 1}, "reject": [{"type": "bad.x"}]}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.with_data("go", std.json.Value.parse("""
+{"x": 2}
+""")?))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_parallel_exit_ancestor" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "p", "states": {"p": {"type": "parallel", "states": {"r1": {"initial": "a", "states": {"a": {"on": {"go": {"reject": [{"type": "r1.no"}]}}}}}, "r2": {"initial": "c", "states": {"c": {"on": {"go": {"target": "#done"}}}}}}}, "done": {"id": "done"}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"done"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_after_event" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"after": {"100": {"reject": [{"type": "late"}]}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_done_actor_event" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "a", "states": {"a": {"invoke": [{"id": "kid", "src": "child", "onDone": {"reject": [{"type": "not.yet"}]}}]}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "idle", "states": {"idle": {"type": "final"}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_timeout_basic" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "timeout": 1000, "onTimeout": {"target": ".b"}, "states": {"a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(1000)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_timeout_survives_child_transition" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "timeout": 1000, "onTimeout": {"target": ".b"}, "states": {"a": {"on": {"go": {"target": "c"}}}, "b": {}, "c": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    sys.advance(1000)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_timeout_named_delay" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "delays": {"sla": 500}, "timeout": "sla", "onTimeout": {"target": ".b"}, "states": {"a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(500)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_timeout_event_payload" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "timeout": 100, "onTimeout": {"guard": {"op": "eq", "args": [{"path": "event.stateId"}, {"literal": "m"}]}, "target": ".b"}, "states": {"a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_invoke_done" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "invoke": {"id": "kid", "src": "child", "onDone": {"target": ".b"}}, "states": {"a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "x", "states": {"x": {"type": "final"}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_invoke_timeout" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "invoke": {"id": "kid", "src": "child", "timeout": 1000, "onTimeout": {"target": ".b"}}, "states": {"a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "x", "states": {"x": {}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(1000)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: state_timeout_context_expr" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"slaMs": 500}, "states": {"a": {"timeout": {"path": "context.slaMs"}, "onTimeout": {"target": "b"}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(500)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"slaMs": 500}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: state_timeout_entry_context_expr" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"slaMs": 100}, "states": {"a": {"entry": [{"type": "assign", "path": "slaMs", "value": {"literal": 300}}], "timeout": {"path": "context.slaMs"}, "onTimeout": {"target": "b"}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(300)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"slaMs": 300}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: invoke_timeout_context_expr" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"limit": 400}, "states": {"a": {"invoke": [{"id": "kid", "src": "child", "timeout": {"path": "context.limit"}, "onTimeout": {"target": "b"}}]}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "x", "states": {"x": {}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(400)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"limit": 400}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_timeout_context_expr" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"slaMs": 600}, "timeout": {"path": "context.slaMs"}, "onTimeout": {"target": ".b"}, "states": {"a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(600)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"slaMs": 600}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_choice_basic" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "type": "choice", "choice": [{"target": ".b"}], "states": {"a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"b": {}}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_choice_guard" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "type": "choice", "context": {"flag": true}, "choice": [{"guard": {"path": "context.flag"}, "target": ".a"}, {"target": ".b"}], "states": {"a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"a": {}}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"flag": true}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_choice_fallback" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "type": "choice", "context": {"flag": false}, "choice": [{"guard": {"path": "context.flag"}, "target": ".a"}, {"target": ".b"}], "states": {"a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"b": {}}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"flag": false}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_after_basic" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "after": {"100": {"target": ".b"}}, "states": {"a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_always_basic" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "always": {"target": ".b"}, "states": {"a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_entry_assign" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"x": 0}, "entry": [{"type": "assign", "path": "x", "value": {"literal": 1}}], "states": {"a": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"x": 1}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_output" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "output": {"literal": "done"}, "states": {"a": {"type": "final"}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Done
+    assert xstate.json_equal(sys.output(root), std.json.Value.parse("""
+"done"
+""")?)
+}
+
+test "conformance: root_exit_on_done" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "exit": [{"type": "exec", "name": "root_exit"}], "states": {"a": {"type": "final"}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Done
+    assert sys.executed_names() == ["root_exit"]
+}
+
+test "conformance: root_choice_then_event" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "type": "choice", "choice": [{"target": ".b"}], "states": {"a": {}, "b": {"on": {"go": {"target": "c"}}}, "c": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"b": {}}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: choice_with_states_sibling" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "r", "states": {"r": {"type": "choice", "choice": [{"target": "a"}], "states": {"a": {}, "b": {}}}, "a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: choice_with_states_child" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "r", "states": {"r": {"type": "choice", "choice": [{"target": ".a"}], "states": {"a": {}, "b": {}}}, "a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"r"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: choice_with_states_child_compound" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "r", "states": {"r": {"type": "choice", "choice": [{"target": ".a"}], "states": {"a": {"initial": "x", "states": {"x": {}}}, "b": {}}}, "a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"r"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: choice_parallel_region" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "type": "parallel", "states": {"p": {"initial": "r", "states": {"r": {"type": "choice", "choice": [{"target": ".a"}], "states": {"a": {}, "b": {}}}, "a": {}, "b": {}}}, "q": {"initial": "x", "states": {"x": {}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"p": "r", "q": "x"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: choice_on_with_child" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "r", "states": {"r": {"type": "choice", "choice": [{"target": ".a"}], "states": {"a": {}, "b": {}}, "on": {"go": {"target": "b"}}}, "a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: choice_always_precedence" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "r", "states": {"r": {"type": "choice", "choice": [{"target": "a"}], "always": {"target": "b"}}, "a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: choice_entry_trace" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "r", "states": {"r": {"type": "choice", "entry": [{"type": "exec", "name": "choice_entry"}], "choice": [{"target": "a"}]}, "a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["choice_entry"]
+}
+
+test "conformance: choice_exit_trace" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "r", "states": {"r": {"type": "choice", "exit": [{"type": "exec", "name": "choice_exit"}], "choice": [{"target": "a"}]}, "a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+    assert sys.executed_names() == ["choice_exit"]
+}
+
+test "conformance: choice_after_with_child" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "r", "states": {"r": {"type": "choice", "choice": [{"target": ".a"}], "states": {"a": {}, "b": {}}, "after": {"100": {"target": "b"}}}, "a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: choice_timeout_with_child" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "r", "states": {"r": {"type": "choice", "choice": [{"target": ".a"}], "states": {"a": {}, "b": {}}, "timeout": 100, "onTimeout": {"target": "b"}}, "a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_choice_final_child" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "type": "choice", "choice": [{"target": ".b"}], "states": {"a": {}, "b": {"type": "final"}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"b": {}}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Done
+}
+
+test "conformance: reject_timeout_event" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"timeout": 100, "onTimeout": {"reject": [{"type": "late"}]}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_invoke_timeout_event" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"invoke": [{"id": "kid", "src": "child", "timeout": 100, "onTimeout": {"reject": [{"type": "late"}]}}]}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "x", "states": {"x": {}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_done_state_event" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "p", "states": {"p": {"initial": "a", "onDone": {"reject": [{"type": "not.yet"}]}, "states": {"a": {"on": {"finish": {"target": "b"}}}, "b": {"type": "final"}}}, "done": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("finish"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"p": "b"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_root_event" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "on": {"go": {"reject": [{"type": "no"}]}}, "states": {"a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_error_event" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "a", "states": {"a": {"invoke": [{"id": "kid", "src": "bad"}], "onError": {"reject": [{"type": "no"}]}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_bad: xstate.Machine = xstate.machineFromJSON("""
+{"id": "bad", "initial": "x", "options": {"maxIterations": 5}, "states": {"x": {"always": {"target": "y"}}, "y": {"always": {"target": "x"}}}}
+""")?
+    sys.register("bad", move cm_bad)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: reject_always_event" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"always": {"reject": [{"type": "no"}]}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: state_timeout_named_delay" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "delays": {"sla": 500}, "states": {"a": {"timeout": "sla", "onTimeout": {"target": "b"}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(500)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: state_timeout_named_delay_precedence" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "delays": {"5s": 100}, "states": {"a": {"timeout": "5s", "onTimeout": {"target": "b"}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: invoke_timeout_duration_string" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "states": {"a": {"invoke": [{"id": "kid", "src": "child", "timeout": "5s", "onTimeout": {"target": "b"}}]}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_child: xstate.Machine = xstate.machineFromJSON("""
+{"id": "child", "initial": "x", "states": {"x": {}}}
+""")?
+    sys.register("child", move cm_child)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(5000)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: invoke_timeout_targetless_then_done" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "parent", "initial": "loading", "context": {"timedOut": false}, "states": {"loading": {"invoke": [{"id": "job", "src": "worker", "timeout": 100, "onTimeout": {"actions": [{"type": "assign", "path": "timedOut", "value": {"literal": true}}]}, "onDone": {"target": "done"}}]}, "done": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let cm_worker: xstate.Machine = xstate.machineFromJSON("""
+{"id": "worker", "initial": "working", "states": {"working": {"after": {"200": {"target": "finished"}}}, "finished": {"type": "final"}}}
+""")?
+    sys.register("worker", move cm_worker)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(300)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"done"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"timedOut": true}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: named_delay_context_expr_after" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"ms": 300}, "delays": {"d": {"path": "context.ms"}}, "states": {"a": {"after": {"d": {"target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(300)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"ms": 300}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: named_delay_context_expr_after_entry_update" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"ms": 100}, "delays": {"d": {"path": "context.ms"}}, "states": {"a": {"entry": [{"type": "assign", "path": "ms", "value": {"literal": 300}}], "after": {"d": {"target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(300)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"ms": 300}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: named_delay_context_expr_after_later_change" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"ms": 300}, "delays": {"d": {"path": "context.ms"}}, "states": {"a": {"on": {"set": {"actions": [{"type": "assign", "path": "ms", "value": {"literal": 100}}]}}, "after": {"d": {"target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("set"))
+    assert sys.run()
+    sys.advance(300)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"ms": 100}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: named_delay_context_expr_timeout" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"ms": 300}, "delays": {"d": {"path": "context.ms"}}, "states": {"a": {"timeout": "d", "onTimeout": {"target": "b"}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(300)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"ms": 300}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: named_delay_context_expr_timeout_entry_update" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"ms": 100}, "delays": {"d": {"path": "context.ms"}}, "states": {"a": {"entry": [{"type": "assign", "path": "ms", "value": {"literal": 300}}], "timeout": "d", "onTimeout": {"target": "b"}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(300)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"ms": 300}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: named_delay_context_expr_root_timeout" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"ms": 300}, "delays": {"d": {"path": "context.ms"}}, "timeout": "d", "onTimeout": {"target": ".b"}, "states": {"a": {}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    sys.advance(300)
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"ms": 300}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: guard_empty_object_truthy" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"obj": {}}, "states": {"a": {"on": {"go": {"guard": {"path": "context.obj"}, "target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"obj": {}}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: guard_empty_list_truthy" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"arr": []}, "states": {"a": {"on": {"go": {"guard": {"path": "context.arr"}, "target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"arr": []}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: guard_empty_string_falsy" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"s": ""}, "states": {"a": {"on": {"go": {"guard": {"path": "context.s"}, "target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"s": ""}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: guard_zero_falsy" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"n": 0}, "states": {"a": {"on": {"go": {"guard": {"path": "context.n"}, "target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"n": 0}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: expr_eq_objects" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"obj": {"a": 1}}, "states": {"a": {"on": {"go": {"guard": {"op": "eq", "args": [{"path": "context.obj"}, {"object": {"a": {"literal": 1}}}]}, "target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"obj": {"a": 1}}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: expr_eq_lists" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"arr": [1, 2]}, "states": {"a": {"on": {"go": {"guard": {"op": "eq", "args": [{"path": "context.arr"}, {"list": [{"literal": 1}, {"literal": 2}]}]}, "target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"b"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"arr": [1, 2]}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: expr_eq_object_key_order" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "initial": "a", "context": {"obj": {"a": 1, "b": 2}}, "states": {"a": {"on": {"go": {"guard": {"op": "eq", "args": [{"path": "context.obj"}, {"object": {"b": {"literal": 2}, "a": {"literal": 1}}}]}, "target": "b"}}}, "b": {}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+"a"
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{"obj": {"a": 1, "b": 2}}
+""")?)
+    assert sys.status(root) is .Active
+}
+
+test "conformance: root_choice_compound_child" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+{"id": "m", "type": "choice", "choice": [{"target": ".b"}], "states": {"a": {}, "b": {"initial": "x", "states": {"x": {}}}}}
+""")?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    assert sys.run()
+    assert xstate.json_equal(sys.value(root), std.json.Value.parse("""
+{"b": "x"}
+""")?)
+    assert xstate.json_equal(sys.state(root).context, std.json.Value.parse("""
+{}
+""")?)
+    assert sys.status(root) is .Active
+}

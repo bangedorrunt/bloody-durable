@@ -1,0 +1,1119 @@
+namespace xstate.tests
+
+priv fn lit(n: i64) -> xstate.Expr {
+    xstate.Expr.Literal { value: std.json.Value.from_i64(n) }
+}
+
+priv fn path(p: str) -> xstate.Expr {
+    xstate.Expr.Path { path: p.clone() }
+}
+
+priv fn add(a: xstate.Expr, b: xstate.Expr) -> xstate.Expr {
+    xstate.Expr.Call { op: .Add, args: [a.clone(), b.clone()] }
+}
+
+priv fn eq(a: xstate.Expr, b: xstate.Expr) -> xstate.Expr {
+    xstate.Expr.Call { op: .Eq, args: [a.clone(), b.clone()] }
+}
+
+priv fn exec(name: str) -> xstate.Action {
+    xstate.Action.Exec { name: name.clone(), args: xstate.Expr.Literal { value: .Null } }
+}
+
+priv fn effect_names(effects: Vec<xstate.Effect>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in effects {
+        match e {
+            xstate.Effect.Exec { name, .. } => out.push(name.clone()),
+            xstate.Effect.SendTo { .. } => out.push("sendTo"),
+            xstate.Effect.Emit { .. } => out.push("emit"),
+            xstate.Effect.Spawn { .. } => out.push("spawn"),
+            xstate.Effect.Stop { .. } => out.push("stop"),
+            xstate.Effect.TimerStart { .. } => out.push("timerStart"),
+            xstate.Effect.TimerCancel { .. } => out.push("timerCancel"),
+            xstate.Effect.Log { .. } => out.push("log"),
+        }
+    }
+    out
+}
+
+test "compound hierarchy runs exit and entry actions in order" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "hier",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                kind: .Compound,
+                initial: "a1",
+                entry: [exec("enter_a")],
+                exit: [exec("exit_a")],
+                states: [
+                    xstate.StateNodeConfig {
+                        key: "a1",
+                        entry: [exec("enter_a1")],
+                        exit: [exec("exit_a1")],
+                        on: [xstate.TransitionConfig { event: "next", target: "a2" }],
+                    },
+                    xstate.StateNodeConfig {
+                        key: "a2",
+                        entry: [exec("enter_a2")],
+                        exit: [exec("exit_a2")],
+                        on: [xstate.TransitionConfig { event: "leave", target: "#hier.b" }],
+                    },
+                ],
+            },
+            xstate.StateNodeConfig {
+                key: "b",
+                entry: [exec("enter_b")],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    assert effect_names(out.effects) == ["enter_a", "enter_a1"]
+    assert out.state.matches(m, "a.a1")
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("next"))
+    assert effect_names(out2.effects) == ["exit_a1", "enter_a2"]
+    assert out2.state.matches(m, "a.a2")
+    let st2: xstate.MachineState = out2.state.clone()
+    let out3 = m.step(move st2, xstate.Event.new("leave"))
+    assert effect_names(out3.effects) == ["exit_a2", "exit_a", "enter_b"]
+    assert out3.state.matches(m, "b")
+}
+
+test "context assign and guards" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "counter",
+        initial: "idle",
+        context: std.json.Value.parse("{\"count\":0}")?,
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [
+                    xstate.TransitionConfig {
+                        event: "inc",
+                        actions: [xstate.Action.Assign { path: "count", value: add(path("context.count"), lit(1)) }],
+                    },
+                    xstate.TransitionConfig {
+                        event: "go",
+                        target: "done",
+                        guard: xstate.Guard.Expr { expr: eq(path("context.count"), lit(1)) },
+                    },
+                ],
+            },
+            xstate.StateNodeConfig { key: "done" },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("inc"))
+    assert out2.state.context_get("count") == std.json.Value.from_i64(1)
+    let st2: xstate.MachineState = out2.state.clone()
+    let out3 = m.step(move st2, xstate.Event.new("go"))
+    assert out3.handled
+    assert out3.state.matches(m, "done")
+}
+
+test "parallel regions move together and report a nested value" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "par",
+        initial: "active",
+        states: [
+            xstate.StateNodeConfig {
+                key: "active",
+                kind: .Parallel,
+                states: [
+                    xstate.StateNodeConfig {
+                        key: "playback",
+                        kind: .Compound,
+                        initial: "stopped",
+                        states: [
+                            xstate.StateNodeConfig {
+                                key: "stopped",
+                                on: [xstate.TransitionConfig { event: "play", target: "playing" }],
+                            },
+                            xstate.StateNodeConfig {
+                                key: "playing",
+                                on: [xstate.TransitionConfig { event: "stop", target: "stopped" }],
+                            },
+                        ],
+                    },
+                    xstate.StateNodeConfig {
+                        key: "volume",
+                        kind: .Compound,
+                        initial: "audible",
+                        states: [
+                            xstate.StateNodeConfig {
+                                key: "audible",
+                                on: [xstate.TransitionConfig { event: "mute", target: "muted" }],
+                            },
+                            xstate.StateNodeConfig {
+                                key: "muted",
+                                on: [xstate.TransitionConfig { event: "unmute", target: "audible" }],
+                            },
+                        ],
+                    },
+                ],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    assert out.state.matches(m, "active.playback.stopped")
+    assert out.state.matches(m, "active.volume.audible")
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("play"))
+    assert out2.state.matches(m, "active.playback.playing")
+    assert out2.state.matches(m, "active.volume.audible")
+    let st2: xstate.MachineState = out2.state.clone()
+    let out3 = m.step(move st2, xstate.Event.new("mute"))
+    assert out3.state.matches(m, "active.playback.playing")
+    assert out3.state.matches(m, "active.volume.muted")
+    let v: std.json.Value = out3.state.value(m)
+    assert v == std.json.Value.parse("{\"active\":{\"playback\":\"playing\",\"volume\":\"muted\"}}")?
+}
+
+test "shallow and deep history restore the last child" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "hist",
+        initial: "offline",
+        states: [
+            xstate.StateNodeConfig {
+                key: "offline",
+                on: [xstate.TransitionConfig { event: "reconnect", target: "player.hist" }],
+            },
+            xstate.StateNodeConfig {
+                key: "player",
+                kind: .Compound,
+                initial: "stopped",
+                on: [xstate.TransitionConfig { event: "disconnect", target: "offline" }],
+                states: [
+                    xstate.StateNodeConfig {
+                        key: "stopped",
+                        on: [xstate.TransitionConfig { event: "play", target: "playing" }],
+                    },
+                    xstate.StateNodeConfig {
+                        key: "playing",
+                        on: [xstate.TransitionConfig { event: "stop", target: "stopped" }],
+                    },
+                    xstate.StateNodeConfig {
+                        key: "hist",
+                        kind: .HistoryShallow,
+                        history_target: "stopped",
+                    },
+                ],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("reconnect"))
+    assert out2.state.matches(m, "player.stopped")
+    let st2: xstate.MachineState = out2.state.clone()
+    let out3 = m.step(move st2, xstate.Event.new("play"))
+    assert out3.state.matches(m, "player.playing")
+    let st3: xstate.MachineState = out3.state.clone()
+    let out4 = m.step(move st3, xstate.Event.new("disconnect"))
+    assert out4.state.matches(m, "offline")
+    let st4: xstate.MachineState = out4.state.clone()
+    let out5 = m.step(move st4, xstate.Event.new("reconnect"))
+    assert out5.state.matches(m, "player.playing")
+}
+
+test "final state completes parent and onDone runs" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "upload",
+        initial: "uploading",
+        states: [
+            xstate.StateNodeConfig {
+                key: "uploading",
+                kind: .Compound,
+                initial: "sending",
+                on_done: [xstate.TransitionConfig { target: "uploaded" }],
+                states: [
+                    xstate.StateNodeConfig {
+                        key: "sending",
+                        on: [xstate.TransitionConfig { event: "finish", target: "sent" }],
+                    },
+                    xstate.StateNodeConfig {
+                        key: "sent",
+                        kind: .Final,
+                        output: .Some(xstate.Expr.Literal { value: std.json.Value.parse("\"ok\"")? }),
+                    },
+                ],
+            },
+            xstate.StateNodeConfig { key: "uploaded" },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("finish"))
+    assert out2.state.matches(m, "uploaded")
+}
+
+test "always and raised events settle in one macrostep" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "always",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig {
+                    event: "go",
+                    target: "b",
+                    actions: [xstate.Action.Raise { event: xstate.Event.new("tick") }],
+                }],
+            },
+            xstate.StateNodeConfig {
+                key: "b",
+                on: [xstate.TransitionConfig { event: "tick", target: "d" }],
+            },
+            xstate.StateNodeConfig {
+                key: "d",
+                always: [xstate.TransitionConfig { target: "e" }],
+            },
+            xstate.StateNodeConfig { key: "e" },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("go"))
+    assert out2.state.matches(m, "e")
+}
+
+test "after and timeout emit timer effects" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "timers",
+        initial: "waiting",
+        states: [
+            xstate.StateNodeConfig {
+                key: "waiting",
+                after: [xstate.AfterConfig {
+                    delay_ms: 500,
+                    transition: xstate.TransitionConfig { target: "timedOut" },
+                }],
+                timeout: .Some(xstate.TimeoutConfig {
+                    delay_ms: 1000,
+                    transitions: [xstate.TransitionConfig { target: "escalated" }],
+                }),
+            },
+            xstate.StateNodeConfig { key: "timedOut" },
+            xstate.StateNodeConfig { key: "escalated" },
+        ],
+    })?
+    let out = m.initial(.Null)
+    assert effect_names(out.effects) == ["timerStart", "timerStart"]
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.after_event("timers.waiting", 500))
+    assert out2.state.matches(m, "timedOut")
+    let st2 = out.state
+    let out3 = m.step(move st2, xstate.timeout_event("timers.waiting"))
+    assert out3.state.matches(m, "escalated")
+}
+
+test "choice state routes to the first enabled branch" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "choice",
+        initial: "routing",
+        context: std.json.Value.parse("{\"vip\":true}")?,
+        states: [
+            xstate.StateNodeConfig {
+                key: "routing",
+                kind: .Choice,
+                choice: [
+                    xstate.ChoiceBranch {
+                        guard: xstate.Guard.Expr { expr: path("context.vip") },
+                        target: "vipFlow",
+                    },
+                    xstate.ChoiceBranch { target: "standardFlow" },
+                ],
+            },
+            xstate.StateNodeConfig { key: "vipFlow" },
+            xstate.StateNodeConfig { key: "standardFlow" },
+        ],
+    })?
+    let out = m.initial(.Null)
+    assert out.state.matches(m, "vipFlow")
+}
+
+test "multiple raised events are processed in FIFO order" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "raises",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig {
+                    event: "go",
+                    target: "b",
+                    actions: [
+                        xstate.Action.Raise { event: xstate.Event.new("first") },
+                        xstate.Action.Raise { event: xstate.Event.new("second") },
+                    ],
+                }],
+            },
+            xstate.StateNodeConfig {
+                key: "b",
+                on: [
+                    xstate.TransitionConfig { event: "first", target: "c" },
+                    xstate.TransitionConfig { event: "second", target: "d" },
+                ],
+            },
+            xstate.StateNodeConfig {
+                key: "c",
+                on: [xstate.TransitionConfig { event: "second", target: "e" }],
+            },
+            xstate.StateNodeConfig {
+                key: "d",
+                on: [xstate.TransitionConfig { event: "first", target: "f" }],
+            },
+            xstate.StateNodeConfig { key: "e" },
+            xstate.StateNodeConfig { key: "f" },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("go"))
+    assert out2.state.matches(m, "e")
+}
+
+test "initial event carries input payload" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "init",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                entry: [xstate.Action.Assign {
+                    path: "seen",
+                    value: xstate.Expr.Path { path: "event.input" },
+                }],
+            },
+        ],
+    })?
+    let out = m.initial(std.json.Value.parse("{\"name\":\"Ada\"}")?)
+    assert out.state.context_get("seen") == std.json.Value.parse("{\"name\":\"Ada\"}")?
+}
+
+test "event expression includes type and payload" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "evt",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig {
+                    event: "go",
+                    actions: [xstate.Action.Assign {
+                        path: "evt",
+                        value: xstate.Expr.Path { path: "event" },
+                    }],
+                }],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.with_data("go", std.json.Value.parse("{\"n\":1}")?))
+    assert out2.state.context_get("evt") == std.json.Value.parse("{\"type\":\"go\",\"n\":1}")?
+}
+
+test "can returns false on a done snapshot" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "done",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig { event: "finish", target: "b" }],
+            },
+            xstate.StateNodeConfig { key: "b", kind: .Final },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("finish"))
+    assert out2.state.status is .Done
+    assert !m.can(out2.state, xstate.Event.new("finish"))
+}
+
+test "targetless transition with reenter does not exit or enter" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "targetless",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                entry: [exec("enter")],
+                exit: [exec("exit")],
+                on: [xstate.TransitionConfig {
+                    event: "ping",
+                    reenter: true,
+                    actions: [exec("ping")],
+                }],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    assert effect_names(out.effects) == ["enter"]
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("ping"))
+    assert effect_names(out2.effects) == ["ping"]
+}
+
+test "in and not guards check active state" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "in",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig {
+                    event: "go",
+                    target: "b",
+                    guard: xstate.Guard.In { state: "a" },
+                }],
+            },
+            xstate.StateNodeConfig {
+                key: "b",
+                on: [xstate.TransitionConfig {
+                    event: "back",
+                    target: "a",
+                    guard: xstate.Guard.Not { inner: std.Box.new(xstate.Guard.In { state: "a" }) },
+                }],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("go"))
+    assert out2.state.matches(m, "b")
+    let st2: xstate.MachineState = out2.state.clone()
+    let out3 = m.step(move st2, xstate.Event.new("back"))
+    assert out3.state.matches(m, "a")
+}
+
+test "numeric equality ignores number text and add concatenates with strings" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "ops",
+        initial: "a",
+        context: std.json.Value.parse("{\"n\":1,\"s\":\"x\"}")?,
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig {
+                    event: "go",
+                    actions: [
+                        xstate.Action.Assign {
+                            path: "context.eq",
+                            value: xstate.Expr.Call {
+                                op: .Eq,
+                                args: [
+                                    xstate.Expr.Literal { value: std.json.Value.parse("1")? },
+                                    xstate.Expr.Literal { value: std.json.Value.parse("1.0")? },
+                                ],
+                            },
+                        },
+                        xstate.Action.Assign {
+                            path: "context.cat",
+                            value: xstate.Expr.Call {
+                                op: .Add,
+                                args: [
+                                    xstate.Expr.Literal { value: std.json.Value.from_i64(1) },
+                                    xstate.Expr.Literal { value: .Str { value: "a" } },
+                                ],
+                            },
+                        },
+                    ],
+                }],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("go"))
+    assert out2.state.context_get("eq") == std.json.Value.parse("true")?
+    assert out2.state.context_get("cat") == std.json.Value.parse("\"1a\"")?
+}
+
+test "final states take no transitions" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "final_inert",
+        initial: "p",
+        states: [
+            xstate.StateNodeConfig {
+                key: "p",
+                kind: .Compound,
+                initial: "a",
+                states: [
+                    xstate.StateNodeConfig {
+                        key: "a",
+                        on: [xstate.TransitionConfig { event: "finish", target: "b" }],
+                    },
+                    xstate.StateNodeConfig {
+                        key: "b",
+                        kind: .Final,
+                        on: [xstate.TransitionConfig { event: "back", target: "a" }],
+                    },
+                ],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("finish"))
+    assert out2.state.matches(m, "p.b")
+    let st2: xstate.MachineState = out2.state.clone()
+    let out3 = m.step(move st2, xstate.Event.new("back"))
+    assert !out3.handled
+    assert out3.state.matches(m, "p.b")
+}
+
+test "root onError recovers an infinite transition" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "infinite_recover",
+        initial: "a",
+        max_iterations: 5,
+        context: std.json.Value.parse("{\"err\":\"\"}")?,
+        on_error: [xstate.TransitionConfig {
+            target: ".failed",
+            actions: [xstate.Action.Assign {
+                path: "err",
+                value: xstate.Expr.Path { path: "event.error" },
+            }],
+        }],
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                always: [xstate.TransitionConfig { target: "b" }],
+            },
+            xstate.StateNodeConfig {
+                key: "b",
+                always: [xstate.TransitionConfig { target: "a" }],
+            },
+            xstate.StateNodeConfig { key: "failed" },
+        ],
+    })?
+    let out = m.initial(.Null)
+    assert out.state.matches(m, "failed")
+    assert out.state.status is .Active
+    assert out.state.context_get("err") == std.json.Value.parse("\"InfiniteTransition\"")?
+}
+
+test "state onError recovers a stuck choice" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "choice_recover",
+        initial: "routing",
+        on_error: [xstate.TransitionConfig { target: ".failed" }],
+        states: [
+            xstate.StateNodeConfig {
+                key: "routing",
+                kind: .Choice,
+                choice: [xstate.ChoiceBranch {
+                    guard: xstate.Guard.Expr { expr: xstate.Expr.Literal { value: .Bool { value: false } } },
+                    target: "ok",
+                }],
+            },
+            xstate.StateNodeConfig { key: "ok" },
+            xstate.StateNodeConfig { key: "failed" },
+        ],
+    })?
+    let out = m.initial(.Null)
+    assert out.state.matches(m, "failed")
+    assert out.state.status is .Active
+}
+
+test "execution errors without onError still error the machine" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "infinite_error",
+        initial: "a",
+        max_iterations: 5,
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                always: [xstate.TransitionConfig { target: "b" }],
+            },
+            xstate.StateNodeConfig {
+                key: "b",
+                always: [xstate.TransitionConfig { target: "a" }],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    assert out.state.status is .Error
+    assert out.state.error == "InfiniteTransition"
+}
+
+test "always targetless context patch re-evaluates even when values are unchanged" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "always_same_context",
+        initial: "a",
+        max_iterations: 5,
+        context: std.json.Value.parse("{\"n\":1}")?,
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                always: [xstate.TransitionConfig {
+                    context: .Some(xstate.Expr.Object {
+                        keys: ["n"],
+                        values: [xstate.Expr.Literal { value: std.json.Value.from_i64(1) }],
+                    }),
+                }],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    assert out.state.status is .Error
+    assert out.state.error == "InfiniteTransition"
+}
+
+test "explicit execution error transitions do not recover without onError" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "infinite_explicit",
+        initial: "a",
+        max_iterations: 5,
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                always: [xstate.TransitionConfig { target: "b" }],
+                on: [xstate.TransitionConfig { event: "xstate.error.execution", target: "failed" }],
+            },
+            xstate.StateNodeConfig {
+                key: "b",
+                always: [xstate.TransitionConfig { target: "a" }],
+            },
+            xstate.StateNodeConfig { key: "failed" },
+        ],
+    })?
+    let out = m.initial(.Null)
+    assert out.state.status is .Error
+}
+
+test "top-level final state completes the machine with its output" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "machine_output",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig { event: "go", target: "done" }],
+            },
+            xstate.StateNodeConfig {
+                key: "done",
+                kind: .Final,
+                output: .Some(xstate.Expr.Literal { value: .Str { value: "ok" } }),
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("go"))
+    assert out2.state.status is .Done
+    assert out2.state.output == std.json.Value.parse("\"ok\"")?
+}
+
+test "root output mapper receives the final state output" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "root_output",
+        initial: "a",
+        output: .Some(xstate.Expr.Call {
+            op: .Concat,
+            args: [
+                xstate.Expr.Literal { value: .Str { value: "checkout: " } },
+                xstate.Expr.Path { path: "output" },
+            ],
+        }),
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig { event: "go", target: "done" }],
+            },
+            xstate.StateNodeConfig {
+                key: "done",
+                kind: .Final,
+                output: .Some(xstate.Expr.Literal { value: .Str { value: "paid" } }),
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("go"))
+    assert out2.state.status is .Done
+    assert out2.state.output == std.json.Value.parse("\"checkout: paid\"")?
+}
+
+test "parallel root does not surface aggregate output without a root mapper" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parallel_output",
+        kind: .Parallel,
+        states: [
+            xstate.StateNodeConfig {
+                key: "r1",
+                kind: .Compound,
+                initial: "a",
+                states: [
+                    xstate.StateNodeConfig {
+                        key: "a",
+                        on: [xstate.TransitionConfig { event: "go", target: "done" }],
+                    },
+                    xstate.StateNodeConfig {
+                        key: "done",
+                        kind: .Final,
+                        output: .Some(xstate.Expr.Literal { value: .Str { value: "one" } }),
+                    },
+                ],
+            },
+            xstate.StateNodeConfig {
+                key: "r2",
+                kind: .Compound,
+                initial: "a",
+                states: [
+                    xstate.StateNodeConfig {
+                        key: "a",
+                        on: [xstate.TransitionConfig { event: "go", target: "done" }],
+                    },
+                    xstate.StateNodeConfig {
+                        key: "done",
+                        kind: .Final,
+                        output: .Some(xstate.Expr.Literal { value: .Str { value: "two" } }),
+                    },
+                ],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("go"))
+    assert out2.state.status is .Done
+    assert out2.state.output is .Null
+}
+
+test "parallel root output mapper receives the aggregate output" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parallel_output_mapper",
+        kind: .Parallel,
+        output: .Some(xstate.Expr.Path { path: "output" }),
+        states: [
+            xstate.StateNodeConfig {
+                key: "r1",
+                kind: .Compound,
+                initial: "a",
+                states: [
+                    xstate.StateNodeConfig {
+                        key: "a",
+                        on: [xstate.TransitionConfig { event: "go", target: "done" }],
+                    },
+                    xstate.StateNodeConfig {
+                        key: "done",
+                        kind: .Final,
+                        output: .Some(xstate.Expr.Literal { value: .Str { value: "one" } }),
+                    },
+                ],
+            },
+            xstate.StateNodeConfig {
+                key: "r2",
+                kind: .Compound,
+                initial: "a",
+                states: [
+                    xstate.StateNodeConfig {
+                        key: "a",
+                        on: [xstate.TransitionConfig { event: "go", target: "done" }],
+                    },
+                    xstate.StateNodeConfig {
+                        key: "done",
+                        kind: .Final,
+                        output: .Some(xstate.Expr.Literal { value: .Str { value: "two" } }),
+                    },
+                ],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("go"))
+    assert out2.state.status is .Done
+    assert out2.state.output == std.json.Value.parse("{\"r1\":\"one\",\"r2\":\"two\"}")?
+}
+
+test "context merges ignore non-object patches like object spread" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "merge_spread",
+        initial: "a",
+        context: std.json.Value.parse("{\"a\":1}")?,
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [
+                    xstate.TransitionConfig {
+                        event: "bad",
+                        actions: [xstate.Action.AssignMerge {
+                            value: xstate.Expr.Literal { value: std.json.Value.parse("5")? },
+                        }],
+                    },
+                    xstate.TransitionConfig {
+                        event: "good",
+                        actions: [xstate.Action.AssignMerge {
+                            value: xstate.Expr.Literal { value: std.json.Value.parse("{\"b\":2}")? },
+                        }],
+                    },
+                ],
+            },
+        ],
+    })?
+    let out = m.initial(std.json.Value.parse("7")?)
+    assert xstate.json_equal(out.state.context, std.json.Value.parse("{\"a\":1}")?)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("bad"))
+    assert xstate.json_equal(out2.state.context, std.json.Value.parse("{\"a\":1}")?)
+    let st2: xstate.MachineState = out2.state.clone()
+    let out3 = m.step(move st2, xstate.Event.new("good"))
+    assert xstate.json_equal(out3.state.context, std.json.Value.parse("{\"a\":1,\"b\":2}")?)
+}
+
+test "onError recovers an infinite transition triggered by an event" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "event_infinite_recover",
+        initial: "a",
+        max_iterations: 5,
+        on_error: [xstate.TransitionConfig { target: ".failed" }],
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig { event: "go", target: "b" }],
+            },
+            xstate.StateNodeConfig {
+                key: "b",
+                always: [xstate.TransitionConfig { target: "c" }],
+            },
+            xstate.StateNodeConfig {
+                key: "c",
+                always: [xstate.TransitionConfig { target: "b" }],
+            },
+            xstate.StateNodeConfig { key: "failed" },
+        ],
+    })?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("go"))
+    assert out2.state.matches(m, "failed")
+    assert out2.state.status is .Active
+}
+
+test "self-target always without state change stops instead of looping" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "self_always",
+        initial: "a",
+        max_iterations: 5,
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                always: [xstate.TransitionConfig { target: "a" }],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    assert out.state.matches(m, "a")
+    assert out.state.status is .Active
+}
+
+test "self-target always with only an exec effect runs once" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "self_always_effect",
+        initial: "a",
+        max_iterations: 5,
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                always: [xstate.TransitionConfig {
+                    target: "a",
+                    actions: [xstate.Action.Exec {
+                        name: "tick",
+                        args: xstate.Expr.Literal { value: .Null },
+                    }],
+                }],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    assert out.state.matches(m, "a")
+    assert out.state.status is .Active
+    assert out.effects.len() == 1
+}
+
+test "self-target always with context changes keeps running until the guard fails" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "self_always_context",
+        initial: "a",
+        max_iterations: 20,
+        context: std.json.Value.parse("{\"n\":0}")?,
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                always: [xstate.TransitionConfig {
+                    target: "a",
+                    guard: xstate.Guard.Expr { expr: xstate.Expr.Call {
+                        op: .Lt,
+                        args: [
+                            xstate.Expr.Path { path: "context.n" },
+                            xstate.Expr.Literal { value: std.json.Value.parse("3")? },
+                        ],
+                    } },
+                    actions: [xstate.Action.Assign {
+                        path: "n",
+                        value: xstate.Expr.Call {
+                            op: .Add,
+                            args: [
+                                xstate.Expr.Path { path: "context.n" },
+                                xstate.Expr.Literal { value: std.json.Value.parse("1")? },
+                            ],
+                        },
+                    }],
+                }],
+            },
+        ],
+    })?
+    let out = m.initial(.Null)
+    assert out.state.matches(m, "a")
+    assert out.state.status is .Active
+    assert out.state.context_get("n") == std.json.Value.from_i64(3)
+}
+
+
+test "matches rejects empty and malformed paths" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {"id": "m", "initial": "a", "states": {"a": {}}}
+    """)?
+    let out = m.initial(.Null)
+    assert !m.matches(out.state, "")
+    assert !m.matches(out.state, ".")
+    assert !m.matches(out.state, "a.")
+    assert !m.matches(out.state, ".a")
+    assert !m.matches(out.state, "a..")
+    assert m.matches(out.state, "a")
+    assert m.matches(out.state, "#m.a")
+    assert m.matches(out.state, "#m")
+}
+
+test "event matches compares payload fields with primitive equality" {
+    let ev: xstate.Event = xstate.Event.with_data("go", std.json.Value.parse("{\"x\":1,\"data\":{\"a\":1}}")?)
+    assert xstate.Event.matches(ev, std.json.Value.parse("{\"x\":1}")?)
+    assert xstate.Event.matches(ev, std.json.Value.parse("{\"x\":1.0}")?)
+    assert !xstate.Event.matches(ev, std.json.Value.parse("{\"x\":2}")?)
+    assert !xstate.Event.matches(ev, std.json.Value.parse("{\"data\":{\"a\":1}}")?)
+    assert !xstate.Event.matches(ev, std.json.Value.parse("{\"missing\":null}")?)
+}
+
+test "merge_context overwrites existing keys without duplicates" {
+    let base: std.json.Value = std.json.Value.parse("{\"a\":1,\"b\":2}")?
+    let patch: std.json.Value = std.json.Value.parse("{\"a\":10,\"c\":3}")?
+    let merged: std.json.Value = xstate.merge_context(base, patch)
+    assert xstate.json_equal(merged, std.json.Value.parse("{\"a\":10,\"b\":2,\"c\":3}")?)
+}
+
+
+test "check reports accepted, rejected, partial, and unhandled" {
+    let accepted: xstate.Machine = xstate.machineFromJSON("""
+    {"id": "m", "initial": "a", "states": {"a": {"on": {"go": {"target": "b"}}}, "b": {}}}
+    """)?
+    let out = accepted.initial(.Null)
+    let res = accepted.check(out.state, xstate.Event.new("go"))
+    assert res.status is .Accepted
+    assert res.rejections.len() == 0
+    assert accepted.can(out.state, xstate.Event.new("go"))
+
+    let rejected: xstate.Machine = xstate.machineFromJSON("""
+    {"id": "m", "initial": "a", "states": {"a": {"on": {"go": {"reject": [{"type": "no"}]}}}, "b": {}}}
+    """)?
+    let out = rejected.initial(.Null)
+    let res = rejected.check(out.state, xstate.Event.new("go"))
+    assert res.status is .Rejected
+    assert res.rejections.len() == 1
+    let g = res.rejections.get_cloned(0) ?? xstate.RejectionGroup { source: "", reasons: [] }
+    assert g.source == "m.a"
+    assert g.reasons.len() == 1
+    assert xstate.json_equal(g.reasons.get_cloned(0) ?? .Null, std.json.Value.parse("{\"type\":\"no\"}")?)
+    assert !rejected.can(out.state, xstate.Event.new("go"))
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = rejected.step(move st, xstate.Event.new("go"))
+    assert out2.handled
+    assert out2.state.matches(rejected, "a")
+    assert effect_names(out2.effects) == ["emit"]
+    let has_rejection: bool = false
+    for e in out2.effects {
+        if e is xstate.Effect.Emit { event } && event.kind == "xstate.rejection" {
+            has_rejection = true
+            assert event.get("event") is .Some(ev) && ev.get_view("type") is .Some(t) && t.to_owned() == .Str { value: "go" }
+            assert event.get("rejections") is .Some(rs) && rs.len() == 1
+        }
+    }
+    assert has_rejection
+
+    let partial: xstate.Machine = xstate.machineFromJSON("""
+    {"id": "m", "type": "parallel", "states": {
+      "r1": {"initial": "a", "states": {"a": {"on": {"go": {"reject": [{"type": "r1.no"}]}}}}},
+      "r2": {"initial": "c", "states": {"c": {"on": {"go": {"target": "d"}}}, "d": {}}}
+    }}
+    """)?
+    let out = partial.initial(.Null)
+    let res = partial.check(out.state, xstate.Event.new("go"))
+    assert res.status is .Partial
+    assert res.rejections.len() == 1
+    assert partial.can(out.state, xstate.Event.new("go"))
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = partial.step(move st, xstate.Event.new("go"))
+    assert out2.state.matches(partial, "r1.a")
+    assert out2.state.matches(partial, "r2.d")
+    assert effect_names(out2.effects) == ["emit"]
+
+    let unhandled: xstate.Machine = xstate.machineFromJSON("""
+    {"id": "m", "initial": "a", "states": {"a": {}}}
+    """)?
+    let out = unhandled.initial(.Null)
+    assert unhandled.check(out.state, xstate.Event.new("go")).status is .Unhandled
+    assert !unhandled.can(out.state, xstate.Event.new("go"))
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = unhandled.step(move st, xstate.Event.new("go"))
+    assert !out2.handled
+
+    let terminal: xstate.Machine = xstate.machineFromJSON("""
+    {"id": "m", "initial": "a", "states": {"a": {"type": "final"}}}
+    """)?
+    let out = terminal.initial(.Null)
+    assert out.state.status is .Done
+    assert terminal.check(out.state, xstate.Event.new("go")).status is .Unhandled
+    assert !terminal.can(out.state, xstate.Event.new("go"))
+}
+
+test "rejecting transitions cannot declare target, context, actions, or reenter" {
+    let cases: Vec<str> = [
+        "{\"id\":\"m\",\"initial\":\"a\",\"states\":{\"a\":{\"on\":{\"go\":{\"target\":\"b\",\"reject\":[{\"type\":\"no\"}]}}},\"b\":{}}}",
+        "{\"id\":\"m\",\"initial\":\"a\",\"states\":{\"a\":{\"on\":{\"go\":{\"context\":{\"x\":1},\"reject\":[{\"type\":\"no\"}]}}}}}",
+        "{\"id\":\"m\",\"initial\":\"a\",\"states\":{\"a\":{\"on\":{\"go\":{\"actions\":[{\"type\":\"exec\",\"name\":\"x\"}],\"reject\":[{\"type\":\"no\"}]}}}}}",
+        "{\"id\":\"m\",\"initial\":\"a\",\"states\":{\"a\":{\"on\":{\"go\":{\"target\":\"a\",\"reenter\":true,\"reject\":[{\"type\":\"no\"}]}}}}}",
+    ]
+    for c in cases {
+        let rejected: bool = try {
+            let _m = xstate.machineFromJSON(c)?
+            false
+        } catch {
+            xstate.MachineError.InvalidConfig { .. } => true
+            e => fail e
+        }
+        assert rejected
+    }
+}
+
+
+test "partial rejection emits the rejection effect after accepted transition effects" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {"id": "m", "type": "parallel", "states": {
+      "r1": {"initial": "a", "states": {"a": {"on": {"go": {"reject": [{"type": "r1.no"}]}}}}},
+      "r2": {"initial": "c", "states": {"c": {"on": {"go": {"target": "d", "actions": [{"type": "exec", "name": "moved"}]}}}, "d": {}}}
+    }}
+    """)?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("go"))
+    assert out2.state.matches(m, "r2.d")
+    assert effect_names(out2.effects) == ["moved", "emit"]
+}

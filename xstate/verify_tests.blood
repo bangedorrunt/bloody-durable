@@ -1,0 +1,196 @@
+namespace xstate.tests
+
+/// A machine plus the event representatives to explore.
+pub struct MachineModel {
+    pub machine: xstate.Machine,
+    pub events: Vec<xstate.Event>,
+    pub input: std.json.Value = .Null
+}
+
+/// A machine snapshot with a canonical key for `Eq`/`Hash` in `verify`.
+pub struct ModelState {
+    pub key: str
+    pub state: xstate.MachineState
+}
+
+impl std.Eq for ModelState {
+    fn eq(a: Self, b: Self) -> bool {
+        a.key == b.key
+    }
+}
+
+impl std.Hash for ModelState {
+    fn hash(v: Self) -> u64 {
+        v.key.hash()
+    }
+}
+
+priv fn status_name(s: xstate.Status) -> str {
+    match s {
+        .Active => "active",
+        .Done => "done",
+        .Error => "error",
+        .Stopped => "stopped",
+    }
+}
+
+/// Canonical key over active nodes, context, status, output, history, and error.
+pub fn model_key(state: xstate.MachineState) -> str {
+    let s: str = ""
+    s.push("a:")
+    for a in state.active {
+        s.push_u64(a)
+        s.push(",")
+    }
+    s.push("|c:")
+    s.push(std.json.Value.encode(state.context))
+    s.push("|s:")
+    s.push(status_name(state.status))
+    s.push("|o:")
+    s.push(std.json.Value.encode(state.output))
+    s.push("|h:")
+    let keys: Vec<str> = state.history.keys()
+    keys.sort()
+    for k in keys {
+        s.push(k)
+        s.push("=")
+        if state.history.lookup_str(k) is .Some(v) {
+            for x in v {
+                s.push_u64(x)
+                s.push(",")
+            }
+        }
+        s.push(";")
+    }
+    s.push("|e:")
+    s.push(state.error)
+    s
+}
+
+impl verify.Model<ModelState, xstate.Event> for MachineModel {
+    fn init(m: Self, mut out: Vec<ModelState>) {
+        let o = m.machine.initial(m.input)
+        out.push(ModelState { key: model_key(o.state), state: o.state })
+    }
+
+    fn actions(m: Self, _s: ModelState, mut out: Vec<xstate.Event>) {
+        for ev in m.events {
+            out.push(ev.clone())
+        }
+    }
+
+    fn step(m: Self, s: ModelState, a: xstate.Event) -> Option<ModelState> {
+        let st: xstate.MachineState = s.state.clone()
+        let out = m.machine.step(move st, a)
+        if !out.handled { return .None }
+        .Some(ModelState { key: model_key(out.state), state: out.state })
+    }
+
+    fn check(_m: Self, s: ModelState, mut broken: Vec<verify.FailureId>) {
+        if s.state.status is .Error {
+            broken.push(verify.FailureId.invariant("machine", verify.FailureKind.Custom("error")))
+        }
+        if s.state.active.len() == 0 {
+            broken.push(verify.FailureId.invariant("machine", verify.FailureKind.Custom("no_active_state")))
+        }
+    }
+}
+
+impl verify.Named<xstate.Event> for MachineModel {
+    fn action_name(_m: Self, a: xstate.Event) -> str {
+        a.kind.clone()
+    }
+}
+
+
+test "verify explores every reachable state of a breaker machine" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "breaker",
+      "initial": "closed",
+      "context": { "failures": 0 },
+      "states": {
+        "closed": {
+          "on": {
+            "fail": {
+              "guard": { "op": "lt", "args": [ { "path": "context.failures" }, { "literal": 2 } ] },
+              "actions": [
+                { "type": "assign", "path": "failures", "value": { "op": "add", "args": [ { "path": "context.failures" }, { "literal": 1 } ] } }
+              ]
+            },
+            "trip": {
+              "guard": { "op": "ge", "args": [ { "path": "context.failures" }, { "literal": 2 } ] },
+              "target": "open"
+            }
+          }
+        },
+        "open": {
+          "on": {
+            "cooldown": { "target": "halfOpen" }
+          }
+        },
+        "halfOpen": {
+          "on": {
+            "probeOk": { "target": "closed", "actions": [ { "type": "assign", "path": "failures", "value": { "literal": 0 } } ] },
+            "probeFail": { "target": "open" }
+          }
+        }
+      }
+    }
+    """)?
+    let model = MachineModel {
+        machine: m,
+        events: [
+            xstate.Event.new("fail"),
+            xstate.Event.new("trip"),
+            xstate.Event.new("cooldown"),
+            xstate.Event.new("probeOk"),
+            xstate.Event.new("probeFail"),
+        ],
+    }
+    let sp = verify.spec<MachineModel, ModelState, xstate.Event>(model)
+    let explored = sp.try_explore(.{ name: "breaker", deadlock: false })
+    assert explored.verdict is .Proved { .. }
+    assert explored.space.states_len() >= 4
+}
+
+test "machine to_mermaid renders states and transitions" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "player",
+      "initial": "stopped",
+      "states": {
+        "stopped": { "on": { "play": { "target": "playing" } } },
+        "playing": { "on": { "stop": { "target": "stopped" } } }
+      }
+    }
+    """)?
+    let text: str = m.to_mermaid()
+    assert text.starts_with("stateDiagram-v2")
+    assert text.contains("player_stopped --> player_playing : play")
+    assert text.contains("player_playing --> player_stopped : stop")
+}
+
+
+test "verify model uses input for the initial snapshot" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "input_model",
+      "initial": "a",
+      "context": { "n": 0 },
+      "states": {
+        "a": { "on": { "go": { "target": "b", "guard": { "op": "eq", "args": [ { "path": "context.n" }, { "literal": 5 } ] } } } },
+        "b": {}
+      }
+    }
+    """)?
+    let model = MachineModel {
+        machine: m,
+        events: [xstate.Event.new("go")],
+        input: std.json.Value.parse("{\"n\":5}")?,
+    }
+    let sp = verify.spec<MachineModel, ModelState, xstate.Event>(model)
+    let explored = sp.try_explore(.{ name: "input_model", deadlock: false })
+    assert explored.verdict is .Proved { .. }
+    assert explored.space.states_len() >= 2
+}

@@ -1,0 +1,1545 @@
+/// JSON machine definitions: `machineFromJSON` parses an XState-shaped JSON
+/// config into a `Machine`, and `machineToJSON` serializes the config back.
+namespace xstate
+
+priv fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+priv fn jstr(v: std.json.Value, key: str) -> Option<str> {
+    if jget(v, key) is .Some(x) {
+        if x is .Str { value } { return .Some(value.clone()) }
+    }
+    .None
+}
+
+priv fn ju64(v: std.json.Value, key: str) -> Option<u64> {
+    if jget(v, key) is .Some(x) {
+        if x.as_u64() is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+
+priv fn jbool(v: std.json.Value, key: str) -> Option<bool> {
+    if jget(v, key) is .Some(x) {
+        if x.as_bool() is .Some(b) { return .Some(b) }
+    }
+    .None
+}
+
+priv fn jlist(v: std.json.Value, key: str) -> Option<Vec<std.json.Value>> {
+    if jget(v, key) is .Some(x) {
+        if x is .List { items } {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                out.push(items.get(i).clone())
+            }
+            return .Some(out)
+        }
+    }
+    .None
+}
+
+priv fn jkeys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            out.push(keys.get(i).clone())
+        }
+    }
+    out
+}
+
+priv fn jvals(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .Object { values, .. } {
+        for i in 0..values.len() {
+            out.push(values.get(i).clone())
+        }
+    }
+    out
+}
+
+priv fn jis_object(v: std.json.Value) -> bool {
+    v is .Object { .. }
+}
+
+priv fn jis_null(v: std.json.Value) -> bool {
+    v is .Null
+}
+
+priv fn jis_false(v: std.json.Value) -> bool {
+    if v is .Bool { value } { !value } else { false }
+}
+
+priv fn parse_op(name: str) -> Op {
+    match name {
+        "add" | "+" => .Add,
+        "sub" | "-" => .Sub,
+        "mul" | "*" => .Mul,
+        "div" | "/" => .Div,
+        "mod" | "%" => .Mod,
+        "eq" | "==" => .Eq,
+        "ne" | "!=" => .Ne,
+        "lt" | "<" => .Lt,
+        "le" | "<=" => .Le,
+        "gt" | ">" => .Gt,
+        "ge" | ">=" => .Ge,
+        "and" | "&&" => .And,
+        "or" | "||" => .Or,
+        "not" | "!" => .Not,
+        "neg" => .Neg,
+        "concat" => .Concat,
+        "len" => .Len,
+        "coalesce" | "??" => .Coalesce,
+        _ => .Eq,
+    }
+}
+
+priv fn op_name(op: Op) -> str {
+    match op {
+        .Add => "add",
+        .Sub => "sub",
+        .Mul => "mul",
+        .Div => "div",
+        .Mod => "mod",
+        .Eq => "eq",
+        .Ne => "ne",
+        .Lt => "lt",
+        .Le => "le",
+        .Gt => "gt",
+        .Ge => "ge",
+        .And => "and",
+        .Or => "or",
+        .Not => "not",
+        .Neg => "neg",
+        .Concat => "concat",
+        .Len => "len",
+        .Coalesce => "coalesce",
+    }
+}
+
+priv fn parse_expr(v: std.json.Value) -> Expr {
+    if jis_object(v) {
+        if jget(v, "literal") is .Some(x) {
+            return Expr.Literal { value: x }
+        }
+        if jstr(v, "path") is .Some(p) {
+            return Expr.Path { path: p }
+        }
+        if jstr(v, "op") is .Some(name) {
+            let args: Vec<Expr> = []
+            if jlist(v, "args") is .Some(items) {
+                for item in items {
+                    args.push(parse_expr(item))
+                }
+            }
+            return Expr.Call { op: parse_op(name), args }
+        }
+        if jget(v, "object") is .Some(obj) {
+            let keys: Vec<str> = []
+            let values: Vec<Expr> = []
+            for k in jkeys(obj) {
+                keys.push(k.clone())
+                values.push(parse_expr(jget(obj, k) ?? .Null))
+            }
+            return Expr.Object { keys, values }
+        }
+        if jlist(v, "list") is .Some(items) {
+            let out: Vec<Expr> = []
+            for item in items {
+                out.push(parse_expr(item))
+            }
+            return Expr.List { items: out }
+        }
+    }
+    Expr.Literal { value: v.clone() }
+}
+
+priv fn parse_guard(v: std.json.Value) -> Guard {
+    if v is .Null { return .Always }
+    if v is .Str { value } {
+        return Guard.Named { name: value.clone(), params: .None }
+    }
+    if v is .Bool { value } {
+        if value { return .Always }
+        return Guard.Expr { expr: Expr.Literal { value: .Bool { value: false } } }
+    }
+    if jis_object(v) {
+        if jget(v, "when") is .Some(w) { return parse_guard(w) }
+        if jstr(v, "in") is .Some(state) { return Guard.In { state } }
+        if jget(v, "expr") is .Some(e) { return Guard.Expr { expr: parse_expr(e) } }
+        if jget(v, "always") is .Some(_) { return .Always }
+        if jstr(v, "type") is .Some(ty) {
+            if ty == "@xstate.not" || ty == "not" {
+                if jget(v, "params") is .Some(p) {
+                    if jget(p, "guard") is .Some(inner) {
+                        return Guard.Not { inner: std.Box.new(parse_guard(inner)) }
+                    }
+                }
+                if jget(v, "guard") is .Some(inner) {
+                    return Guard.Not { inner: std.Box.new(parse_guard(inner)) }
+                }
+                return .Always
+            }
+            if ty == "@xstate.stateIn" || ty == "stateIn" {
+                if jget(v, "params") is .Some(p) {
+                    if jstr(p, "stateId") is .Some(sid) {
+                        let ref: str = if sid.starts_with("#") { sid.clone() } else { let r: str = "#"; r.push(sid); r }
+                        return Guard.In { state: ref }
+                    }
+                }
+                if jstr(v, "stateId") is .Some(sid) {
+                    let ref: str = if sid.starts_with("#") { sid.clone() } else { let r: str = "#"; r.push(sid); r }
+                    return Guard.In { state: ref }
+                }
+                return Guard.In { state: "" }
+            }
+            if ty == "and" || ty == "or" {
+                let gs: Vec<Guard> = []
+                let list_opt: Option<std.json.Value> = if jget(v, "guards") is .Some(list) {
+                    .Some(list)
+                } else if jget(v, "params") is .Some(p) && jget(p, "guards") is .Some(list) {
+                    .Some(list)
+                } else {
+                    .None
+                }
+                if list_opt is .Some(list) {
+                    if list is .List { items } {
+                        for i in 0..items.len() {
+                            gs.push(parse_guard(items.get(i).clone()))
+                        }
+                    }
+                }
+                if ty == "and" { return Guard.And { guards: gs } }
+                return Guard.Or { guards: gs }
+            }
+            if ty == "expr" {
+                if jget(v, "expr") is .Some(e) { return Guard.Expr { expr: parse_expr(e) } }
+            }
+            if ty == "always" { return .Always }
+            if ty == "in" {
+                if jstr(v, "state") is .Some(sid) { return Guard.In { state: sid } }
+            }
+            let params: Option<Expr> = if jget(v, "params") is .Some(p) { .Some(parse_expr(p)) } else { .None }
+            return Guard.Named { name: ty, params }
+        }
+        return Guard.Expr { expr: parse_expr(v) }
+    }
+    .Always
+}
+
+priv fn parse_event(v: std.json.Value) -> Event {
+    if v is .Str { value } {
+        return Event.new(value)
+    }
+    if jis_object(v) {
+        let kind: str = jstr(v, "type") ?? ""
+        let o = std.json.object()
+        for k in jkeys(v) {
+            if k == "type" { continue }
+            o.push(k.clone(), jget(v, k) ?? .Null)
+        }
+        return Event.with_data(kind, o.finish())
+    }
+    Event.new("")
+}
+
+priv fn parse_action(v: std.json.Value) -> Action {
+    if v is .Str { value } {
+        return Action.Exec { name: value.clone(), args: Expr.Literal { value: .Null } }
+    }
+    if jis_object(v) {
+        let ty: str = jstr(v, "type") ?? ""
+        if ty == "@xstate.assign" {
+            let value: Expr = if jget(v, "context") is .Some(c) {
+                parse_expr(c)
+            } else {
+                Expr.Literal { value: .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+            }
+            return Action.AssignMerge { value }
+        }
+        if ty == "@xstate.raise" {
+            let ev: Event = if jget(v, "event") is .Some(e) { parse_event(e) } else { Event.new("") }
+            if jget(v, "delay") is .Some(d) {
+                return Action.TimerStart {
+                    id: jstr(v, "id") ?? "",
+                    delay_ms: parse_delay_value(d),
+                    event: ev,
+                }
+            }
+            return Action.Raise { event: ev }
+        }
+        if ty == "@xstate.cancel" {
+            return Action.Cancel { id: jstr(v, "id") ?? "" }
+        }
+        if ty == "@xstate.log" {
+            let val: Expr = Expr.Literal { value: .Null }
+            let label: str = ""
+            if jget(v, "args") is .Some(a) {
+                if a is .List { items } {
+                    if items.len() > 0 { val = parse_expr(items.get(0).clone()) }
+                    if items.len() > 1 {
+                        if items.get(1).clone() is .Str { value } { label = value.clone() }
+                    }
+                }
+            }
+            return Action.Log { value: val, label }
+        }
+        if ty == "@xstate.emit" {
+            if jget(v, "event") is .Some(e) { return Action.Emit { event: parse_event(e) } }
+            return Action.Emit { event: Event.new("") }
+        }
+        if ty == "@xstate.sendTo" {
+            let target: str = jstr(v, "target") ?? jstr(v, "to") ?? ""
+            if jget(v, "event") is .Some(e) { return Action.SendTo { target, event: parse_event(e) } }
+            return Action.SendTo { target, event: Event.new("") }
+        }
+        if ty == "@xstate.spawn" {
+            return Action.Spawn {
+                id: jstr(v, "id") ?? "",
+                src: jstr(v, "src") ?? "",
+                input: parse_expr(jget(v, "input") ?? .Null),
+            }
+        }
+        if ty == "@xstate.stop" {
+            return Action.Stop { id: jstr(v, "id") ?? "" }
+        }
+        if ty == "assign" {
+            let value: Expr = parse_expr(jget(v, "value") ?? .Null)
+            if jstr(v, "path") is .Some(p) {
+                return Action.Assign { path: p, value }
+            }
+            return Action.AssignMerge { value }
+        }
+        if ty == "assignMerge" {
+            return Action.AssignMerge { value: parse_expr(jget(v, "value") ?? .Null) }
+        }
+        if ty == "raise" {
+            if jget(v, "event") is .Some(ev) {
+                if ev is .Str { value } {
+                    return Action.Raise { event: Event.new(value) }
+                }
+                return Action.Raise { event: parse_event(ev) }
+            }
+            let kind: str = jstr(v, "kind") ?? ""
+            if jget(v, "data") is .Some(d) {
+                return Action.RaiseExpr { kind, data: parse_expr(d) }
+            }
+            return Action.Raise { event: Event.new(kind) }
+        }
+        if ty == "sendTo" {
+            let target: str = jstr(v, "target") ?? ""
+            if jget(v, "event") is .Some(ev) {
+                return Action.SendTo { target, event: parse_event(ev) }
+            }
+            let kind: str = jstr(v, "kind") ?? ""
+            if jget(v, "data") is .Some(d) {
+                return Action.SendToExpr { target, kind, data: parse_expr(d) }
+            }
+            return Action.SendTo { target, event: Event.new(kind) }
+        }
+        if ty == "emit" {
+            if jget(v, "event") is .Some(ev) {
+                return Action.Emit { event: parse_event(ev) }
+            }
+            let kind: str = jstr(v, "kind") ?? ""
+            if jget(v, "data") is .Some(d) {
+                return Action.EmitExpr { kind, data: parse_expr(d) }
+            }
+            return Action.Emit { event: Event.new(kind) }
+        }
+        if ty == "spawn" {
+            return Action.Spawn {
+                id: jstr(v, "id") ?? "",
+                src: jstr(v, "src") ?? "",
+                input: parse_expr(jget(v, "input") ?? .Null),
+            }
+        }
+        if ty == "stop" {
+            return Action.Stop { id: jstr(v, "id") ?? "" }
+        }
+        if ty == "cancel" {
+            return Action.Cancel { id: jstr(v, "id") ?? "" }
+        }
+        if ty == "timerStart" {
+            let ev: Event = if jget(v, "event") is .Some(e) { parse_event(e) } else { Event.new("") }
+            return Action.TimerStart {
+                id: jstr(v, "id") ?? "",
+                delay_ms: parse_delay_value(jget(v, "delay") ?? .Null),
+                event: ev,
+            }
+        }
+        if ty == "exec" {
+            return Action.Exec {
+                name: jstr(v, "name") ?? "",
+                args: parse_expr(jget(v, "args") ?? .Null),
+            }
+        }
+        if ty == "log" {
+            return Action.Log {
+                value: parse_expr(jget(v, "value") ?? .Null),
+                label: jstr(v, "label") ?? "",
+            }
+        }
+        return Action.Exec { name: ty, args: parse_expr(jget(v, "params") ?? .Null) }
+    }
+    Action.Exec { name: "", args: Expr.Literal { value: .Null } }
+}
+
+priv fn parse_actions(v: std.json.Value) -> Vec<Action> {
+    let out: Vec<Action> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            out.push(parse_action(items.get(i).clone()))
+        }
+        return out
+    }
+    if !(v is .Null) {
+        out.push(parse_action(v))
+    }
+    out
+}
+
+priv fn parse_target_str(v: std.json.Value) -> str {
+    if v is .Str { value } {
+        return value.clone()
+    }
+    if v is .List { items } {
+        let out: str = ""
+        for i in 0..items.len() {
+            let item: std.json.Value = items.get(i).clone()
+            if item is .Str { value } {
+                if out.len() > 0 { out.push(",") }
+                out.push(value)
+            }
+        }
+        return out
+    }
+    ""
+}
+
+priv fn parse_transition(v: std.json.Value, event: str) -> Vec<TransitionConfig> {
+    let out: Vec<TransitionConfig> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let item: std.json.Value = items.get(i).clone()
+            for tc in parse_transition(item, event) {
+                out.push(tc.clone())
+            }
+        }
+        return out
+    }
+    if jis_null(v) || jis_false(v) {
+        out.push(TransitionConfig { event: event.clone(), forbidden: true })
+        return out
+    }
+    if v is .Str { value } {
+        out.push(TransitionConfig { event: event.clone(), target: value.clone() })
+        return out
+    }
+    if jis_object(v) {
+        let target: str = if jget(v, "target") is .Some(t) { parse_target_str(t) } else { "" }
+        let guard: Guard = if jget(v, "guard") is .Some(g) { parse_guard(g) } else { .Always }
+        let actions: Vec<Action> = if jget(v, "actions") is .Some(a) { parse_actions(a) } else { [] }
+        let context: Option<Expr> = if jget(v, "context") is .Some(c) { .Some(parse_expr(c)) } else { .None }
+        let reenter: bool = jbool(v, "reenter") ?? false
+        let matches: Option<std.json.Value> = jget(v, "matches")
+        let forbidden: bool = jbool(v, "forbidden") ?? false
+        let description: str = jstr(v, "description") ?? ""
+        let reject: Vec<std.json.Value> = []
+        if jget(v, "reject") is .Some(r) {
+            if r is .List { items } {
+                for i in 0..items.len() {
+                    reject.push(items.get(i).clone())
+                }
+            } else if jis_object(r) {
+                reject.push(r.clone())
+            }
+        }
+        out.push(TransitionConfig {
+            event: event.clone(),
+            target,
+            guard,
+            actions,
+            context,
+            reenter,
+            matches,
+            forbidden,
+            delay_ms: 0,
+            delay_name: "",
+            description,
+            reject,
+        })
+        return out
+    }
+    out
+}
+
+priv fn parse_delay_value(v: std.json.Value) -> u64 {
+    if v is .Str { value } {
+        return parse_delay_ms(value) ?? 0
+    }
+    if v.as_u64() is .Some(n) { return n }
+    if v.as_f64() is .Some(f) {
+        if f >= 0.0 { return f.to_u64() }
+        return 0
+    }
+    0
+}
+
+priv fn is_digit_byte(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow => .None }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn parse_delay_ms(key: str) -> Option<u64> {
+    let k: str = key.trim()
+    if k == "" { return .None }
+    let parsed: Option<u64> = parse_u64_opt(k)
+    if parsed is .Some(n) { return .Some(n) }
+    let fparsed: Option<f64> = parse_f64_opt(k)
+    if fparsed is .Some(f) {
+        if f >= 0.0 { return .Some(f.to_u64()) }
+    }
+    let n: u64 = k.len()
+    if n >= 3 {
+        let a: u8 = k.byte(n - 2u64)
+        let b: u8 = k.byte(n - 1u64)
+        if (a == 'm' || a == 'M') && (b == 's' || b == 'S') {
+            let digits: bool = true
+            for i in 0..n - 2u64 {
+                if !is_digit_byte(k.byte(i)) { digits = false; break }
+            }
+            if digits {
+                let num: str = k[0..n - 2u64].clone()
+                if parse_u64_opt(num) is .Some(ms) { return .Some(ms) }
+            }
+        }
+    }
+    if n >= 2 {
+        let last: u8 = k.byte(n - 1u64)
+        if last == 's' || last == 'S' {
+            let body: str = k[0..n - 1u64].clone()
+            let valid: bool = body.len() > 0
+            let dots: u64 = 0u64
+            let digits: u64 = 0u64
+            for i in 0..body.len() {
+                let c: u8 = body.byte(i)
+                if is_digit_byte(c) { digits += 1u64 }
+                else if c == '.' { dots += 1u64 }
+                else { valid = false; break }
+            }
+            if valid && digits > 0 && dots <= 1u64 {
+                if parse_f64_opt(body) is .Some(sec) {
+                    if sec >= 0.0 { return .Some((sec * 1000.0).to_u64()) }
+                }
+            }
+        }
+    }
+    if k.byte(0) == 'P' || k.byte(0) == 'p' {
+        return parse_iso_duration(k)
+    }
+    parse_shorthand_duration(k)
+}
+
+priv fn parse_iso_duration(k: str) -> Option<u64> {
+    let n: u64 = k.len()
+    if n < 2u64 { return .None }
+    let first: u8 = k.byte(0)
+    if !(first == 'P' || first == 'p') { return .None }
+    let total: f64 = 0.0
+    let saw: bool = false
+    let in_time: bool = false
+    let last_rank: i64 = -1
+    let i: u64 = 1u64
+    while i < n {
+        let c: u8 = k.byte(i)
+        if c == 'T' || c == 't' {
+            if in_time { return .None }
+            in_time = true
+            i += 1u64
+            continue
+        }
+        let num: str = ""
+        let digits: u64 = 0u64
+        while i < n && is_digit_byte(k.byte(i)) {
+            num.push(k[i..i + 1u64].clone())
+            digits += 1u64
+            i += 1u64
+        }
+        if digits == 0 { return .None }
+        if i < n && (k.byte(i) == '.' || k.byte(i) == ',') {
+            num.push(".")
+            i += 1u64
+            let frac: u64 = 0u64
+            while i < n && is_digit_byte(k.byte(i)) {
+                num.push(k[i..i + 1u64].clone())
+                frac += 1u64
+                i += 1u64
+            }
+            if frac == 0 { return .None }
+        }
+        if i >= n { return .None }
+        let u: u8 = k.byte(i)
+        i += 1u64
+        let rank: i64 = 0
+        let mult: f64 = 0.0
+        if u == 'W' || u == 'w' {
+            if in_time { return .None }
+            rank = 0
+            mult = 604800000.0
+        } else if u == 'D' || u == 'd' {
+            if in_time { return .None }
+            rank = 1
+            mult = 86400000.0
+        } else if u == 'H' || u == 'h' {
+            if !in_time { return .None }
+            rank = 2
+            mult = 3600000.0
+        } else if u == 'M' || u == 'm' {
+            if !in_time { return .None }
+            rank = 3
+            mult = 60000.0
+        } else if u == 'S' || u == 's' {
+            if !in_time { return .None }
+            rank = 4
+            mult = 1000.0
+        } else {
+            return .None
+        }
+        if rank <= last_rank { return .None }
+        last_rank = rank
+        let value: f64 = parse_f64_opt(num) ?? 0.0
+        total += value * mult
+        saw = true
+    }
+    if !saw { return .None }
+    .Some(total.to_u64())
+}
+
+priv fn parse_shorthand_duration(k: str) -> Option<u64> {
+    let n: u64 = k.len()
+    if n == 0 { return .None }
+    let total: f64 = 0.0
+    let prev: f64 = 1e18
+    let i: u64 = 0u64
+    let saw: bool = false
+    while i < n {
+        let num: str = ""
+        let digits: u64 = 0u64
+        while i < n && is_digit_byte(k.byte(i)) {
+            num.push(k[i..i + 1u64].clone())
+            digits += 1u64
+            i += 1u64
+        }
+        let has_dot: bool = false
+        if i < n && k.byte(i) == '.' {
+            has_dot = true
+            if digits == 0 { num.push("0") }
+            num.push(".")
+            i += 1u64
+            let frac: u64 = 0u64
+            while i < n && is_digit_byte(k.byte(i)) {
+                num.push(k[i..i + 1u64].clone())
+                frac += 1u64
+                i += 1u64
+            }
+            if frac == 0 { return .None }
+        }
+        if digits == 0 && !has_dot { return .None }
+        if i >= n { return .None }
+        let c: u8 = k.byte(i)
+        let mult: f64 = 0.0
+        let unit_len: u64 = 1u64
+        if c == 'm' && i + 1u64 < n && k.byte(i + 1u64) == 's' {
+            mult = 1.0
+            unit_len = 2u64
+        } else if c == 'h' {
+            mult = 3600000.0
+        } else if c == 'm' {
+            mult = 60000.0
+        } else if c == 's' {
+            mult = 1000.0
+        } else {
+            return .None
+        }
+        i += unit_len
+        if mult >= prev { return .None }
+        if has_dot && i < n { return .None }
+        prev = mult
+        let value: f64 = parse_f64_opt(num) ?? 0.0
+        total += value * mult
+        saw = true
+    }
+    if !saw { return .None }
+    .Some(total.to_u64())
+}
+
+priv fn has_named_delay(delays: Vec<NamedDelay>, name: str) -> bool {
+    for d in delays {
+        if d.name == name { return true }
+    }
+    false
+}
+
+priv fn parse_after(v: std.json.Value, delays: Vec<NamedDelay>) -> Vec<AfterConfig> {
+    let out: Vec<AfterConfig> = []
+    for k in jkeys(v) {
+        let tv: std.json.Value = jget(v, k) ?? .Null
+        let tcs: Vec<TransitionConfig> = parse_transition(tv, "xstate.after")
+        let delay: Option<u64> = parse_delay_ms(k)
+        let numeric: bool = try {
+            let _ = std.num.parse_f64(k.trim())?
+            true
+        } catch {
+            std.Malformed { .. } => false
+        }
+        let named: bool = !numeric && has_named_delay(delays, k)
+        for tc in tcs {
+            if named {
+                out.push(AfterConfig { delay_ms: 0, delay_name: k.clone(), delay_key: k.clone(), transition: tc.clone() })
+            } else if delay is .Some(ms) {
+                let key: str = if numeric { "" } else { k.clone() }
+                out.push(AfterConfig { delay_ms: ms, delay_name: "", delay_key: key, transition: tc.clone() })
+            } else {
+                out.push(AfterConfig { delay_ms: 0, delay_name: k.clone(), delay_key: k.clone(), transition: tc.clone() })
+            }
+        }
+    }
+    out
+}
+
+priv fn is_expr_json(v: std.json.Value) -> bool {
+    if !jis_object(v) { return false }
+    if jget(v, "literal") is .Some(_) { return true }
+    if jstr(v, "path") is .Some(_) { return true }
+    if jstr(v, "op") is .Some(_) { return true }
+    if jget(v, "object") is .Some(_) { return true }
+    if jlist(v, "list") is .Some(_) { return true }
+    false
+}
+
+priv fn parse_timeout_config(v: std.json.Value, owner: std.json.Value, delays: Vec<NamedDelay>, event_name: str) -> Option<TimeoutConfig> {
+    if jis_null(v) || jis_false(v) { return .None }
+    let ms: u64 = 0
+    let dname: str = ""
+    let dexpr: Option<Expr> = .None
+    if v is .Str { value } {
+        if has_named_delay(delays, value) { dname = value.clone() }
+        else if parse_delay_ms(value) is .Some(n) { ms = n } else { dname = value.clone() }
+    } else if v.as_u64() is .Some(n) {
+        ms = n
+    } else if v.as_f64() is .Some(f) {
+        if f >= 0.0 { ms = f.to_u64() }
+    } else if jis_object(v) {
+        if jget(v, "duration") is .Some(dv) {
+            if is_expr_json(dv) {
+                dexpr = .Some(parse_expr(dv))
+            } else if dv is .Str { value } {
+                if has_named_delay(delays, value) { dname = value.clone() }
+                else if parse_delay_ms(value) is .Some(n) { ms = n } else { dname = value.clone() }
+            } else if dv.as_u64() is .Some(n) {
+                ms = n
+            } else if dv.as_f64() is .Some(f) {
+                if f >= 0.0 { ms = f.to_u64() }
+            }
+        } else if is_expr_json(v) {
+            dexpr = .Some(parse_expr(v))
+        }
+    }
+    let on_timeout: Vec<TransitionConfig> = if jget(owner, "onTimeout") is .Some(ot) {
+        parse_transition(ot, event_name)
+    } else { [] }
+    .Some(TimeoutConfig { delay_ms: ms, delay_name: dname, delay_expr: dexpr, transitions: on_timeout })
+}
+
+priv fn parse_invoke(v: std.json.Value) -> Vec<InvokeConfig> {
+    let out: Vec<InvokeConfig> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let item: std.json.Value = items.get(i).clone()
+            for inv in parse_invoke(item) {
+                out.push(inv.clone())
+            }
+        }
+        return out
+    }
+    if jis_object(v) {
+        let id: str = jstr(v, "id") ?? ""
+        let src: str = jstr(v, "src") ?? ""
+        let input: Option<Expr> = if jget(v, "input") is .Some(x) { .Some(parse_expr(x)) } else { .None }
+        let on_done: Vec<TransitionConfig> = if jget(v, "onDone") is .Some(x) {
+            parse_transition(x, "xstate.done.actor")
+        } else { [] }
+        let on_error: Vec<TransitionConfig> = if jget(v, "onError") is .Some(x) {
+            parse_transition(x, "xstate.error.actor")
+        } else { [] }
+        let timeout: Option<TimeoutConfig> = if jget(v, "timeout") is .Some(tv) && !jis_null(tv) && !jis_false(tv) {
+            parse_timeout_config(tv, v, [], "xstate.timeout.actor")
+        } else { .None }
+        out.push(InvokeConfig { id, src, input, on_done, on_error, timeout })
+    }
+    out
+}
+
+priv fn parse_choice(v: std.json.Value) -> Vec<ChoiceBranch> {
+    let out: Vec<ChoiceBranch> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            let item: std.json.Value = items.get(i).clone()
+            if jis_object(item) {
+                let guard: Guard = if jget(item, "guard") is .Some(g) {
+                    parse_guard(g)
+                } else if jget(item, "when") is .Some(g) {
+                    parse_guard(g)
+                } else {
+                    .Always
+                }
+                let target: str = if jget(item, "target") is .Some(t) { parse_target_str(t) } else { "" }
+                let context: Option<Expr> = if jget(item, "context") is .Some(c) { .Some(parse_expr(c)) } else { .None }
+                let reenter: bool = jbool(item, "reenter") ?? false
+                out.push(ChoiceBranch { guard, target, context, reenter })
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_route(v: std.json.Value) -> Option<RouteConfig> {
+    if jis_null(v) || jis_false(v) { return .None }
+    if v is .Bool { value } {
+        if value { return .Some(RouteConfig {}) }
+        return .None
+    }
+    if jis_object(v) {
+        let guard: Guard = if jget(v, "guard") is .Some(g) {
+            parse_guard(g)
+        } else if jget(v, "when") is .Some(g) {
+            parse_guard(g)
+        } else {
+            .Always
+        }
+        let context: Option<Expr> = if jget(v, "context") is .Some(c) { .Some(parse_expr(c)) } else { .None }
+        let input: Option<Expr> = if jget(v, "input") is .Some(i) { .Some(parse_expr(i)) } else { .None }
+        let reenter: bool = jbool(v, "reenter") ?? false
+        let description: str = jstr(v, "description") ?? ""
+        return .Some(RouteConfig { guard, context, input, reenter, description })
+    }
+    .None
+}
+
+priv fn parse_state(v: std.json.Value, key: str, delays: Vec<NamedDelay>) -> StateNodeConfig fails { MachineError } {
+    let id: str = jstr(v, "id") ?? ""
+    let ty: str = jstr(v, "type") ?? ""
+    let history: Option<std.json.Value> = jget(v, "history")
+    let kind: NodeKind = if ty == "parallel" { .Parallel }
+        else if ty == "final" { .Final }
+        else if ty == "choice" { .Choice }
+        else if ty == "history" {
+            if history is .Some(h) && h is .Str { value } && value == "deep" { .HistoryDeep } else { .HistoryShallow }
+        }
+        else if ty == "compound" { .Compound }
+        else if ty == "atomic" { .Atomic }
+        else if history is .Some(h) {
+            if h is .Str { value } && value == "deep" { .HistoryDeep } else { .HistoryShallow }
+        }
+        else { .Atomic }
+    let initial: str = jstr(v, "initial") ?? ""
+    let states: Vec<StateNodeConfig> = []
+    if jget(v, "states") is .Some(st) {
+        for k in jkeys(st) {
+            let child: std.json.Value = jget(st, k) ?? .Null
+            states.push(parse_state(child, k, delays)?)
+        }
+    }
+    let on: Vec<TransitionConfig> = []
+    if jget(v, "on") is .Some(onv) {
+        for k in jkeys(onv) {
+            let tv: std.json.Value = jget(onv, k) ?? .Null
+            for tc in parse_transition(tv, k) {
+                on.push(tc.clone())
+            }
+        }
+    }
+    let always: Vec<TransitionConfig> = if jget(v, "always") is .Some(av) {
+        parse_transition(av, "")
+    } else { [] }
+    let after: Vec<AfterConfig> = if jget(v, "after") is .Some(af) { parse_after(af, delays) } else { [] }
+    let timeout: Option<TimeoutConfig> = if jget(v, "timeout") is .Some(tv) {
+        parse_timeout_config(tv, v, delays, "xstate.timeout.state")
+    } else { .None }
+    let on_done: Vec<TransitionConfig> = if jget(v, "onDone") is .Some(od) {
+        parse_transition(od, "xstate.done.state")
+    } else { [] }
+    let on_error: Vec<TransitionConfig> = if jget(v, "onError") is .Some(oe) {
+        parse_transition(oe, "xstate.error.*")
+    } else { [] }
+    let entry: Vec<Action> = if jget(v, "entry") is .Some(e) { parse_actions(e) } else { [] }
+    let exit: Vec<Action> = if jget(v, "exit") is .Some(e) { parse_actions(e) } else { [] }
+    let invoke: Vec<InvokeConfig> = if jget(v, "invoke") is .Some(iv) { parse_invoke(iv) } else { [] }
+    let output: Option<Expr> = if jget(v, "output") is .Some(o) { .Some(parse_expr(o)) } else { .None }
+    let choice: Vec<ChoiceBranch> = if jget(v, "choice") is .Some(c) { parse_choice(c) } else { [] }
+    let history_target: str = if jget(v, "target") is .Some(t) { parse_target_str(t) } else { "" }
+    let description: str = jstr(v, "description") ?? ""
+    let route: Option<RouteConfig> = if jget(v, "route") is .Some(rv) { parse_route(rv) } else { .None }
+    StateNodeConfig {
+        key: key.clone(),
+        id,
+        kind,
+        initial,
+        states,
+        on,
+        always,
+        after,
+        timeout,
+        on_done,
+        on_error,
+        entry,
+        exit,
+        invoke,
+        output,
+        choice,
+        history_target,
+        description,
+        route,
+    }
+}
+
+/// Parses an XState-shaped JSON machine definition.
+pub fn machineFromJSON(text: str) -> Machine fails { MachineError } {
+    let v: std.json.Value = try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { .. } => fail MachineError.BadJson { detail: "invalid JSON" },
+    }
+    let cfg: MachineConfig = config_from_value(v)?
+    compile(cfg)?
+}
+
+priv fn config_from_value(v: std.json.Value) -> MachineConfig fails { MachineError } {
+    if !jis_object(v) {
+        fail MachineError.InvalidConfig { detail: "machine config must be an object" }
+    }
+    let id: str = jstr(v, "id") ?? ""
+    let version: str = jstr(v, "version") ?? ""
+    let ty: str = jstr(v, "type") ?? ""
+    let kind: NodeKind = if ty == "parallel" { .Parallel }
+        else if ty == "final" { .Final }
+        else if ty == "compound" { .Compound }
+        else if ty == "choice" { .Choice }
+        else if ty == "history" {
+            if jget(v, "history") is .Some(h) && h is .Str { value } && value == "deep" { .HistoryDeep } else { .HistoryShallow }
+        }
+        else { .Atomic }
+    let initial: str = jstr(v, "initial") ?? ""
+    let context: std.json.Value = jget(v, "context") ?? .Null
+    let delays: Vec<NamedDelay> = []
+    if jget(v, "delays") is .Some(dv) {
+        for k in jkeys(dv) {
+            let d: std.json.Value = jget(dv, k) ?? .Null
+            let ms: u64 = 0
+            let dexpr: Option<Expr> = .None
+            if d is .Str { value } {
+                ms = parse_delay_ms(value) ?? 0
+            } else if d.as_u64() is .Some(n) {
+                ms = n
+            } else if d.as_f64() is .Some(f) {
+                if f >= 0.0 { ms = f.to_u64() }
+            } else if jis_object(d) {
+                if jget(d, "duration") is .Some(dur) {
+                    if is_expr_json(dur) { dexpr = .Some(parse_expr(dur)) } else { ms = parse_delay_value(dur) }
+                } else if is_expr_json(d) {
+                    dexpr = .Some(parse_expr(d))
+                }
+            }
+            delays.push(NamedDelay { name: k.clone(), delay_ms: ms, delay_expr: dexpr })
+        }
+    }
+    let states: Vec<StateNodeConfig> = []
+    if jget(v, "states") is .Some(st) {
+        for k in jkeys(st) {
+            let child: std.json.Value = jget(st, k) ?? .Null
+            states.push(parse_state(child, k, delays)?)
+        }
+    }
+    let on: Vec<TransitionConfig> = []
+    if jget(v, "on") is .Some(onv) {
+        for k in jkeys(onv) {
+            let tv: std.json.Value = jget(onv, k) ?? .Null
+            for tc in parse_transition(tv, k) {
+                on.push(tc.clone())
+            }
+        }
+    }
+    let always: Vec<TransitionConfig> = if jget(v, "always") is .Some(av) {
+        parse_transition(av, "")
+    } else { [] }
+    let after: Vec<AfterConfig> = if jget(v, "after") is .Some(af) { parse_after(af, delays) } else { [] }
+    let on_error: Vec<TransitionConfig> = if jget(v, "onError") is .Some(oe) {
+        parse_transition(oe, "xstate.error.*")
+    } else { [] }
+    let timeout: Option<TimeoutConfig> = if jget(v, "timeout") is .Some(tv) {
+        parse_timeout_config(tv, v, delays, "xstate.timeout.state")
+    } else { .None }
+    let invoke: Vec<InvokeConfig> = if jget(v, "invoke") is .Some(iv) { parse_invoke(iv) } else { [] }
+    let entry: Vec<Action> = if jget(v, "entry") is .Some(e) { parse_actions(e) } else { [] }
+    let exit: Vec<Action> = if jget(v, "exit") is .Some(e) { parse_actions(e) } else { [] }
+    let output: Option<Expr> = if jget(v, "output") is .Some(o) { .Some(parse_expr(o)) } else { .None }
+    let max_iterations: u64 = if jget(v, "options") is .Some(opts) {
+        ju64(opts, "maxIterations") ?? 1000
+    } else { 1000 }
+    let guards: Vec<NamedGuard> = []
+    if jget(v, "guards") is .Some(gv) {
+        for k in jkeys(gv) {
+            let g: std.json.Value = jget(gv, k) ?? .Null
+            guards.push(NamedGuard { name: k.clone(), guard: parse_guard(g) })
+        }
+    }
+    let choice: Vec<ChoiceBranch> = if jget(v, "choice") is .Some(c) { parse_choice(c) } else { [] }
+    MachineConfig {
+        id,
+        version,
+        kind,
+        initial,
+        context,
+        states,
+        choice,
+        on,
+        always,
+        after,
+        on_error,
+        timeout,
+        invoke,
+        entry,
+        exit,
+        output,
+        max_iterations,
+        guards,
+        delays,
+    }
+}
+
+priv fn timeout_value(to: TimeoutConfig) -> std.json.Value {
+    if to.delay_expr is .Some(expr) {
+        return expr_to_value(expr)
+    }
+    if to.delay_name != "" {
+        return .Str { value: to.delay_name.clone() }
+    }
+    std.json.Value.from_u64(to.delay_ms)
+}
+
+priv fn expr_to_value(e: Expr) -> std.json.Value {
+    match e {
+        Expr.Literal { value } => {
+            let o = std.json.object()
+            o.push("literal", value)
+            o.finish()
+        },
+        Expr.Path { path } => {
+            let o = std.json.object()
+            o.push("path", .Str { value: path.clone() })
+            o.finish()
+        },
+        Expr.Call { op, args } => {
+            let o = std.json.object()
+            o.push("op", .Str { value: op_name(op) })
+            let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for a in args {
+                arr.push(expr_to_value(a))
+            }
+            o.push("args", .List { items: arr })
+            o.finish()
+        },
+        Expr.Object { keys, values } => {
+            let inner = std.json.object()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                inner.push(keys.get_cloned(i) ?? "", expr_to_value(values.get_cloned(i) ?? Expr.Literal { value: .Null }))
+            }
+            let o = std.json.object()
+            o.push("object", inner.finish())
+            o.finish()
+        },
+        Expr.List { items } => {
+            let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for it in items {
+                arr.push(expr_to_value(it))
+            }
+            let o = std.json.object()
+            o.push("list", .List { items: arr })
+            o.finish()
+        },
+    }
+}
+
+priv fn guard_to_value(g: Guard) -> std.json.Value {
+    match g {
+        Guard.Always => .Null,
+        Guard.Named { name, params } => {
+            if params is .Some(p) {
+                let o = std.json.object()
+                o.push("type", .Str { value: name.clone() })
+                o.push("params", expr_to_value(p))
+                o.finish()
+            } else {
+                .Str { value: name.clone() }
+            }
+        },
+        Guard.Expr { expr } => expr_to_value(expr),
+        Guard.In { state } => {
+            let o = std.json.object()
+            o.push("in", .Str { value: state.clone() })
+            o.finish()
+        },
+        Guard.Not { inner } => {
+            let o = std.json.object()
+            o.push("type", .Str { value: "@xstate.not" })
+            let p = std.json.object()
+            p.push("guard", guard_to_value(inner.get()))
+            o.push("params", p.finish())
+            o.finish()
+        },
+        Guard.And { guards } => {
+            let o = std.json.object()
+            o.push("type", .Str { value: "and" })
+            let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for x in guards { arr.push(guard_to_value(x)) }
+            o.push("guards", .List { items: arr })
+            o.finish()
+        },
+        Guard.Or { guards } => {
+            let o = std.json.object()
+            o.push("type", .Str { value: "or" })
+            let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for x in guards { arr.push(guard_to_value(x)) }
+            o.push("guards", .List { items: arr })
+            o.finish()
+        },
+    }
+}
+
+priv fn action_to_value(a: Action) -> std.json.Value {
+    let o = std.json.object()
+    match a {
+        Action.Assign { path, value } => {
+            o.push("type", .Str { value: "assign" })
+            o.push("path", .Str { value: path.clone() })
+            o.push("value", expr_to_value(value))
+        },
+        Action.AssignMerge { value } => {
+            o.push("type", .Str { value: "assignMerge" })
+            o.push("value", expr_to_value(value))
+        },
+        Action.Raise { event } => {
+            o.push("type", .Str { value: "raise" })
+            o.push("event", event_to_value(event))
+        },
+        Action.RaiseExpr { kind, data } => {
+            o.push("type", .Str { value: "raise" })
+            o.push("kind", .Str { value: kind.clone() })
+            o.push("data", expr_to_value(data))
+        },
+        Action.SendTo { target, event } => {
+            o.push("type", .Str { value: "sendTo" })
+            o.push("target", .Str { value: target.clone() })
+            o.push("event", event_to_value(event))
+        },
+        Action.SendToExpr { target, kind, data } => {
+            o.push("type", .Str { value: "sendTo" })
+            o.push("target", .Str { value: target.clone() })
+            o.push("kind", .Str { value: kind.clone() })
+            o.push("data", expr_to_value(data))
+        },
+        Action.Emit { event } => {
+            o.push("type", .Str { value: "emit" })
+            o.push("event", event_to_value(event))
+        },
+        Action.EmitExpr { kind, data } => {
+            o.push("type", .Str { value: "emit" })
+            o.push("kind", .Str { value: kind.clone() })
+            o.push("data", expr_to_value(data))
+        },
+        Action.Spawn { id, src, input } => {
+            o.push("type", .Str { value: "spawn" })
+            o.push("id", .Str { value: id.clone() })
+            o.push("src", .Str { value: src.clone() })
+            o.push("input", expr_to_value(input))
+        },
+        Action.Stop { id } => {
+            o.push("type", .Str { value: "stop" })
+            o.push("id", .Str { value: id.clone() })
+        },
+        Action.Cancel { id } => {
+            o.push("type", .Str { value: "cancel" })
+            o.push("id", .Str { value: id.clone() })
+        },
+        Action.TimerStart { id, delay_ms, event } => {
+            o.push("type", .Str { value: "timerStart" })
+            o.push("id", .Str { value: id.clone() })
+            o.push("delay", std.json.Value.from_u64(delay_ms))
+            o.push("event", event_to_value(event))
+        },
+        Action.Exec { name, args } => {
+            o.push("type", .Str { value: "exec" })
+            o.push("name", .Str { value: name.clone() })
+            o.push("args", expr_to_value(args))
+        },
+        Action.Log { value, label } => {
+            o.push("type", .Str { value: "log" })
+            o.push("value", expr_to_value(value))
+            o.push("label", .Str { value: label.clone() })
+        },
+    }
+    o.finish()
+}
+
+priv fn event_to_value(e: Event) -> std.json.Value {
+    let o = std.json.object()
+    o.push("type", .Str { value: e.kind.clone() })
+    if e.data is .Object { keys, values } {
+        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            o.push(keys.get(i), values.get(i))
+        }
+    }
+    o.finish()
+}
+
+priv fn actions_to_value(actions: Vec<Action>) -> std.json.Value {
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for a in actions {
+        arr.push(action_to_value(a))
+    }
+    .List { items: arr }
+}
+
+priv fn transition_to_value(t: TransitionConfig) -> std.json.Value {
+    if t.forbidden {
+        return .Null
+    }
+    let o = std.json.object()
+    if t.target != "" {
+        o.push("target", .Str { value: t.target.clone() })
+    }
+    if !(t.guard is .Always) {
+        o.push("guard", guard_to_value(t.guard))
+    }
+    if t.actions.len() > 0 {
+        o.push("actions", actions_to_value(t.actions))
+    }
+    if t.context is .Some(c) {
+        o.push("context", expr_to_value(c))
+    }
+    if t.reenter {
+        o.push("reenter", .Bool { value: true })
+    }
+    if t.matches is .Some(m) {
+        o.push("matches", m)
+    }
+    if t.reject.len() > 0 {
+        let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for r in t.reject {
+            arr.push(r.clone())
+        }
+        o.push("reject", .List { items: arr })
+    }
+    if t.description != "" {
+        o.push("description", .Str { value: t.description.clone() })
+    }
+    o.finish()
+}
+
+priv fn transitions_to_value(ts: Vec<TransitionConfig>) -> std.json.Value {
+    if ts.len() == 1 {
+        return transition_to_value(ts.get_cloned(0) ?? TransitionConfig {})
+    }
+    let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for t in ts {
+        arr.push(transition_to_value(t))
+    }
+    .List { items: arr }
+}
+
+priv fn state_to_value(s: StateNodeConfig) -> std.json.Value {
+    let o = std.json.object()
+    if s.id != "" {
+        o.push("id", .Str { value: s.id.clone() })
+    }
+    if s.kind is .Parallel {
+        o.push("type", .Str { value: "parallel" })
+    } else if s.kind is .Final {
+        o.push("type", .Str { value: "final" })
+    } else if s.kind is .Choice {
+        o.push("type", .Str { value: "choice" })
+    } else if s.kind is .HistoryShallow {
+        o.push("type", .Str { value: "history" })
+    } else if s.kind is .HistoryDeep {
+        o.push("type", .Str { value: "history" })
+        o.push("history", .Str { value: "deep" })
+    } else if s.kind is .Compound {
+        o.push("type", .Str { value: "compound" })
+    }
+    if s.initial != "" {
+        o.push("initial", .Str { value: s.initial.clone() })
+    }
+    if s.states.len() > 0 {
+        let st = std.json.object()
+        for c in s.states {
+            st.push(c.key, state_to_value(c))
+        }
+        o.push("states", st.finish())
+    }
+    if s.on.len() > 0 {
+        let on = std.json.object()
+        let seen: Vec<str> = []
+        for t in s.on {
+            if !seen.contains(t.event) {
+                seen.push(t.event.clone())
+                let group: Vec<TransitionConfig> = []
+                for t2 in s.on {
+                    if t2.event == t.event { group.push(t2.clone()) }
+                }
+                on.push(t.event, transitions_to_value(group))
+            }
+        }
+        o.push("on", on.finish())
+    }
+    if s.always.len() > 0 {
+        o.push("always", transitions_to_value(s.always))
+    }
+    if s.after.len() > 0 {
+        let af = std.json.object()
+        let seen: Vec<str> = []
+        for a in s.after {
+            let key: str = if a.delay_key != "" {
+                a.delay_key.clone()
+            } else {
+                let k: str = ""
+                k.push_u64(a.delay_ms)
+                k
+            }
+            if seen.contains(key) { continue }
+            seen.push(key.clone())
+            let group: Vec<TransitionConfig> = []
+            for a2 in s.after {
+                let key2: str = if a2.delay_key != "" {
+                    a2.delay_key.clone()
+                } else {
+                    let k2: str = ""
+                    k2.push_u64(a2.delay_ms)
+                    k2
+                }
+                if key2 == key { group.push(a2.transition.clone()) }
+            }
+            af.push(key, transitions_to_value(group))
+        }
+        o.push("after", af.finish())
+    }
+    if s.timeout is .Some(to) {
+        o.push("timeout", timeout_value(to))
+        o.push("onTimeout", transitions_to_value(to.transitions))
+    }
+    if s.on_done.len() > 0 {
+        o.push("onDone", transitions_to_value(s.on_done))
+    }
+    if s.on_error.len() > 0 {
+        o.push("onError", transitions_to_value(s.on_error))
+    }
+    if s.entry.len() > 0 {
+        o.push("entry", actions_to_value(s.entry))
+    }
+    if s.exit.len() > 0 {
+        o.push("exit", actions_to_value(s.exit))
+    }
+    if s.invoke.len() > 0 {
+        let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for inv in s.invoke {
+            let io = std.json.object()
+            if inv.id != "" { io.push("id", .Str { value: inv.id.clone() }) }
+            if inv.src != "" { io.push("src", .Str { value: inv.src.clone() }) }
+            if inv.input is .Some(x) { io.push("input", expr_to_value(x)) }
+            if inv.on_done.len() > 0 { io.push("onDone", transitions_to_value(inv.on_done)) }
+            if inv.on_error.len() > 0 { io.push("onError", transitions_to_value(inv.on_error)) }
+            if inv.timeout is .Some(to) {
+                io.push("timeout", timeout_value(to))
+                io.push("onTimeout", transitions_to_value(to.transitions))
+            }
+            arr.push(io.finish())
+        }
+        o.push("invoke", .List { items: arr })
+    }
+    if s.output is .Some(x) {
+        o.push("output", expr_to_value(x))
+    }
+    if s.choice.len() > 0 {
+        let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for br in s.choice {
+            let bo = std.json.object()
+            if !(br.guard is .Always) { bo.push("guard", guard_to_value(br.guard)) }
+            if br.target != "" { bo.push("target", .Str { value: br.target.clone() }) }
+            if br.context is .Some(c) { bo.push("context", expr_to_value(c)) }
+            if br.reenter { bo.push("reenter", .Bool { value: true }) }
+            arr.push(bo.finish())
+        }
+        o.push("choice", .List { items: arr })
+    }
+    if s.history_target != "" {
+        o.push("target", .Str { value: s.history_target.clone() })
+    }
+    if s.description != "" {
+        o.push("description", .Str { value: s.description.clone() })
+    }
+    if s.route is .Some(rc) {
+        let ro = std.json.object()
+        if !(rc.guard is .Always) { ro.push("guard", guard_to_value(rc.guard)) }
+        if rc.context is .Some(c) { ro.push("context", expr_to_value(c)) }
+        if rc.input is .Some(i) { ro.push("input", expr_to_value(i)) }
+        if rc.reenter { ro.push("reenter", .Bool { value: true }) }
+        if rc.description != "" { ro.push("description", .Str { value: rc.description.clone() }) }
+        o.push("route", ro.finish())
+    }
+    o.finish()
+}
+
+/// Serializes a machine's config back to JSON.
+pub fn machineToJSON(m: Machine) -> str {
+    let c: MachineConfig = m.config.clone()
+    let o = std.json.object()
+    if c.id != "" { o.push("id", .Str { value: c.id.clone() }) }
+    if c.version != "" { o.push("version", .Str { value: c.version.clone() }) }
+    if c.kind is .Parallel {
+        o.push("type", .Str { value: "parallel" })
+    } else if c.kind is .Final {
+        o.push("type", .Str { value: "final" })
+    } else if c.kind is .Choice {
+        o.push("type", .Str { value: "choice" })
+    } else if c.kind is .HistoryShallow {
+        o.push("type", .Str { value: "history" })
+    } else if c.kind is .HistoryDeep {
+        o.push("type", .Str { value: "history" })
+        o.push("history", .Str { value: "deep" })
+    } else if c.kind is .Compound {
+        o.push("type", .Str { value: "compound" })
+    }
+    if c.initial != "" { o.push("initial", .Str { value: c.initial.clone() }) }
+    if !(c.context is .Null) { o.push("context", c.context) }
+    if c.states.len() > 0 {
+        let st = std.json.object()
+        for s in c.states {
+            st.push(s.key, state_to_value(s))
+        }
+        o.push("states", st.finish())
+    }
+    if c.choice.len() > 0 {
+        let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for br in c.choice {
+            let bo = std.json.object()
+            if !(br.guard is .Always) { bo.push("guard", guard_to_value(br.guard)) }
+            if br.target != "" { bo.push("target", .Str { value: br.target.clone() }) }
+            if br.context is .Some(x) { bo.push("context", expr_to_value(x)) }
+            if br.reenter { bo.push("reenter", .Bool { value: true }) }
+            arr.push(bo.finish())
+        }
+        o.push("choice", .List { items: arr })
+    }
+    if c.on.len() > 0 {
+        let on = std.json.object()
+        let seen: Vec<str> = []
+        for t in c.on {
+            if !seen.contains(t.event) {
+                seen.push(t.event.clone())
+                let group: Vec<TransitionConfig> = []
+                for t2 in c.on {
+                    if t2.event == t.event { group.push(t2.clone()) }
+                }
+                on.push(t.event, transitions_to_value(group))
+            }
+        }
+        o.push("on", on.finish())
+    }
+    if c.always.len() > 0 { o.push("always", transitions_to_value(c.always)) }
+    if c.after.len() > 0 {
+        let af = std.json.object()
+        let seen: Vec<str> = []
+        for a in c.after {
+            let key: str = if a.delay_key != "" {
+                a.delay_key.clone()
+            } else {
+                let k: str = ""
+                k.push_u64(a.delay_ms)
+                k
+            }
+            if seen.contains(key) { continue }
+            seen.push(key.clone())
+            let group: Vec<TransitionConfig> = []
+            for a2 in c.after {
+                let key2: str = if a2.delay_key != "" {
+                    a2.delay_key.clone()
+                } else {
+                    let k2: str = ""
+                    k2.push_u64(a2.delay_ms)
+                    k2
+                }
+                if key2 == key { group.push(a2.transition.clone()) }
+            }
+            af.push(key, transitions_to_value(group))
+        }
+        o.push("after", af.finish())
+    }
+    if c.on_error.len() > 0 { o.push("onError", transitions_to_value(c.on_error)) }
+    if c.timeout is .Some(to) {
+        o.push("timeout", timeout_value(to))
+        o.push("onTimeout", transitions_to_value(to.transitions))
+    }
+    if c.invoke.len() > 0 {
+        let arr: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for inv in c.invoke {
+            let io = std.json.object()
+            if inv.id != "" { io.push("id", .Str { value: inv.id.clone() }) }
+            if inv.src != "" { io.push("src", .Str { value: inv.src.clone() }) }
+            if inv.input is .Some(x) { io.push("input", expr_to_value(x)) }
+            if inv.on_done.len() > 0 { io.push("onDone", transitions_to_value(inv.on_done)) }
+            if inv.on_error.len() > 0 { io.push("onError", transitions_to_value(inv.on_error)) }
+            if inv.timeout is .Some(to) {
+                io.push("timeout", timeout_value(to))
+                io.push("onTimeout", transitions_to_value(to.transitions))
+            }
+            arr.push(io.finish())
+        }
+        o.push("invoke", .List { items: arr })
+    }
+    if c.entry.len() > 0 { o.push("entry", actions_to_value(c.entry)) }
+    if c.exit.len() > 0 { o.push("exit", actions_to_value(c.exit)) }
+    if c.output is .Some(x) { o.push("output", expr_to_value(x)) }
+    if c.max_iterations != 1000 {
+        let opts = std.json.object()
+        opts.push("maxIterations", std.json.Value.from_u64(c.max_iterations))
+        o.push("options", opts.finish())
+    }
+    if c.guards.len() > 0 {
+        let gv = std.json.object()
+        for g in c.guards {
+            gv.push(g.name, guard_to_value(g.guard))
+        }
+        o.push("guards", gv.finish())
+    }
+    if c.delays.len() > 0 {
+        let dv = std.json.object()
+        for d in c.delays {
+            if d.delay_expr is .Some(expr) {
+                dv.push(d.name, expr_to_value(expr))
+            } else {
+                dv.push(d.name, std.json.Value.from_u64(d.delay_ms))
+            }
+        }
+        o.push("delays", dv.finish())
+    }
+    std.json.Value.encode(o.finish())
+}

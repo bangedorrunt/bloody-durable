@@ -1,0 +1,587 @@
+/// Deterministic, host-driven actor system over the pure statechart engine.
+///
+/// Mailboxes are FIFO, timers run on a virtual millisecond clock, and every
+/// effect is applied in order. No threads, wall clock, or I/O are used.
+namespace xstate
+
+/// An armed timer on an actor.
+pub struct TimerRecord {
+    pub id: str
+    pub delay_ms: u64
+    pub due_ms: u64
+    pub seq: u64
+    pub event: Event
+}
+
+/// A named action executed by the host.
+pub struct ExecRecord {
+    pub actor: str
+    pub name: str
+    pub args: std.json.Value
+}
+
+/// A log effect recorded by the host.
+pub struct LogRecord {
+    pub actor: str
+    pub label: str
+    pub value: std.json.Value
+}
+
+/// One actor: a machine instance, its mailbox, children, timers, and outputs.
+pub struct Actor {
+    pub id: str
+    pub machine: str
+    pub state: MachineState
+    pub parent: Option<u64>
+    pub parent_key: str
+    pub children: Map<str, u64>
+    pub mailbox: Vec<Event>
+    pub status: Status
+    pub emitted: Vec<Event>
+    pub executed: Vec<ExecRecord>
+    pub logs: Vec<LogRecord>
+    pub timers: Vec<TimerRecord>
+    pub spawn_counts: Map<str, u64>
+    pub processing: bool
+    pub pending_effects: Vec<Effect>
+}
+
+/// A deterministic actor runtime.
+pub struct ActorSystem {
+    pub machines: Map<str, Machine>
+    pub actors: Vec<Actor>
+    pub root: Option<u64>
+    pub now_ms: u64
+    pub emitted: Vec<Event>
+    pub executed: Vec<ExecRecord>
+    pub logs: Vec<LogRecord>
+    pub errors: Vec<str>
+    pub steps: u64
+    pub max_steps: u64
+    pub timer_seq: u64
+}
+
+priv fn empty_timer() -> TimerRecord {
+    TimerRecord { id: "", delay_ms: 0, due_ms: 0, seq: 0, event: Event.new("") }
+}
+
+priv fn empty_actor() -> Actor {
+    Actor {
+        id: "",
+        machine: "",
+        state: MachineState.new(.Null),
+        parent: .None,
+        parent_key: "",
+        children: Map.new<str, u64>(),
+        mailbox: [],
+        status: .Stopped,
+        emitted: [],
+        executed: [],
+        logs: [],
+        timers: [],
+        spawn_counts: Map.new<str, u64>(),
+        processing: false,
+        pending_effects: [],
+    }
+}
+
+priv fn empty_machine() -> Machine {
+    Machine {
+        id: "",
+        version: "",
+        nodes: [],
+        index: Map.new<str, u64>(),
+        context: .Null,
+        output: .None,
+        max_iterations: 1000,
+        guards: [],
+        delays: [],
+        config: MachineConfig {},
+    }
+}
+
+pub fn ActorSystem.new() -> ActorSystem {
+    ActorSystem {
+        machines: Map.new<str, Machine>(),
+        actors: [],
+        root: .None,
+        now_ms: 0,
+        emitted: [],
+        executed: [],
+        logs: [],
+        errors: [],
+        steps: 0,
+        max_steps: 100000,
+        timer_seq: 0,
+    }
+}
+
+/// Registers a machine under `name` for `spawn` / `invoke` / `src`.
+pub fn ActorSystem.register(mut s: ActorSystem, name: str, move m: Machine) {
+    s.machines.insert(name.clone(), m)
+}
+
+/// Spawns the root actor from a registered machine.
+pub fn ActorSystem.spawn(mut s: ActorSystem, name: str, input: std.json.Value) -> u64 fails { MachineError } {
+    if s.machines.get_view(name) is .None {
+        fail MachineError.UnknownMachine { name: name.clone() }
+    }
+    let m: Machine = s.machines.get_cloned(name) ?? empty_machine()
+    let out = m.initial(input)
+    let id: str = if m.id != "" { m.id.clone() } else { "root" }
+    let idx: u64 = s.actors.len()
+    s.actors.push(Actor {
+        id,
+        machine: name.clone(),
+        state: out.state,
+        parent: .None,
+        parent_key: "",
+        children: Map.new<str, u64>(),
+        mailbox: [],
+        status: .Active,
+        emitted: [],
+        executed: [],
+        logs: [],
+        timers: [],
+        spawn_counts: Map.new<str, u64>(),
+        processing: true,
+        pending_effects: [],
+    })
+    s.root = .Some(idx)
+    process_effects(mut s, idx, out.effects)
+    notify_completion(mut s, idx)
+    let slot = s.actors.items.slice_mut(idx, idx + 1u64)
+    slot[0].processing = false
+    drain_actor(mut s, idx)
+    idx
+}
+
+/// Enqueues an event on an actor's mailbox.
+pub fn ActorSystem.send(mut s: ActorSystem, actor: u64, event: Event) {
+    if actor >= s.actors.len() { return }
+    let a: Actor = s.actors.get_cloned(actor) ?? empty_actor()
+    if !(a.status is .Active) { return }
+    let slot = s.actors.items.slice_mut(actor, actor + 1u64)
+    slot[0].mailbox.push(event.clone())
+    if !a.processing {
+        drain_actor(mut s, actor)
+    }
+}
+
+/// Enqueues an event on a target relative to `actor`: `parent`, `self`, a child
+/// key, or an actor id.
+pub fn ActorSystem.send_to(mut s: ActorSystem, actor: u64, target: str, event: Event) {
+    if resolve_target_actor(s, actor, target) is .Some(t) {
+        let a: Actor = s.actors.get_cloned(t) ?? empty_actor()
+        if !(a.status is .Active) { return }
+        let slot = s.actors.items.slice_mut(t, t + 1u64)
+        slot[0].mailbox.push(event.clone())
+        if !a.processing {
+            drain_actor(mut s, t)
+        }
+    }
+}
+
+priv fn resolve_target_actor(s: ActorSystem, actor: u64, target: str) -> Option<u64> {
+    if actor >= s.actors.len() { return .None }
+    let a: Actor = s.actors.get_cloned(actor) ?? empty_actor()
+    if target == "self" { return .Some(actor) }
+    if target == "parent" { return a.parent }
+    if a.children.lookup_str(target) is .Some(c) { return .Some(c) }
+    for i in 0..s.actors.len() {
+        let x: Actor = s.actors.get_cloned(i) ?? empty_actor()
+        if x.status is .Active && x.id == target { return .Some(i) }
+    }
+    .None
+}
+
+/// Finds an actor by its id.
+pub fn ActorSystem.find(s: ActorSystem, id: str) -> Option<u64> {
+    let fallback: Option<u64> = .None
+    for i in 0..s.actors.len() {
+        let a: Actor = s.actors.get_cloned(i) ?? empty_actor()
+        if a.id == id {
+            if a.status is .Active { return .Some(i) }
+            if fallback is .None { fallback = .Some(i) }
+        }
+    }
+    fallback
+}
+
+/// Returns a copy of actor `idx`.
+pub fn ActorSystem.actor(s: ActorSystem, idx: u64) -> Option<Actor> {
+    s.actors.get_cloned(idx)
+}
+
+/// Whether `path` is active in actor `idx`.
+pub fn ActorSystem.matches(s: ActorSystem, idx: u64, path: str) -> bool {
+    let a: Actor = s.actors.get_cloned(idx) ?? empty_actor()
+    let m: Machine = s.machines.get_cloned(a.machine) ?? empty_machine()
+    Machine.matches(m, a.state, path)
+}
+
+/// Returns a copy of actor `idx`'s machine state.
+pub fn ActorSystem.state(s: ActorSystem, idx: u64) -> MachineState {
+    let a: Actor = s.actors.get_cloned(idx) ?? empty_actor()
+    a.state.clone()
+}
+
+/// Returns actor `idx`'s lifecycle status.
+pub fn ActorSystem.status(s: ActorSystem, idx: u64) -> Status {
+    (s.actors.get_cloned(idx) ?? empty_actor()).status
+}
+
+/// Returns actor `idx`'s XState-style state value.
+pub fn ActorSystem.value(s: ActorSystem, idx: u64) -> std.json.Value {
+    let a: Actor = s.actors.get_cloned(idx) ?? empty_actor()
+    let m: Machine = s.machines.get_cloned(a.machine) ?? empty_machine()
+    a.state.value(m)
+}
+
+/// Returns actor `idx`'s machine output.
+pub fn ActorSystem.output(s: ActorSystem, idx: u64) -> std.json.Value {
+    (s.actors.get_cloned(idx) ?? empty_actor()).state.output.clone()
+}
+
+/// Returns the names of all `Exec` effects recorded so far, in order.
+pub fn ActorSystem.executed_names(s: ActorSystem) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in s.executed {
+        out.push(r.name.clone())
+    }
+    out
+}
+
+/// Reads a dotted context path from actor `idx`.
+pub fn ActorSystem.context_get(s: ActorSystem, idx: u64, path: str) -> std.json.Value {
+    let a: Actor = s.actors.get_cloned(idx) ?? empty_actor()
+    a.state.context_get(path)
+}
+
+/// Stops actor `idx` and all of its descendants.
+pub fn ActorSystem.stop(mut s: ActorSystem, idx: u64) {
+    stop_actor(mut s, idx)
+}
+
+priv fn stop_actor(mut s: ActorSystem, idx: u64) {
+    if idx >= s.actors.len() { return }
+    let a: Actor = s.actors.get_cloned(idx) ?? empty_actor()
+    if !(a.status is .Active) { return }
+    let child_ids: Vec<u64> = a.children.values()
+    for c in child_ids {
+        stop_actor(mut s, c)
+    }
+    let slot = s.actors.items.slice_mut(idx, idx + 1u64)
+    slot[0].status = .Stopped
+    slot[0].state.status = .Stopped
+    slot[0].mailbox = []
+    slot[0].timers = []
+    slot[0].children = Map.new<str, u64>()
+    slot[0].processing = false
+    if a.parent is .Some(p) {
+        let pslot = s.actors.items.slice_mut(p, p + 1u64)
+        if pslot[0].children.lookup_str(a.parent_key) is .Some(cid) && cid == idx {
+            let _ = pslot[0].children.remove(a.parent_key.clone())
+        }
+    }
+}
+
+priv fn notify_completion(mut s: ActorSystem, idx: u64) {
+    let a: Actor = s.actors.get_cloned(idx) ?? empty_actor()
+    if !(a.status is .Active) { return }
+    if !(a.state.status is .Done || a.state.status is .Error) { return }
+    let slot = s.actors.items.slice_mut(idx, idx + 1u64)
+    slot[0].status = a.state.status
+    slot[0].mailbox = []
+    slot[0].timers = []
+    slot[0].processing = false
+    let child_ids: Vec<u64> = a.children.values()
+    for c in child_ids {
+        stop_actor(mut s, c)
+    }
+    let slot2 = s.actors.items.slice_mut(idx, idx + 1u64)
+    slot2[0].children = Map.new<str, u64>()
+    if a.parent is .Some(p) {
+        let pev: Event = if a.state.status is .Done {
+            Event.with_data("xstate.done.actor", done_actor_data(a.parent_key, a.state.output))
+        } else {
+            Event.with_data("xstate.error.actor", error_actor_data(a.parent_key, .Str { value: a.state.error.clone() }))
+        }
+        let pslot = s.actors.items.slice_mut(p, p + 1u64)
+        if pslot[0].children.lookup_str(a.parent_key) is .Some(cid) && cid == idx {
+            let _ = pslot[0].children.remove(a.parent_key.clone())
+        }
+        pslot[0].mailbox.push(pev)
+    }
+}
+
+priv fn spawn_child(
+    mut s: ActorSystem,
+    parent: u64,
+    key: str,
+    src: str,
+    input: std.json.Value,
+) -> Option<u64> {
+    if s.machines.get_cloned(src) is .Some(machine) {
+        let pa: Actor = s.actors.get_cloned(parent) ?? empty_actor()
+        if pa.children.lookup_str(key) is .Some(existing) {
+            let ex: Actor = s.actors.get_cloned(existing) ?? empty_actor()
+            if ex.status is .Active { return .None }
+        }
+        let out = machine.initial(input)
+        let id: str = pa.id.clone()
+        id.push(".")
+        id.push(key)
+        let idx: u64 = s.actors.len()
+        s.actors.push(Actor {
+            id,
+            machine: src.clone(),
+            state: out.state,
+            parent: .Some(parent),
+            parent_key: key.clone(),
+            children: Map.new<str, u64>(),
+            mailbox: [],
+            status: .Active,
+            emitted: [],
+            executed: [],
+            logs: [],
+            timers: [],
+            spawn_counts: Map.new<str, u64>(),
+            processing: true,
+            pending_effects: out.effects,
+        })
+        let pslot = s.actors.items.slice_mut(parent, parent + 1u64)
+        pslot[0].children.insert(key.clone(), idx)
+        return .Some(idx)
+    }
+    .None
+}
+
+priv fn empty_effect() -> Effect {
+    Effect.Log { value: .Null, label: "" }
+}
+
+priv fn process_effects(mut s: ActorSystem, idx: u64, effects: Vec<Effect>) {
+    let pending_starts: Vec<u64> = []
+    for ei in 0..effects.len() {
+        let e: Effect = effects.get_cloned(ei) ?? empty_effect()
+        let a: Actor = s.actors.get_cloned(idx) ?? empty_actor()
+        match e {
+            Effect.SendTo { target, event } => {
+                let t: Option<u64> = if target == "self" { .Some(idx) }
+                    else if target == "parent" { a.parent }
+                    else if a.children.lookup_str(target) is .Some(c) {
+                        let ca: Actor = s.actors.get_cloned(c) ?? empty_actor()
+                        if ca.status is .Active { .Some(c) } else { .None }
+                    }
+                    else { resolve_target_actor(s, idx, target) }
+                if t is .Some(ti) {
+                    if ti == idx {
+                        a.mailbox.push(event)
+                    } else {
+                        let slot = s.actors.items.slice_mut(ti, ti + 1u64)
+                        slot[0].mailbox.push(event)
+                        let target_actor: Actor = s.actors.get_cloned(ti) ?? empty_actor()
+                        if target_actor.status is .Active && !target_actor.processing {
+                            drain_actor(mut s, ti)
+                            a = s.actors.get_cloned(idx) ?? empty_actor()
+                        }
+                    }
+                } else {
+                    s.errors.push("unknown sendTo target")
+                }
+            },
+            Effect.Emit { event } => {
+                a.emitted.push(event.clone())
+                s.emitted.push(event)
+            },
+            Effect.Spawn { id, src, input } => {
+                let sid: str = if id != "" {
+                    id.clone()
+                } else {
+                    let count: u64 = a.spawn_counts.lookup_str(src) ?? 0u64
+                    let t: str = src.clone()
+                    t.push(":")
+                    t.push_u64(count)
+                    a.spawn_counts.insert(src.clone(), count + 1u64)
+                    t
+                }
+                let dup: bool = if a.children.lookup_str(sid) is .Some(cid) {
+                    let ca: Actor = s.actors.get_cloned(cid) ?? empty_actor()
+                    ca.status is .Active
+                } else {
+                    false
+                }
+                if dup {
+                    s.errors.push("duplicate child id")
+                    let ev: Event = Event.with_data("xstate.error.actor", error_actor_data(sid, .Str { value: "duplicate child id" }))
+                    a.mailbox.push(ev)
+                } else {
+                    let slot = s.actors.items.slice_mut(idx, idx + 1u64)
+                    slot[0] = a.clone()
+                    if spawn_child(mut s, idx, sid, src, input) is .Some(cidx) {
+                        pending_starts.push(cidx)
+                        let fresh: Actor = s.actors.get_cloned(idx) ?? empty_actor()
+                        a = fresh
+                    } else {
+                        s.errors.push("unknown spawn machine")
+                        let fresh: Actor = s.actors.get_cloned(idx) ?? empty_actor()
+                        a = fresh
+                        let ev: Event = Event.with_data("xstate.error.actor", error_actor_data(sid, .Str { value: "unknown machine" }))
+                        a.mailbox.push(ev)
+                    }
+                }
+            },
+            Effect.Stop { id, strict } => {
+                if a.children.lookup_str(id) is .Some(cidx) {
+                    stop_actor(mut s, cidx)
+                    let _ = a.children.remove(id)
+                } else if strict {
+                    s.errors.push("unknown stop target")
+                    let msg: str = "Cannot stop actor: "
+                    msg.push(id)
+                    let ev: Event = Event.with_data("xstate.error.execution", execution_error_data(msg))
+                    a.mailbox.push(ev)
+                }
+            },
+            Effect.TimerStart { id, delay_ms, event } => {
+                let tid: str = if id != "" {
+                    id.clone()
+                } else {
+                    let t: str = "timer."
+                    t.push_u64(s.timer_seq)
+                    s.timer_seq += 1u64
+                    t
+                }
+                let kept: Vec<TimerRecord> = []
+                for t in a.timers {
+                    if t.id != tid { kept.push(t.clone()) }
+                }
+                let seq: u64 = s.timer_seq
+                s.timer_seq += 1u64
+                kept.push(TimerRecord { id: tid, delay_ms, due_ms: s.now_ms + delay_ms, seq, event })
+                a.timers = kept
+            },
+            Effect.TimerCancel { id } => {
+                let kept: Vec<TimerRecord> = []
+                for t in a.timers {
+                    if t.id != id { kept.push(t.clone()) }
+                }
+                a.timers = kept
+            },
+            Effect.Exec { name, args } => {
+                let rec: ExecRecord = ExecRecord { actor: a.id.clone(), name, args }
+                a.executed.push(rec.clone())
+                s.executed.push(rec)
+            },
+            Effect.Log { value, label } => {
+                let rec: LogRecord = LogRecord { actor: a.id.clone(), label, value }
+                a.logs.push(rec.clone())
+                s.logs.push(rec)
+            },
+        }
+        let slot = s.actors.items.slice_mut(idx, idx + 1u64)
+        slot[0] = a
+    }
+    for ci in pending_starts {
+        let ca: Actor = s.actors.get_cloned(ci) ?? empty_actor()
+        if ca.status is .Active {
+            let effs: Vec<Effect> = ca.pending_effects.clone()
+            let slot = s.actors.items.slice_mut(ci, ci + 1u64)
+            slot[0].pending_effects = []
+            process_effects(mut s, ci, effs)
+            notify_completion(mut s, ci)
+        } else {
+            let slot = s.actors.items.slice_mut(ci, ci + 1u64)
+            slot[0].pending_effects = []
+        }
+        let slot2 = s.actors.items.slice_mut(ci, ci + 1u64)
+        slot2[0].processing = false
+        drain_actor(mut s, ci)
+    }
+}
+
+priv fn drain_actor(mut s: ActorSystem, idx: u64) {
+    loop {
+        if s.steps > s.max_steps { return }
+        if idx >= s.actors.len() { return }
+        let a: Actor = s.actors.get_cloned(idx) ?? empty_actor()
+        if !(a.status is .Active) || a.mailbox.len() == 0 || a.processing { return }
+        let ev: Event = a.mailbox.get_cloned(0) ?? Event.new("")
+        let slot = s.actors.items.slice_mut(idx, idx + 1u64)
+        let _ = slot[0].mailbox.remove(0) ?? Event.new("")
+        slot[0].processing = true
+        let m: Machine = s.machines.get_cloned(a.machine) ?? empty_machine()
+        let out = m.step(move a.state, ev)
+        let slot2 = s.actors.items.slice_mut(idx, idx + 1u64)
+        slot2[0].state = out.state
+        s.steps += 1u64
+        if s.steps > s.max_steps {
+            s.errors.push("step budget exceeded")
+            let slot3 = s.actors.items.slice_mut(idx, idx + 1u64)
+            slot3[0].processing = false
+            return
+        }
+        process_effects(mut s, idx, out.effects)
+        notify_completion(mut s, idx)
+        let slot3 = s.actors.items.slice_mut(idx, idx + 1u64)
+        slot3[0].processing = false
+    }
+}
+
+/// Runs mailboxes until every actor is idle. Returns false on the step budget.
+pub fn ActorSystem.run(mut s: ActorSystem) -> bool {
+    if s.steps > s.max_steps { return false }
+    loop {
+        let next: Option<u64> = .None
+        for i in 0..s.actors.len() {
+            let a: Actor = s.actors.get_cloned(i) ?? empty_actor()
+            if a.status is .Active && a.mailbox.len() > 0 && !a.processing {
+                next = .Some(i)
+                break
+            }
+        }
+        if next is .None { return true }
+        let idx: u64 = next ?? 0u64
+        let before: u64 = s.steps
+        drain_actor(mut s, idx)
+        if s.steps > s.max_steps { return false }
+        if s.steps == before { return true }
+    }
+}
+
+/// Advances the virtual clock by `delta_ms`, firing due timers in order.
+pub fn ActorSystem.advance(mut s: ActorSystem, delta_ms: u64) {
+    let target: u64 = s.now_ms + delta_ms
+    loop {
+        let best_actor: Option<u64> = .None
+        let best_timer: Option<u64> = .None
+        let best_due: u64 = std.u64.MAX
+        let best_seq: u64 = std.u64.MAX
+        for i in 0..s.actors.len() {
+            let a: Actor = s.actors.get_cloned(i) ?? empty_actor()
+            if !(a.status is .Active) { continue }
+            for ti in 0..a.timers.len() {
+                let t: TimerRecord = a.timers.get_cloned(ti) ?? empty_timer()
+                if t.due_ms <= target && (t.due_ms < best_due || (t.due_ms == best_due && t.seq < best_seq)) {
+                    best_due = t.due_ms
+                    best_seq = t.seq
+                    best_actor = .Some(i)
+                    best_timer = .Some(ti)
+                }
+            }
+        }
+        if best_actor is .Some(ai) && best_timer is .Some(ti) {
+            if best_due > s.now_ms { s.now_ms = best_due }
+            let a: Actor = s.actors.get_cloned(ai) ?? empty_actor()
+            let t: TimerRecord = a.timers.get_cloned(ti) ?? empty_timer()
+            let slot = s.actors.items.slice_mut(ai, ai + 1u64)
+            let _ = slot[0].timers.remove(ti) ?? empty_timer()
+            slot[0].mailbox.push(t.event.clone())
+            if !s.run() { break }
+        } else {
+            break
+        }
+    }
+    if target > s.now_ms { s.now_ms = target }
+}

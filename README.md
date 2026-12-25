@@ -8,8 +8,9 @@ standard library and the first-party `http` package. No Rust, C, or FFI.
 | [`durable_stream`](durable_stream/README.md) | Durable Streams protocol engine, live SSE HTTP server layers and typed client | 43 | 2 (`StreamSpec`, `SubSpec`), 10 planted bugs | 7 |
 | [`durable_execution`](durable_execution/README.md) | Runs, leases, generation fences, retries, parks, signals, cron, journal and runtime | 62 | 3 (`FenceSpec`, `ParkSpec`, `EffectSpec`), 19 planted bugs | 12 |
 | [`durable_workflow`](durable_workflow/README.md) | Rivet-workflows-shaped API: definitions, registry, actions, `run(ctx)`, replay, saga rollback, history | 19 | 1 (`WfSpec`), 10 planted bugs | 6 |
+| [`xstate`](xstate/README.md) | Blood-native XState v6 core: statechart engine, JSON machines, deterministic actor system, verify model, Mermaid | 283 | 1 (`MachineModel`) | — |
 
-All 124 tests pass, all 6 `pkg/verify` models pass exhaustive safety and
+All 407 tests pass, all 7 `pkg/verify` models pass exhaustive safety and
 conformance over the real code, and all 39 planted bugs are caught by
 `verify.breaks`.
 
@@ -25,7 +26,7 @@ blood run examples
 blood build examples_server -o ./durable-server
 ```
 
-`blood run examples` runs the three package demos plus a loopback HTTP
+`blood run examples` runs the four package demos plus a loopback HTTP
 client/server round trip. `durable-server` serves the Durable Streams HTTP
 protocol on `127.0.0.1:8080` (in-memory engine) with live SSE via
 `DurableStreamsExchange` and `http.serve_exchange`; try
@@ -75,6 +76,20 @@ compensation on terminal failure, `query_workflow`, `workflow_history`,
 
 See [durable_workflow/README.md](durable_workflow/README.md).
 
+### xstate
+
+A Blood-native port of the core XState v6 statechart semantics: a pure
+statechart engine (`Machine.initial`, `Machine.step`, `Machine.check`,
+`Machine.can`, `Machine.matches`, `Machine.to_mermaid`), JSON machine
+definitions (`machineFromJSON` / `machineToJSON`), a deterministic host-driven
+`ActorSystem` with spawn/invoke, mailboxes, virtual timers, `sendTo`, `emit`,
+`stop`, and recorded effects, plus a test-only `pkg/verify` `MachineModel`.
+Covers compound/parallel/final/history/choice states, guards, actions, context,
+delays, `after`, `timeout`, `invoke`, `route`, rejections, and 176 differential
+cases captured from `xstate@6.0.0-beta.15`.
+
+See [xstate/README.md](xstate/README.md).
+
 ## Verification
 
 Each package has `pkg/verify` models with conformance SUTs over the real
@@ -90,9 +105,12 @@ honest survives, and property tests:
   planted bugs; 6 property tests.
 - `durable_workflow`: `WfSpec` (steps/sleep/wake/divergence/version/rollback/
   failed/signal/cancel) with 10 planted bugs; 3 property tests.
+- `xstate`: `MachineModel` (statechart exploration over `Machine.step`) with
+  input-driven initial snapshots and Mermaid rendering tests; 176 differential
+  conformance cases against XState v6.
 
-Run them with `blood test durable_stream`, `blood test durable_execution`, and
-`blood test durable_workflow`.
+Run them with `blood test durable_stream`, `blood test durable_execution`,
+`blood test durable_workflow`, and `blood test xstate`.
 
 ## Benchmarks
 
@@ -152,8 +170,8 @@ then replay) against one Rust `Loop::recover`.
 
 - [`examples/main.blood`](examples/main.blood): runs the stream engine demo,
   loopback HTTP client demo, execution runtime demo (steps, signal park/wake,
-  cron, effects) and workflow demo (registry, steps, signal, saga rollback,
-  history).
+  cron, effects), workflow demo (registry, steps, signal, saga rollback,
+  history), and xstate demo (JSON machine, pure step, actor system).
 - [`examples/server/main.blood`](examples/server/main.blood): serves the
   Durable Streams HTTP protocol on `127.0.0.1:8080`, including live SSE via
   `DurableStreamsExchange` and `http.serve_exchange`.
@@ -171,6 +189,7 @@ Workspace members (this repository):
 Dep { name: "durable_stream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "durable_execution", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "durable_workflow", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "xstate" }
 ```
 
 From Git (pin the release tag `v0.1.0`, or use `rev`/`branch`):
@@ -191,9 +210,13 @@ Dep {
     source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable_workflow" }
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
 }
+Dep {
+    name: "xstate"
+    source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "xstate" }
+}
 ```
 
-The packages depend on `http` from Blood's own packages. A consuming package
+The durable packages depend on `http` from Blood's own packages. A consuming package
 needs grants for that transitive tree (verified with a fresh consumer package
 against this repository):
 
@@ -206,6 +229,7 @@ Package {
         Dep { name: "durable_stream", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable_stream" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "durable_execution", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable_execution" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "durable_workflow", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "durable_workflow" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "xstate", source: .Git { url: "https://github.com/bangedorrunt/bloody-durable.git", tag: "v0.1.0", path: "xstate" } }
     ]
     grants: [
         Grant { via: ["durable_stream", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -237,6 +261,9 @@ can be added as Git dependencies (or vendored) without FFI or a Rust build:
   tree pipelines, multi-step memory jobs) a typed `run(ctx)` with durable
   sleeps, signals, persisted state, version/input pinning and LIFO saga
   compensation.
+- `xstate` gives statechart-shaped flows (agent loops, UI state, approval
+  pipelines) a pure Blood engine with JSON machines, deterministic actor
+  scheduling, and virtual timers.
 - All time is passed in as `now_ms`, so chiebukuro can drive the engines from
   its own clock and tests deterministically; `Engine.new_memory()` and
   `Journal.new_memory()` keep unit tests filesystem-free.
@@ -249,8 +276,9 @@ package.lock             pinned http/schedule/tls/tls.io dependencies
 durable_stream/          protocol engine, server, client, tests, verify, bench, README
 durable_execution/       state, cron, journal, engine, runtime, tests, verify, bench, README
 durable_workflow/        types, ctx, engine, tests, verify, README
-benchmarks/              all 25 benchmarks for the three packages
-examples/                runnable demos for all three packages
+xstate/                  statechart engine, JSON machines, actor system, tests, verify, README
+benchmarks/              all 25 benchmarks for the durable packages
+examples/                runnable demos for all four packages
 examples/server/         runnable Durable Streams HTTP server
 ```
 

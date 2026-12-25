@@ -1,0 +1,1584 @@
+namespace xstate.tests
+
+priv fn worker_machine() -> xstate.Machine fails { xstate.MachineError } {
+    xstate.compile(xstate.MachineConfig {
+        id: "worker",
+        initial: "working",
+        states: [
+            xstate.StateNodeConfig {
+                key: "working",
+                on: [xstate.TransitionConfig { event: "finish", target: "done" }],
+            },
+            xstate.StateNodeConfig {
+                key: "done",
+                kind: .Final,
+                output: .Some(xstate.Expr.Literal { value: std.json.Value.parse("\"ok\"") ?? .Null }),
+            },
+        ],
+    })?
+}
+
+priv fn bad_machine() -> xstate.Machine fails { xstate.MachineError } {
+    xstate.compile(xstate.MachineConfig {
+        id: "bad",
+        initial: "a",
+        max_iterations: 5,
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                always: [xstate.TransitionConfig { target: "b" }],
+            },
+            xstate.StateNodeConfig {
+                key: "b",
+                always: [xstate.TransitionConfig { target: "a" }],
+            },
+        ],
+    })?
+}
+
+test "invoke spawns a child and onDone receives its output" {
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "loading",
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig {
+                    id: "job",
+                    src: "worker",
+                    on_done: [xstate.TransitionConfig {
+                        target: "complete",
+                        actions: [xstate.Action.Assign { path: "result", value: xstate.Expr.Path { path: "event.output" } }],
+                    }],
+                }],
+            },
+            xstate.StateNodeConfig { key: "complete" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("worker", move worker_machine()?)
+    let root: u64 = sys.spawn("parent", .Null)?
+    assert sys.matches(root, "loading")
+    let child_opt: Option<u64> = sys.find("parent.job")
+    assert child_opt is .Some(_)
+    let child: u64 = child_opt ?? 0u64
+    sys.send(child, xstate.Event.new("finish"))
+    assert sys.run()
+    assert sys.matches(root, "complete")
+    assert sys.context_get(root, "result") == std.json.Value.parse("\"ok\"")?
+}
+
+test "after timer fires on the virtual clock" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "timer",
+        initial: "waiting",
+        states: [
+            xstate.StateNodeConfig {
+                key: "waiting",
+                after: [xstate.AfterConfig {
+                    delay_ms: 500,
+                    transition: xstate.TransitionConfig { target: "timedOut" },
+                }],
+            },
+            xstate.StateNodeConfig { key: "timedOut" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("timer", move m)
+    let root: u64 = sys.spawn("timer", .Null)?
+    assert sys.matches(root, "waiting")
+    sys.advance(499)
+    assert sys.matches(root, "waiting")
+    sys.advance(1)
+    assert sys.matches(root, "timedOut")
+}
+
+test "spawn, sendTo, emit, and stop work through effects" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "child",
+        initial: "idle",
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [xstate.TransitionConfig {
+                    event: "ping",
+                    actions: [xstate.Action.Emit { event: xstate.Event.new("pong") }],
+                }],
+            },
+        ],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "idle",
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [
+                    xstate.TransitionConfig {
+                        event: "start",
+                        actions: [
+                            xstate.Action.Spawn {
+                                id: "kid",
+                                src: "child",
+                                input: xstate.Expr.Literal { value: .Null },
+                            },
+                            xstate.Action.SendTo { target: "kid", event: xstate.Event.new("ping") },
+                        ],
+                    },
+                    xstate.TransitionConfig {
+                        event: "stopKid",
+                        actions: [xstate.Action.Stop { id: "kid" }],
+                    },
+                ],
+            },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("child", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    sys.send(root, xstate.Event.new("start"))
+    assert sys.run()
+    let kid_opt: Option<u64> = sys.find("parent.kid")
+    assert kid_opt is .Some(_)
+    let kid: u64 = kid_opt ?? 0u64
+    assert sys.emitted.len() == 1
+    assert sys.emitted.get_cloned(0) is .Some(ev) && ev.kind == "pong"
+    sys.send(root, xstate.Event.new("stopKid"))
+    assert sys.run()
+    let kid_actor: xstate.Actor = sys.actor(kid) ?? xstate.Actor {
+        id: "",
+        machine: "",
+        state: xstate.MachineState.new(.Null),
+        parent: .None,
+        parent_key: "",
+        children: Map.new<str, u64>(),
+        mailbox: [],
+        status: .Stopped,
+        emitted: [],
+        executed: [],
+        logs: [],
+        timers: [],
+        spawn_counts: Map.new<str, u64>(),
+        processing: false,
+        pending_effects: [],
+    }
+    assert kid_actor.status is .Stopped
+}
+
+test "exec and log effects are recorded" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "effects",
+        initial: "idle",
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [xstate.TransitionConfig {
+                    event: "go",
+                    actions: [
+                        xstate.Action.Exec { name: "notify", args: xstate.Expr.Literal { value: std.json.Value.parse("{\"n\":1}")? } },
+                        xstate.Action.Log { value: xstate.Expr.Literal { value: std.json.Value.parse("\"hello\"")? }, label: "msg" },
+                    ],
+                }],
+            },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("effects", move m)
+    let root: u64 = sys.spawn("effects", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert sys.executed.len() == 1
+    assert sys.executed.get_cloned(0) is .Some(rec) && rec.name == "notify"
+    assert sys.logs.len() == 1
+    assert sys.logs.get_cloned(0) is .Some(rec) && rec.label == "msg"
+}
+
+test "sendTo self enqueues an event for the same actor" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "self",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [
+                    xstate.TransitionConfig {
+                        event: "start",
+                        actions: [xstate.Action.SendTo { target: "self", event: xstate.Event.new("next") }],
+                    },
+                    xstate.TransitionConfig { event: "next", target: "b" },
+                ],
+            },
+            xstate.StateNodeConfig { key: "b" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("self", move m)
+    let root: u64 = sys.spawn("self", .Null)?
+    sys.send(root, xstate.Event.new("start"))
+    assert sys.run()
+    assert sys.matches(root, "b")
+}
+
+test "advance fires timers scheduled by earlier timers at their due time" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "nested",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                after: [xstate.AfterConfig {
+                    delay_ms: 500,
+                    transition: xstate.TransitionConfig { target: "b" },
+                }],
+            },
+            xstate.StateNodeConfig {
+                key: "b",
+                after: [xstate.AfterConfig {
+                    delay_ms: 100,
+                    transition: xstate.TransitionConfig { target: "c" },
+                }],
+            },
+            xstate.StateNodeConfig { key: "c" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("nested", move m)
+    let root: u64 = sys.spawn("nested", .Null)?
+    sys.advance(600)
+    assert sys.matches(root, "c")
+    assert sys.now_ms == 600
+}
+
+test "completed child is removed from parent children" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "child",
+        initial: "done",
+        states: [xstate.StateNodeConfig { key: "done", kind: .Final }],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "idle",
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [xstate.TransitionConfig {
+                    event: "spawn",
+                    actions: [xstate.Action.Spawn {
+                        id: "kid",
+                        src: "child",
+                        input: xstate.Expr.Literal { value: .Null },
+                    }],
+                }],
+            },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("child", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    sys.send(root, xstate.Event.new("spawn"))
+    assert sys.run()
+    if sys.actor(root) is .Some(a) {
+        assert a.children.lookup_str("kid") is .None
+    } else {
+        assert false
+    }
+}
+
+test "delayed raises without ids do not collide" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "delayed",
+        initial: "s",
+        states: [
+            xstate.StateNodeConfig {
+                key: "s",
+                on: [
+                    xstate.TransitionConfig {
+                        event: "go",
+                        actions: [
+                            xstate.Action.TimerStart { id: "", delay_ms: 10, event: xstate.Event.new("a") },
+                            xstate.Action.TimerStart { id: "", delay_ms: 20, event: xstate.Event.new("b") },
+                        ],
+                    },
+                    xstate.TransitionConfig { event: "a", target: "sa" },
+                ],
+            },
+            xstate.StateNodeConfig {
+                key: "sa",
+                on: [xstate.TransitionConfig { event: "b", target: "done" }],
+            },
+            xstate.StateNodeConfig { key: "sb" },
+            xstate.StateNodeConfig { key: "done" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("delayed", move m)
+    let root: u64 = sys.spawn("delayed", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    sys.advance(20)
+    assert sys.matches(root, "done")
+}
+
+test "child error reaches parent onError" {
+    let child: xstate.Machine = bad_machine()?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "loading",
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig {
+                    id: "job",
+                    src: "bad",
+                    on_error: [xstate.TransitionConfig { target: "failed" }],
+                }],
+            },
+            xstate.StateNodeConfig { key: "failed" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("bad", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    assert sys.run()
+    assert sys.matches(root, "failed")
+}
+
+test "spawning a live child id reports an error" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "child",
+        initial: "idle",
+        states: [xstate.StateNodeConfig { key: "idle" }],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "idle",
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [
+                    xstate.TransitionConfig {
+                        event: "spawn",
+                        actions: [
+                            xstate.Action.Spawn { id: "kid", src: "child", input: xstate.Expr.Literal { value: .Null } },
+                            xstate.Action.Spawn { id: "kid", src: "child", input: xstate.Expr.Literal { value: .Null } },
+                        ],
+                    },
+                    xstate.TransitionConfig {
+                        event: "xstate.error.actor",
+                        matches: .Some(std.json.Value.parse("{\"actorId\":\"kid\"}")?),
+                        target: "failed",
+                    },
+                ],
+            },
+            xstate.StateNodeConfig { key: "failed" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("child", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    sys.send(root, xstate.Event.new("spawn"))
+    assert sys.run()
+    assert sys.matches(root, "failed")
+}
+
+test "a completed child id can be reused" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "child",
+        initial: "done",
+        states: [xstate.StateNodeConfig { key: "done", kind: .Final }],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "idle",
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [xstate.TransitionConfig {
+                    event: "spawn",
+                    actions: [xstate.Action.Spawn { id: "kid", src: "child", input: xstate.Expr.Literal { value: .Null } }],
+                }],
+            },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("child", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    sys.send(root, xstate.Event.new("spawn"))
+    assert sys.run()
+    sys.send(root, xstate.Event.new("spawn"))
+    assert sys.run()
+    assert sys.errors.len() == 0
+    assert sys.find("parent.kid") is .Some(_)
+}
+
+test "invoke timeout fires and stops the child when the state exits" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "slow",
+        initial: "idle",
+        states: [xstate.StateNodeConfig { key: "idle" }],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "loading",
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig {
+                    id: "job",
+                    src: "slow",
+                    timeout: .Some(xstate.TimeoutConfig {
+                        delay_ms: 100,
+                        transitions: [xstate.TransitionConfig { target: "timedOut" }],
+                    }),
+                }],
+            },
+            xstate.StateNodeConfig { key: "timedOut" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("slow", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    let child_opt: Option<u64> = sys.find("parent.job")
+    assert child_opt is .Some(_)
+    let child_idx: u64 = child_opt ?? 0u64
+    sys.advance(100)
+    assert sys.matches(root, "timedOut")
+    assert sys.status(child_idx) is .Stopped
+}
+
+test "invoke timeout is canceled when the child completes first" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "worker",
+        initial: "idle",
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [xstate.TransitionConfig { event: "finish", target: "done" }],
+            },
+            xstate.StateNodeConfig { key: "done", kind: .Final },
+        ],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "loading",
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig {
+                    id: "job",
+                    src: "worker",
+                    on_done: [xstate.TransitionConfig { target: "complete" }],
+                    timeout: .Some(xstate.TimeoutConfig {
+                        delay_ms: 100,
+                        transitions: [xstate.TransitionConfig { target: "timedOut" }],
+                    }),
+                }],
+            },
+            xstate.StateNodeConfig { key: "complete" },
+            xstate.StateNodeConfig { key: "timedOut" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("worker", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    let child_opt: Option<u64> = sys.find("parent.job")
+    assert child_opt is .Some(_)
+    let child_idx: u64 = child_opt ?? 0u64
+    sys.send(child_idx, xstate.Event.new("finish"))
+    assert sys.run()
+    assert sys.matches(root, "complete")
+    sys.advance(100)
+    assert sys.matches(root, "complete")
+}
+
+test "targetless invoke onTimeout leaves the child running" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "worker",
+        initial: "idle",
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [xstate.TransitionConfig { event: "finish", target: "done" }],
+            },
+            xstate.StateNodeConfig { key: "done", kind: .Final },
+        ],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "loading",
+        context: std.json.Value.parse("{\"timedOut\":false}")?,
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig {
+                    id: "job",
+                    src: "worker",
+                    on_done: [xstate.TransitionConfig { target: "complete" }],
+                    timeout: .Some(xstate.TimeoutConfig {
+                        delay_ms: 100,
+                        transitions: [xstate.TransitionConfig {
+                            actions: [xstate.Action.Assign {
+                                path: "timedOut",
+                                value: xstate.Expr.Literal { value: .Bool { value: true } },
+                            }],
+                        }],
+                    }),
+                }],
+            },
+            xstate.StateNodeConfig { key: "complete" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("worker", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    let child_opt: Option<u64> = sys.find("parent.job")
+    assert child_opt is .Some(_)
+    let child_idx: u64 = child_opt ?? 0u64
+    sys.advance(100)
+    assert sys.matches(root, "loading")
+    assert sys.context_get(root, "timedOut") == std.json.Value.parse("true")?
+    assert sys.status(child_idx) is .Active
+    sys.send(child_idx, xstate.Event.new("finish"))
+    assert sys.run()
+    assert sys.matches(root, "complete")
+}
+
+test "unhandled child error errors the parent" {
+    let child: xstate.Machine = bad_machine()?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "loading",
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig { id: "job", src: "bad" }],
+            },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("bad", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    assert sys.run()
+    assert sys.status(root) is .Error
+    assert sys.state(root).status is .Error
+}
+
+test "zero-delay after waits for clock advance" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "zero",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                after: [xstate.AfterConfig {
+                    delay_ms: 0,
+                    transition: xstate.TransitionConfig { target: "b" },
+                }],
+            },
+            xstate.StateNodeConfig { key: "b" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("zero", move m)
+    let root: u64 = sys.spawn("zero", .Null)?
+    assert sys.run()
+    assert sys.matches(root, "a")
+    sys.advance(0)
+    assert sys.matches(root, "b")
+}
+
+test "zero-delay after is canceled by exit" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "zero_cancel",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                after: [xstate.AfterConfig {
+                    delay_ms: 0,
+                    transition: xstate.TransitionConfig { target: "b" },
+                }],
+                on: [xstate.TransitionConfig { event: "reset", target: "c" }],
+            },
+            xstate.StateNodeConfig { key: "b" },
+            xstate.StateNodeConfig { key: "c" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("zero_cancel", move m)
+    let root: u64 = sys.spawn("zero_cancel", .Null)?
+    assert sys.run()
+    sys.send(root, xstate.Event.new("reset"))
+    assert sys.run()
+    assert sys.matches(root, "c")
+    sys.advance(0)
+    assert sys.matches(root, "c")
+}
+
+test "reentering a state cancels and re-arms its after timer" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "reenter_timer",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                after: [xstate.AfterConfig {
+                    delay_ms: 100,
+                    transition: xstate.TransitionConfig { target: "b" },
+                }],
+                on: [xstate.TransitionConfig { event: "reset", target: "a", reenter: true }],
+            },
+            xstate.StateNodeConfig { key: "b" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("reenter_timer", move m)
+    let root: u64 = sys.spawn("reenter_timer", .Null)?
+    assert sys.run()
+    sys.advance(50)
+    sys.send(root, xstate.Event.new("reset"))
+    assert sys.run()
+    sys.advance(50)
+    assert sys.matches(root, "a")
+    sys.advance(50)
+    assert sys.matches(root, "b")
+}
+
+test "zero-delay state timeout waits for clock advance" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "zero_timeout",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                timeout: .Some(xstate.TimeoutConfig {
+                    delay_ms: 0,
+                    transitions: [xstate.TransitionConfig { target: "b" }],
+                }),
+            },
+            xstate.StateNodeConfig { key: "b" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("zero_timeout", move m)
+    let root: u64 = sys.spawn("zero_timeout", .Null)?
+    assert sys.run()
+    assert sys.matches(root, "a")
+    sys.advance(0)
+    assert sys.matches(root, "b")
+}
+
+test "entry actions can address invoked children and feed their input" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "child",
+        initial: "idle",
+        context: std.json.Value.parse("{}")?,
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [xstate.TransitionConfig { event: "ping", target: "pong" }],
+            },
+            xstate.StateNodeConfig { key: "pong" },
+        ],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "a",
+        context: std.json.Value.parse("{\"count\":0}")?,
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                entry: [
+                    xstate.Action.Assign {
+                        path: "count",
+                        value: xstate.Expr.Literal { value: std.json.Value.parse("1")? },
+                    },
+                    xstate.Action.SendTo { target: "kid", event: xstate.Event.new("ping") },
+                ],
+                invoke: [xstate.InvokeConfig {
+                    id: "kid",
+                    src: "child",
+                    input: .Some(xstate.Expr.Object {
+                        keys: ["count"],
+                        values: [xstate.Expr.Path { path: "context.count" }],
+                    }),
+                }],
+            },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("child", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    assert sys.run()
+    assert sys.matches(root, "a")
+    let kid_opt: Option<u64> = sys.find("parent.kid")
+    assert kid_opt is .Some(_)
+    let kid: u64 = kid_opt ?? 0u64
+    assert sys.matches(kid, "pong")
+    assert sys.context_get(kid, "count") == std.json.Value.parse("1")?
+}
+
+test "state-level onError recovers a child error" {
+    let child: xstate.Machine = bad_machine()?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "loading",
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig { id: "job", src: "bad" }],
+                on_error: [xstate.TransitionConfig { target: "failed" }],
+            },
+            xstate.StateNodeConfig { key: "failed" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("bad", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    assert sys.run()
+    assert sys.matches(root, "failed")
+    assert sys.status(root) is .Active
+}
+
+test "root-level onError recovers a child error" {
+    let child: xstate.Machine = bad_machine()?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "loading",
+        on_error: [xstate.TransitionConfig { target: ".failed" }],
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig { id: "job", src: "bad" }],
+            },
+            xstate.StateNodeConfig { key: "failed" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("bad", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    assert sys.run()
+    assert sys.matches(root, "failed")
+    assert sys.status(root) is .Active
+}
+
+test "parallel region onError leaves sibling regions active" {
+    let child: xstate.Machine = bad_machine()?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "par_err",
+        kind: .Parallel,
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                kind: .Compound,
+                initial: "loading",
+                states: [
+                    xstate.StateNodeConfig {
+                        key: "loading",
+                        invoke: [xstate.InvokeConfig { id: "job", src: "bad" }],
+                        on_error: [xstate.TransitionConfig { target: "failed" }],
+                    },
+                    xstate.StateNodeConfig { key: "failed" },
+                ],
+            },
+            xstate.StateNodeConfig {
+                key: "b",
+                kind: .Compound,
+                initial: "idle",
+                states: [xstate.StateNodeConfig { key: "idle" }],
+            },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("par_err", move parent)
+    sys.register("bad", move child)
+    let root: u64 = sys.spawn("par_err", .Null)?
+    assert sys.run()
+    assert sys.matches(root, "a.failed")
+    assert sys.matches(root, "b.idle")
+    assert sys.status(root) is .Active
+}
+
+test "invoke onError takes precedence over state onError" {
+    let child: xstate.Machine = bad_machine()?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "loading",
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig {
+                    id: "job",
+                    src: "bad",
+                    on_error: [xstate.TransitionConfig { target: "specific" }],
+                }],
+                on_error: [xstate.TransitionConfig { target: "generic" }],
+            },
+            xstate.StateNodeConfig { key: "specific" },
+            xstate.StateNodeConfig { key: "generic" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("bad", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    assert sys.run()
+    assert sys.matches(root, "specific")
+}
+
+test "stopping an unknown child errors the actor" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "stop_missing",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig {
+                    event: "go",
+                    actions: [xstate.Action.Stop { id: "missing" }],
+                }],
+            },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("stop_missing", move m)
+    let root: u64 = sys.spawn("stop_missing", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert sys.status(root) is .Error
+    assert sys.state(root).status is .Error
+}
+
+test "stopping an unknown child can be recovered by onError" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "stop_missing_recover",
+        initial: "a",
+        on_error: [xstate.TransitionConfig { target: ".failed" }],
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig {
+                    event: "go",
+                    actions: [xstate.Action.Stop { id: "missing" }],
+                }],
+            },
+            xstate.StateNodeConfig { key: "failed" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("stop_missing_recover", move m)
+    let root: u64 = sys.spawn("stop_missing_recover", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert sys.matches(root, "failed")
+    assert sys.status(root) is .Active
+}
+
+test "stopping the same child twice errors the actor" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "child",
+        initial: "idle",
+        states: [xstate.StateNodeConfig { key: "idle" }],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "stop_twice",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig {
+                    event: "go",
+                    actions: [
+                        xstate.Action.Spawn {
+                            id: "kid",
+                            src: "child",
+                            input: xstate.Expr.Literal { value: .Null },
+                        },
+                        xstate.Action.Stop { id: "kid" },
+                        xstate.Action.Stop { id: "kid" },
+                    ],
+                }],
+            },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("stop_twice", move parent)
+    sys.register("child", move child)
+    let root: u64 = sys.spawn("stop_twice", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert sys.status(root) is .Error
+}
+
+test "named after delays keep their key in the event and timer id" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "named_after",
+        initial: "a",
+        context: std.json.Value.parse("{\"seen\":\"\"}")?,
+        delays: [
+            xstate.NamedDelay { name: "short", delay_ms: 100 },
+            xstate.NamedDelay { name: "also", delay_ms: 100 },
+        ],
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                after: [
+                    xstate.AfterConfig {
+                        delay_name: "short",
+                        transition: xstate.TransitionConfig {
+                            target: "b",
+                            actions: [xstate.Action.Assign {
+                                path: "seen",
+                                value: xstate.Expr.Path { path: "event.delay" },
+                            }],
+                        },
+                    },
+                    xstate.AfterConfig {
+                        delay_name: "also",
+                        transition: xstate.TransitionConfig { target: "c" },
+                    },
+                ],
+            },
+            xstate.StateNodeConfig { key: "b" },
+            xstate.StateNodeConfig { key: "c" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("named_after", move m)
+    let root: u64 = sys.spawn("named_after", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert sys.matches(root, "b")
+    assert sys.context_get(root, "seen") == std.json.Value.parse("\"short\"")?
+}
+
+test "default spawn ids follow the source name and keep counting" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "child",
+        initial: "idle",
+        states: [xstate.StateNodeConfig { key: "idle" }],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "idle",
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [
+                    xstate.TransitionConfig {
+                        event: "go",
+                        actions: [
+                            xstate.Action.Spawn {
+                                id: "",
+                                src: "child",
+                                input: xstate.Expr.Literal { value: .Null },
+                            },
+                            xstate.Action.Spawn {
+                                id: "",
+                                src: "child",
+                                input: xstate.Expr.Literal { value: .Null },
+                            },
+                        ],
+                    },
+                    xstate.TransitionConfig {
+                        event: "stopFirst",
+                        actions: [xstate.Action.Stop { id: "child:0" }],
+                    },
+                    xstate.TransitionConfig {
+                        event: "again",
+                        actions: [xstate.Action.Spawn {
+                            id: "",
+                            src: "child",
+                            input: xstate.Expr.Literal { value: .Null },
+                        }],
+                    },
+                ],
+            },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("child", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert sys.find("parent.child:0") is .Some(_)
+    assert sys.find("parent.child:1") is .Some(_)
+    sys.send(root, xstate.Event.new("stopFirst"))
+    assert sys.run()
+    sys.send(root, xstate.Event.new("again"))
+    assert sys.run()
+    assert sys.find("parent.child:2") is .Some(_)
+}
+
+test "duration-string after keys keep their key in the event and timer id" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "duration_after",
+        initial: "a",
+        context: std.json.Value.parse("{\"seen\":\"\"}")?,
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                after: [
+                    xstate.AfterConfig {
+                        delay_ms: 100,
+                        delay_key: "100ms",
+                        transition: xstate.TransitionConfig {
+                            target: "b",
+                            actions: [xstate.Action.Assign {
+                                path: "seen",
+                                value: xstate.Expr.Path { path: "event.delay" },
+                            }],
+                        },
+                    },
+                    xstate.AfterConfig {
+                        delay_ms: 100,
+                        transition: xstate.TransitionConfig { target: "c" },
+                    },
+                ],
+            },
+            xstate.StateNodeConfig { key: "b" },
+            xstate.StateNodeConfig { key: "c" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("duration_after", move m)
+    let root: u64 = sys.spawn("duration_after", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert sys.matches(root, "b")
+    assert sys.context_get(root, "seen") == std.json.Value.parse("\"100ms\"")?
+}
+
+test "named delays take precedence over duration-like after keys" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "named_precedence",
+      "initial": "a",
+      "context": { "seen": "" },
+      "delays": { "100ms": 250 },
+      "states": {
+        "a": {
+          "after": {
+            "100ms": {
+              "target": "b",
+              "actions": [
+                { "type": "assign", "path": "seen", "value": { "path": "event.delay" } }
+              ]
+            }
+          }
+        },
+        "b": {}
+      }
+    }
+    """)?
+    let sys = xstate.ActorSystem.new()
+    sys.register("named_precedence", move m)
+    let root: u64 = sys.spawn("named_precedence", .Null)?
+    assert sys.run()
+    sys.advance(100)
+    assert sys.matches(root, "a")
+    sys.advance(150)
+    assert sys.matches(root, "b")
+    assert sys.context_get(root, "seen") == std.json.Value.parse("\"100ms\"")?
+}
+
+test "reentering a state cancels and re-arms its timeout timer" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "reenter_timeout",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                timeout: .Some(xstate.TimeoutConfig {
+                    delay_ms: 100,
+                    transitions: [xstate.TransitionConfig { target: "b" }],
+                }),
+                on: [xstate.TransitionConfig { event: "reset", target: "a", reenter: true }],
+            },
+            xstate.StateNodeConfig { key: "b" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("reenter_timeout", move m)
+    let root: u64 = sys.spawn("reenter_timeout", .Null)?
+    assert sys.run()
+    sys.advance(50)
+    sys.send(root, xstate.Event.new("reset"))
+    assert sys.run()
+    sys.advance(50)
+    assert sys.matches(root, "a")
+    sys.advance(50)
+    assert sys.matches(root, "b")
+}
+
+test "reentering a state cancels and re-arms its invoke timeout timer" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "slow",
+        initial: "idle",
+        states: [xstate.StateNodeConfig { key: "idle" }],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "loading",
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig {
+                    id: "job",
+                    src: "slow",
+                    timeout: .Some(xstate.TimeoutConfig {
+                        delay_ms: 100,
+                        transitions: [xstate.TransitionConfig { target: "timedOut" }],
+                    }),
+                }],
+                on: [xstate.TransitionConfig { event: "reset", target: "loading", reenter: true }],
+            },
+            xstate.StateNodeConfig { key: "timedOut" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("slow", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    assert sys.run()
+    sys.advance(50)
+    sys.send(root, xstate.Event.new("reset"))
+    assert sys.run()
+    sys.advance(50)
+    assert sys.matches(root, "loading")
+    sys.advance(50)
+    assert sys.matches(root, "timedOut")
+}
+
+test "invoke without an id uses the state id and index" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "child",
+        initial: "done",
+        states: [xstate.StateNodeConfig { key: "done", kind: .Final }],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "p",
+        initial: "loading",
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig {
+                    src: "child",
+                    on_done: [xstate.TransitionConfig { target: "complete" }],
+                }],
+            },
+            xstate.StateNodeConfig { key: "complete" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("p", move parent)
+    sys.register("child", move child)
+    let root: u64 = sys.spawn("p", .Null)?
+    assert sys.run()
+    assert sys.matches(root, "complete")
+}
+
+test "invoke onError cancels the invoke timeout" {
+    let child: xstate.Machine = bad_machine()?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "loading",
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig {
+                    id: "job",
+                    src: "bad",
+                    on_error: [xstate.TransitionConfig {}],
+                    timeout: .Some(xstate.TimeoutConfig {
+                        delay_ms: 100,
+                        transitions: [xstate.TransitionConfig { target: "timedOut" }],
+                    }),
+                }],
+            },
+            xstate.StateNodeConfig { key: "timedOut" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("bad", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    assert sys.run()
+    assert sys.matches(root, "loading")
+    sys.advance(100)
+    assert sys.matches(root, "loading")
+}
+
+test "state onError does not cancel the invoke timeout" {
+    let child: xstate.Machine = bad_machine()?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "loading",
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig {
+                    id: "job",
+                    src: "bad",
+                    timeout: .Some(xstate.TimeoutConfig {
+                        delay_ms: 100,
+                        transitions: [xstate.TransitionConfig { target: "timedOut" }],
+                    }),
+                }],
+                on_error: [xstate.TransitionConfig {}],
+            },
+            xstate.StateNodeConfig { key: "timedOut" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("bad", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    assert sys.run()
+    assert sys.matches(root, "loading")
+    sys.advance(100)
+    assert sys.matches(root, "timedOut")
+}
+
+test "explicit error actor transitions do not cancel the invoke timeout" {
+    let child: xstate.Machine = bad_machine()?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "loading",
+        states: [
+            xstate.StateNodeConfig {
+                key: "loading",
+                invoke: [xstate.InvokeConfig {
+                    id: "job",
+                    src: "bad",
+                    timeout: .Some(xstate.TimeoutConfig {
+                        delay_ms: 100,
+                        transitions: [xstate.TransitionConfig { target: "timedOut" }],
+                    }),
+                }],
+                on: [xstate.TransitionConfig { event: "xstate.error.actor" }],
+            },
+            xstate.StateNodeConfig { key: "timedOut" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("bad", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    assert sys.run()
+    assert sys.matches(root, "loading")
+    sys.advance(100)
+    assert sys.matches(root, "timedOut")
+}
+
+test "spawned children outlive the state that spawned them" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "child",
+        initial: "idle",
+        states: [xstate.StateNodeConfig { key: "idle" }],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig {
+                    event: "go",
+                    target: "b",
+                    actions: [xstate.Action.Spawn {
+                        id: "kid",
+                        src: "child",
+                        input: xstate.Expr.Literal { value: .Null },
+                    }],
+                }],
+            },
+            xstate.StateNodeConfig { key: "b" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("child", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert sys.matches(root, "b")
+    let kid_opt: Option<u64> = sys.find("parent.kid")
+    assert kid_opt is .Some(_)
+    let kid: u64 = kid_opt ?? 0u64
+    assert sys.status(kid) is .Active
+    sys.stop(root)
+    assert sys.status(kid) is .Stopped
+}
+
+test "a child spawned in an exit action still starts" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "child",
+        initial: "idle",
+        states: [xstate.StateNodeConfig { key: "idle" }],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                exit: [xstate.Action.Spawn {
+                    id: "kid",
+                    src: "child",
+                    input: xstate.Expr.Literal { value: .Null },
+                }],
+                on: [xstate.TransitionConfig { event: "go", target: "b" }],
+            },
+            xstate.StateNodeConfig { key: "b" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("child", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert sys.matches(root, "b")
+    let kid_opt: Option<u64> = sys.find("parent.kid")
+    assert kid_opt is .Some(_)
+    let kid: u64 = kid_opt ?? 0u64
+    assert sys.status(kid) is .Active
+}
+
+test "sendTo processes the target actor before later sender effects" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "child",
+        initial: "idle",
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [xstate.TransitionConfig {
+                    event: "ping",
+                    actions: [xstate.Action.Exec {
+                        name: "child_ping",
+                        args: xstate.Expr.Literal { value: .Null },
+                    }],
+                }],
+            },
+        ],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                invoke: [xstate.InvokeConfig { id: "kid", src: "child" }],
+                on: [xstate.TransitionConfig {
+                    event: "go",
+                    actions: [
+                        xstate.Action.SendTo { target: "kid", event: xstate.Event.new("ping") },
+                        xstate.Action.Exec {
+                            name: "parent_after",
+                            args: xstate.Expr.Literal { value: .Null },
+                        },
+                    ],
+                }],
+            },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("child", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert sys.executed_names() == ["child_ping", "parent_after"]
+}
+
+test "entry sendTo self is processed during actor start" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "entry_self",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                entry: [xstate.Action.SendTo { target: "self", event: xstate.Event.new("go") }],
+                on: [xstate.TransitionConfig { event: "go", target: "b" }],
+            },
+            xstate.StateNodeConfig { key: "b" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("entry_self", move m)
+    let root: u64 = sys.spawn("entry_self", .Null)?
+    assert sys.matches(root, "b")
+}
+
+test "send processes the actor synchronously" {
+    let m: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "sync_send",
+        initial: "a",
+        states: [
+            xstate.StateNodeConfig {
+                key: "a",
+                on: [xstate.TransitionConfig { event: "go", target: "b" }],
+            },
+            xstate.StateNodeConfig { key: "b" },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("sync_send", move m)
+    let root: u64 = sys.spawn("sync_send", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.matches(root, "b")
+}
+
+test "delayed raise with zero delay waits for clock advance" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "raise_zero",
+      "initial": "a",
+      "states": {
+        "a": {
+          "entry": [
+            { "type": "@xstate.raise", "event": { "type": "go" }, "delay": 0 }
+          ],
+          "on": { "go": { "target": "b" } }
+        },
+        "b": {}
+      }
+    }
+    """)?
+    let sys = xstate.ActorSystem.new()
+    sys.register("raise_zero", move m)
+    let root: u64 = sys.spawn("raise_zero", .Null)?
+    assert sys.matches(root, "a")
+    sys.advance(0)
+    assert sys.matches(root, "b")
+}
+
+test "delayed raise can be canceled by id" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "raise_cancel",
+      "initial": "a",
+      "states": {
+        "a": {
+          "entry": [
+            { "type": "@xstate.raise", "id": "t", "delay": 100, "event": { "type": "go" } },
+            { "type": "@xstate.cancel", "id": "t" }
+          ],
+          "on": { "go": { "target": "b" } }
+        },
+        "b": {}
+      }
+    }
+    """)?
+    let sys = xstate.ActorSystem.new()
+    sys.register("raise_cancel", move m)
+    let root: u64 = sys.spawn("raise_cancel", .Null)?
+    sys.advance(100)
+    assert sys.matches(root, "a")
+}
+
+test "delayed raise survives state exit" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "raise_survives",
+      "initial": "a",
+      "states": {
+        "a": {
+          "entry": [
+            { "type": "@xstate.raise", "id": "t", "delay": 100, "event": { "type": "go" } }
+          ],
+          "on": { "leave": { "target": "b" } }
+        },
+        "b": {
+          "on": { "go": { "target": "c" } }
+        },
+        "c": {}
+      }
+    }
+    """)?
+    let sys = xstate.ActorSystem.new()
+    sys.register("raise_survives", move m)
+    let root: u64 = sys.spawn("raise_survives", .Null)?
+    sys.send(root, xstate.Event.new("leave"))
+    assert sys.run()
+    assert sys.matches(root, "b")
+    sys.advance(100)
+    assert sys.matches(root, "c")
+}
+
+
+test "actor system records xstate.rejection emitted events" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {"id": "m", "initial": "a", "states": {"a": {"on": {"go": {"reject": [{"type": "no"}]}}}}}
+    """)?
+    let sys = xstate.ActorSystem.new()
+    sys.register("main", move m)
+    let root: u64 = sys.spawn("main", .Null)?
+    sys.send(root, xstate.Event.new("go"))
+    assert sys.run()
+    assert sys.emitted.len() == 1
+    let ev: xstate.Event = sys.emitted.get_cloned(0) ?? xstate.Event.new("")
+    assert ev.kind == "xstate.rejection"
+    assert ev.get("event") is .Some(inner) && inner.get_view("type") is .Some(t) && t.to_owned() == .Str { value: "go" }
+    assert ev.get("rejections") is .Some(rs) && rs.len() == 1
+}
+
+test "sendTo a stopped child is a missing target" {
+    let child: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "child",
+        initial: "idle",
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [xstate.TransitionConfig {
+                    event: "ping",
+                    actions: [xstate.Action.Emit { event: xstate.Event.new("pong") }],
+                }],
+            },
+        ],
+    })?
+    let parent: xstate.Machine = xstate.compile(xstate.MachineConfig {
+        id: "parent",
+        initial: "idle",
+        states: [
+            xstate.StateNodeConfig {
+                key: "idle",
+                on: [xstate.TransitionConfig {
+                    event: "start",
+                    actions: [
+                        xstate.Action.Spawn {
+                            id: "kid",
+                            src: "child",
+                            input: xstate.Expr.Literal { value: .Null },
+                        },
+                        xstate.Action.Stop { id: "kid" },
+                        xstate.Action.SendTo { target: "kid", event: xstate.Event.new("ping") },
+                    ],
+                }],
+            },
+        ],
+    })?
+    let sys = xstate.ActorSystem.new()
+    sys.register("parent", move parent)
+    sys.register("child", move child)
+    let root: u64 = sys.spawn("parent", .Null)?
+    sys.send(root, xstate.Event.new("start"))
+    assert sys.run()
+    assert sys.emitted.len() == 0
+    assert sys.errors.len() == 1
+}
