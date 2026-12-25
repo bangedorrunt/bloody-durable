@@ -956,7 +956,7 @@ priv fn macrostep_loop(m: Machine, mut run: Run, event: Event) {
     let should_select_eventless: bool = true
     loop {
         if !(run.state.status is .Active) { break }
-        run.iterations += 1u64
+        run.iterations = std.u64.saturating_add(run.iterations, 1u64)
         if run.iterations > m.max_iterations {
             if !recover_execution_error(m, mut run, "InfiniteTransition") {
                 run.state.status = .Error

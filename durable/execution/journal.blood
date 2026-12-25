@@ -128,10 +128,14 @@ fn append_stream_event(mut j: Journal, event: JournalEvent, now_ms: u64) -> Resu
     .Ok(())
 }
 
-fn record_event(mut j: Journal, kind: str, key: str, detail: str, now_ms: u64) -> Result<(), EngineError> needs { std.sys.Fs } {
+fn record_event(mut j: Journal, move kind: str, move key: str, move detail: str, now_ms: u64) -> Result<(), EngineError> needs { std.sys.Fs } {
     let seq: u64 = j.next_seq
-    j.next_seq = seq + 1u64
-    let event: JournalEvent = JournalEvent { seq, at_ms: now_ms, kind: kind.clone(), key: key.clone(), detail: detail.clone() }
+    j.next_seq = std.u64.saturating_add(seq, 1u64)
+    let event: JournalEvent = JournalEvent { seq, at_ms: now_ms, kind, key, detail }
+    if j.root is .None {
+        j.events.push(event)
+        return .Ok(())
+    }
     j.events.push(event.clone())
     append_stream_event(mut j, event, now_ms)?
     persist_snapshot(j)?
@@ -155,8 +159,70 @@ fn index_effect(mut j: Journal, run_key: str, step: str) {
     }
 }
 
-/// Loads a file-backed journal: the snapshot when present, otherwise the
-/// durable.stream journal streams are replayed to rebuild rows and effects.
+fn read_stream_events(mut j: Journal, path: str) -> Result<Vec<JournalEvent>, EngineError> needs { std.sys.Fs } {
+    let out_events: Vec<JournalEvent> = []
+    let mut_offset: str = "-1"
+    loop {
+        let ropts: durable.stream.ReadOptions = durable.stream.ReadOptions.catch_up(.Some(mut_offset.clone()))
+        let out: durable.stream.ReadOutcome = match durable.stream.Engine.read(mut j.streams, path.clone(), ropts, 0u64) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(err_storage("failed to read journal stream: ${e.message}")),
+        }
+        let text: str = std.text.from_utf8_lossy(out.body)
+        let events: Vec<JournalEvent> = try { std.json.decode<Vec<JournalEvent>>(text)? } catch {
+            std.json.Bad { .. } => return .Err(err_storage("corrupt journal stream")),
+        }
+        for k in 0..events.len() {
+            out_events.push(events[k].clone())
+        }
+        if out.up_to_date {
+            break
+        }
+        if out.next_offset == mut_offset {
+            break
+        }
+        mut_offset = out.next_offset.clone()
+    }
+    .Ok(out_events)
+}
+
+fn apply_journal_event(mut j: Journal, ev: JournalEvent) -> Result<(), EngineError> {
+    if ev.kind == "row" {
+        let row: JournalRow = try { std.json.decode<JournalRow>(ev.detail.clone())? } catch {
+            std.json.Bad { .. } => return .Err(err_storage("corrupt journal row event")),
+        }
+        j.rows.insert(row.key.clone(), row)
+    } else if ev.kind == "effect" {
+        let rec: EffectRecord = try { std.json.decode<EffectRecord>(ev.detail.clone())? } catch {
+            std.json.Bad { .. } => return .Err(err_storage("corrupt journal effect event")),
+        }
+        j.effects.insert(effect_key(rec.run_key.clone(), rec.step.clone()), rec.clone())
+        index_effect(mut j, rec.run_key.clone(), rec.step.clone())
+    }
+    if ev.seq >= j.next_seq {
+        j.next_seq = std.u64.saturating_add(ev.seq, 1u64)
+    }
+    .Ok(())
+}
+
+fn list_journal_streams(mut j: Journal) -> Result<Vec<str>, EngineError> needs { std.sys.Fs } {
+    let list: Vec<str> = match durable.stream.Store.list_paths(mut j.streams.store) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_storage("failed to list journal streams: ${e.message}")),
+    }
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        if std.text.starts_with(list[i].clone(), "runs/") {
+            out.push(list[i].clone())
+        }
+    }
+    .Ok(out)
+}
+
+/// Loads a file-backed journal: the snapshot when present, then any stream
+/// events newer than the snapshot; otherwise the durable.stream journal
+/// streams are replayed to rebuild rows and effects. A corrupt snapshot falls
+/// back to the streams.
 pub fn Journal.load(mut j: Journal) -> Result<(), EngineError> needs { std.sys.Fs } {
     if j.loaded {
         return .Ok(())
@@ -172,25 +238,67 @@ pub fn Journal.load(mut j: Journal) -> Result<(), EngineError> needs { std.sys.F
     let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch {
         std.sys.IoError { .. } => return .Err(err_storage("failed to stat journal snapshot")),
     }
+    let mut_loaded_snapshot: bool = false
     if exists {
-        let text: str = try { std.sys.Fs.read_text(path.clone())? } catch {
+        let text_opt: Option<str> = try { Option.Some<str>(std.sys.Fs.read_text(path.clone())?) } catch {
             std.sys.IoError { .. } => return .Err(err_storage("failed to read journal snapshot")),
-            std.Malformed { .. } => return .Err(err_storage("corrupt journal snapshot")),
+            std.Malformed { .. } => Option.None<str>,
         }
-        let snap: JournalSnapshot = try { std.json.decode<JournalSnapshot>(text)? } catch {
-            std.json.Bad { .. } => return .Err(err_storage("corrupt journal snapshot")),
+        match text_opt {
+            .Some(text) => {
+                let snap_opt: Option<JournalSnapshot> = try { Option.Some<JournalSnapshot>(std.json.decode<JournalSnapshot>(text)?) } catch {
+                    std.json.Bad { .. } => Option.None<JournalSnapshot>,
+                }
+                match snap_opt {
+                    .Some(snap) => {
+                        for i in 0..snap.rows.len() {
+                            let row: JournalRow = snap.rows[i].clone()
+                            j.rows.insert(row.key.clone(), row)
+                        }
+                        for i in 0..snap.effects.len() {
+                            let rec: EffectRecord = snap.effects[i].clone()
+                            j.effects.insert(effect_key(rec.run_key.clone(), rec.step.clone()), rec.clone())
+                            index_effect(mut j, rec.run_key.clone(), rec.step.clone())
+                        }
+                        j.events = snap.events
+                        j.next_seq = snap.next_seq
+                        mut_loaded_snapshot = true
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
         }
-        for i in 0..snap.rows.len() {
-            let row: JournalRow = snap.rows[i].clone()
-            j.rows.insert(row.key.clone(), row)
+    }
+    if mut_loaded_snapshot {
+        let threshold: u64 = j.next_seq
+        let paths: Vec<str> = list_journal_streams(mut j)?
+        let overlay: Vec<JournalEvent> = []
+        for i in 0..paths.len() {
+            let events: Vec<JournalEvent> = read_stream_events(mut j, paths[i].clone())?
+            for k in 0..events.len() {
+                if events[k].seq >= threshold {
+                    overlay.push(events[k].clone())
+                }
+            }
         }
-        for i in 0..snap.effects.len() {
-            let rec: EffectRecord = snap.effects[i].clone()
-            j.effects.insert(effect_key(rec.run_key.clone(), rec.step.clone()), rec.clone())
-            index_effect(mut j, rec.run_key.clone(), rec.step.clone())
+        overlay.sort_by(|a: JournalEvent, b: JournalEvent| -> std.Ordering {
+            std.Ord.cmp(a.seq, b.seq)
+        })
+        let last_seq: Option<u64> = .None
+        for i in 0..overlay.len() {
+            let ev: JournalEvent = overlay[i].clone()
+            let duplicate: bool = match last_seq {
+                .Some(s) => s == ev.seq,
+                .None => false,
+            }
+            if duplicate {
+                continue
+            }
+            last_seq = .Some(ev.seq)
+            apply_journal_event(mut j, ev.clone())?
+            j.events.push(ev)
         }
-        j.events = snap.events
-        j.next_seq = snap.next_seq
         j.loaded = true
         return .Ok(())
     }
@@ -200,27 +308,17 @@ pub fn Journal.load(mut j: Journal) -> Result<(), EngineError> needs { std.sys.F
 }
 
 /// Rebuilds rows and effects by replaying every durable.stream journal stream
-/// under `runs/`. Used when the snapshot is absent (crash before snapshot).
+/// under `runs/`. Used when the snapshot is absent or corrupt.
 pub fn Journal.recover_from_streams(mut j: Journal) -> Result<(), EngineError> needs { std.sys.Fs } {
-    let list: Vec<str> = match durable.stream.Store.list_paths(mut j.streams.store) {
-        .Ok(v) => v,
-        .Err(e) => return .Err(err_storage("failed to list journal streams: ${e.message}")),
-    }
+    j.rows = Map.new()
+    j.effects = Map.new()
+    j.by_run = Map.new()
+    j.events = []
+    j.next_seq = 1u64
+    let paths: Vec<str> = list_journal_streams(mut j)?
     let all: Vec<JournalEvent> = []
-    for i in 0..list.len() {
-        let path: str = list[i].clone()
-        if !std.text.starts_with(path.clone(), "runs/") {
-            continue
-        }
-        let ropts: durable.stream.ReadOptions = durable.stream.ReadOptions.catch_up(.Some("-1"))
-        let out: durable.stream.ReadOutcome = match durable.stream.Engine.read(mut j.streams, path.clone(), ropts, 0u64) {
-            .Ok(v) => v,
-            .Err(e) => return .Err(err_storage("failed to read journal stream: ${e.message}")),
-        }
-        let text: str = std.text.from_utf8_lossy(out.body)
-        let events: Vec<JournalEvent> = try { std.json.decode<Vec<JournalEvent>>(text)? } catch {
-            std.json.Bad { .. } => return .Err(err_storage("corrupt journal stream")),
-        }
+    for i in 0..paths.len() {
+        let events: Vec<JournalEvent> = read_stream_events(mut j, paths[i].clone())?
         for k in 0..events.len() {
             all.push(events[k].clone())
         }
@@ -228,51 +326,55 @@ pub fn Journal.recover_from_streams(mut j: Journal) -> Result<(), EngineError> n
     all.sort_by(|a: JournalEvent, b: JournalEvent| -> std.Ordering {
         std.Ord.cmp(a.seq, b.seq)
     })
+    let unique: Vec<JournalEvent> = []
+    let last_seq: Option<u64> = .None
     for i in 0..all.len() {
         let ev: JournalEvent = all[i].clone()
-        if ev.kind == "row" {
-            let row: JournalRow = try { std.json.decode<JournalRow>(ev.detail.clone())? } catch {
-                std.json.Bad { .. } => return .Err(err_storage("corrupt journal row event")),
-            }
-            j.rows.insert(row.key.clone(), row)
-        } else if ev.kind == "effect" {
-            let rec: EffectRecord = try { std.json.decode<EffectRecord>(ev.detail.clone())? } catch {
-                std.json.Bad { .. } => return .Err(err_storage("corrupt journal effect event")),
-            }
-            j.effects.insert(effect_key(rec.run_key.clone(), rec.step.clone()), rec.clone())
-            index_effect(mut j, rec.run_key.clone(), rec.step.clone())
+        let duplicate: bool = match last_seq {
+            .Some(s) => s == ev.seq,
+            .None => false,
         }
-        if ev.seq >= j.next_seq {
-            j.next_seq = ev.seq + 1u64
+        if duplicate {
+            continue
         }
+        last_seq = .Some(ev.seq)
+        unique.push(ev)
     }
-    j.events = all
+    for i in 0..unique.len() {
+        apply_journal_event(mut j, unique[i].clone())?
+    }
+    j.events = unique
     .Ok(())
 }
 
+@inline(always)
 pub fn Journal.get_row(j: Journal, key: str) -> Option<JournalRow> {
     j.rows.lookup_str(key)
 }
 
 /// Writes a row and appends its journal event.
 pub fn Journal.put_row(mut j: Journal, row: JournalRow, now_ms: u64) -> Result<(), EngineError> needs { std.sys.Fs } {
-    j.rows.insert(row.key.clone(), row.clone())
-    let detail: str = std.json.encode(row.clone())
-    record_event(mut j, "row", row.key.clone(), detail, now_ms)?
+    let key: str = row.key.clone()
+    j.rows.insert(key.clone(), row.clone())
+    let detail: str = std.json.encode(row)
+    record_event(mut j, "row", key, detail, now_ms)?
     .Ok(())
 }
 
+@inline(always)
 pub fn Journal.get_effect(j: Journal, run_key: str, step: str) -> Option<EffectRecord> {
     j.effects.lookup_str(effect_key(run_key, step))
 }
 
 /// Records a journaled effect outcome and appends its journal event.
 pub fn Journal.put_effect(mut j: Journal, rec: EffectRecord, now_ms: u64) -> Result<(), EngineError> needs { std.sys.Fs } {
-    let key: str = effect_key(rec.run_key.clone(), rec.step.clone())
+    let run_key: str = rec.run_key.clone()
+    let step: str = rec.step.clone()
+    let key: str = effect_key(run_key.clone(), step.clone())
     j.effects.insert(key, rec.clone())
-    index_effect(mut j, rec.run_key.clone(), rec.step.clone())
-    let detail: str = std.json.encode(rec.clone())
-    record_event(mut j, "effect", rec.run_key.clone(), detail, now_ms)?
+    index_effect(mut j, run_key.clone(), step)
+    let detail: str = std.json.encode(rec)
+    record_event(mut j, "effect", run_key, detail, now_ms)?
     .Ok(())
 }
 

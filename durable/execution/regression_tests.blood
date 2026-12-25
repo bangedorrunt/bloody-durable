@@ -1,0 +1,397 @@
+namespace durable.execution
+
+fn reg_fixed(ms: u64) -> BackoffPolicy {
+    .Fixed { delay_ms: ms }
+}
+
+fn reg_wf_signal_park(mut ctx: RunCtx) -> Result<str, str> {
+    let a: Option<str> = ctx.signal("a")
+    if ctx.attempt == 1u64 {
+        let _ = ctx.park(1000u64)
+        return .Ok("")
+    }
+    let b: Option<str> = ctx.signal("b")
+    .Ok("${a ?? ""}|${b ?? ""}")
+}
+
+fn reg_wf_signal_retry(mut ctx: RunCtx) -> Result<str, str> {
+    let a: Option<str> = ctx.signal("a")
+    if ctx.attempt == 1u64 {
+        return .Err("retry")
+    }
+    let b: Option<str> = ctx.signal("b")
+    .Ok("${a ?? ""}|${b ?? ""}")
+}
+
+test "regression: cron overflow inputs return typed errors and none" {
+    assert parse_cron("999999999999999999999999 * * * *") is .Err(e) && e.code == "field"
+    assert parse_cron("*/999999999999999999999999 * * * *") is .Err(e) && e.code == "field"
+    let every: CronSchedule = match parse_cron("* * * * *") { .Ok(s) => s, .Err(_) => return }
+    assert next_after_ms(every, std.u64.MAX) is .None
+    assert latest_at_or_before_ms(every, 0u64, std.u64.MAX) is .Some(_)
+    assert plan_latest_tick(every, "job", .Some(std.u64.MAX), std.u64.MAX) is .None
+}
+
+test "regression: journal stale snapshot overlays newer stream events" {
+    provide { std.sys.MemFs } {
+        let root: str = "/data/reg-journal-overlay"
+        let e1: Engine = Engine.new_file(root.clone())
+        let out: StartOutcome = Engine.start(mut e1, "rec", 100u64)?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        let old_snapshot: str = std.sys.Fs.read_text("${root}/journal.json")?
+        let rec: EffectRecord = EffectRecord {
+            key: effect_key("rec", "s"),
+            run_key: "rec",
+            step: "s",
+            input_hash: input_hash("i"),
+            status: "completed",
+            output: "o",
+            error: "",
+            attempts: 1u64,
+            recorded_at_ms: 200u64,
+        }
+        Engine.record_effect(mut e1, rec, 200u64)?
+        let _ = Engine.settle(mut e1, "rec", gen, .Settled)?
+        std.sys.Fs.write_atomic("${root}/journal.json", std.bytes.of_str(old_snapshot).view_of())?
+        let e2: Engine = Engine.new_file(root.clone())
+        Engine.load(mut e2)?
+        let eff: EffectRecord = match Engine.get_effect(e2, "rec", "s") { .Some(r) => r, .None => return }
+        assert eff.output == "o"
+        let st: RunStatus = Engine.query(e2, "rec")?
+        assert st.phase is .Settled
+    }
+}
+
+test "regression: corrupt journal snapshot falls back to streams" {
+    provide { std.sys.MemFs } {
+        let root: str = "/data/reg-journal-corrupt"
+        let e1: Engine = Engine.new_file(root.clone())
+        let out: StartOutcome = Engine.start(mut e1, "rec", 100u64)?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        let rec: EffectRecord = EffectRecord {
+            key: effect_key("rec", "s"),
+            run_key: "rec",
+            step: "s",
+            input_hash: input_hash("i"),
+            status: "completed",
+            output: "o",
+            error: "",
+            attempts: 1u64,
+            recorded_at_ms: 200u64,
+        }
+        Engine.record_effect(mut e1, rec, 200u64)?
+        let _ = Engine.settle(mut e1, "rec", gen, .Settled)?
+        std.sys.Fs.write_atomic("${root}/journal.json", std.bytes.of_str("{not json").view_of())?
+        let e2: Engine = Engine.new_file(root.clone())
+        Engine.load(mut e2)?
+        let row: JournalRow = match Journal.get_row(e2.journal, "rec") { .Some(r) => r, .None => return }
+        assert row.state is .Settled && row.generation == gen
+        let eff: EffectRecord = match Engine.get_effect(e2, "rec", "s") { .Some(r) => r, .None => return }
+        assert eff.output == "o"
+    }
+}
+
+test "regression: journal recovery reads more than 1024 stream events" {
+    provide { std.sys.MemFs } {
+        let root: str = "/data/reg-journal-big"
+        let ds: durable.stream.Engine = durable.stream.Engine.new_file("${root}/ds")
+        let path: str = journal_stream_path("big")
+        let _ = durable.stream.Engine.create(mut ds, path.clone(), durable.stream.CreateOptions { content_type: .Some("application/json"), ..durable.stream.CreateOptions.empty() }, 0u64)?
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for i in 1..1031u64 {
+            let row: JournalRow = JournalRow.new("big", 4u64, "w", 0u64)
+            row.generation = i
+            row.state = .InFlight
+            let detail: str = std.json.encode(row)
+            let ev = std.json.object()
+            ev.push("seq", std.json.Value.from_u64(i))
+            ev.push("at_ms", std.json.Value.from_u64(0u64))
+            ev.push("kind", std.json.Value.Str { value: "row" })
+            ev.push("key", std.json.Value.Str { value: "big" })
+            ev.push("detail", std.json.Value.Str { value: detail })
+            items.push(ev.finish())
+        }
+        let body: str = std.json.encode(std.json.Value.List { items })
+        let _ = durable.stream.Engine.append(mut ds, path.clone(), std.bytes.of_str(body), durable.stream.AppendOptions { content_type: .Some("application/json"), ..durable.stream.AppendOptions.empty() }, 1u64)?
+        let j: Journal = Journal.new_file(root.clone())
+        Journal.load(mut j)?
+        let row: JournalRow = match Journal.get_row(j, "big") { .Some(r) => r, .None => return }
+        assert row.generation == 1030u64
+        assert j.next_seq == 1031u64
+    }
+}
+
+test "regression: engine park survives snapshot loss and terminal load clears signals" {
+    provide { std.sys.MemFs } {
+        let root: str = "/data/reg-engine-park"
+        let e1: Engine = Engine.new_file(root.clone())
+        let _ = Engine.start(mut e1, "p", 0u64)?
+        let _ = Engine.park_until(mut e1, "p", 5000u64, 60u64, 100u64, .None)?
+        let _ = std.sys.Fs.remove("${root}/engine.json".clone()) ?? ()
+        let e2: Engine = Engine.new_file(root.clone())
+        Engine.load(mut e2)?
+        let st: RunStatus = Engine.query(e2, "p")?
+        assert st.phase is .Parked && st.until_ms == .Some(5000u64)
+        assert Engine.parked(e2).len() == 1u64
+        let _ = Engine.wake(mut e2, "p", 5000u64)?
+        let st2: RunStatus = Engine.query(e2, "p")?
+        assert st2.phase is .Running
+
+        let root2: str = "/data/reg-engine-signal"
+        let e3: Engine = Engine.new_file(root2.clone())
+        let out2: StartOutcome = Engine.start(mut e3, "term", 0u64)?
+        let gen2: u64 = match out2 { .Started { generation } => generation, _ => 0u64 }
+        let _ = Engine.signal(mut e3, "term", "s", "payload", 10u64)?
+        assert Engine.pending_signals(e3, "term").len() == 1u64
+        match Journal.get_row(e3.journal, "term") {
+            .Some(row) => {
+                let terminal: JournalRow = row.clone()
+                terminal.state = .Settled
+                Journal.put_row(mut e3.journal, terminal, 20u64)?
+            },
+            .None => {},
+        }
+        let e4: Engine = Engine.new_file(root2.clone())
+        Engine.load(mut e4)?
+        assert Engine.pending_signals(e4, "term").len() == 0u64
+        let st3: RunStatus = Engine.query(e4, "term")?
+        assert st3.phase is .Settled && st3.generation == gen2
+    }
+}
+
+test "regression: rejected fences and heartbeats preserve a live park" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let out: StartOutcome = Engine.start_with(mut e, "p", 0u64, StartOptions { max_attempts: 8u64, lease_ms: 10000u64, owner: "w" })?
+        let gen: u64 = match out { .Started { generation } => generation, _ => 0u64 }
+        let _ = Engine.park_until(mut e, "p", 5000u64, 60u64, 100u64, .None)?
+        let _ = Engine.heartbeat(mut e, "p", 99u64, "w", 1000u64, 200i64)?
+        assert Engine.query(e, "p")?.phase is .Parked
+        let renewed: HeartbeatOutcome = Engine.heartbeat(mut e, "p", gen, "w", 1000u64, 200i64)?
+        assert renewed is .Renewed { .. }
+        assert Engine.query(e, "p")?.phase is .Parked
+        let _ = Engine.claim_checked(mut e, "p", "z", 20000i64, 200i64, 99u64)?
+        assert Engine.query(e, "p")?.phase is .Parked
+        let _ = Engine.claim_checked(mut e, "p", "z", 20000i64, 200i64, gen)?
+        assert Engine.query(e, "p")?.phase is .Parked
+        let _ = Engine.settle_checked(mut e, "p", 99u64, .Settled)?
+        assert Engine.query(e, "p")?.phase is .Parked
+        let _ = Engine.attempt(mut e, "p", 99u64)?
+        assert Engine.query(e, "p")?.phase is .Parked
+        let _ = Engine.reconcile(mut e, "p", 99u64, .Settled)?
+        assert Engine.query(e, "p")?.phase is .Parked
+        let _ = Engine.expire_lease(mut e, "p", 200u64)?
+        assert Engine.query(e, "p")?.phase is .Parked
+        assert Engine.parked(e).len() == 1u64
+        assert Engine.parked(e)[0].until_ms == 5000u64
+    }
+}
+
+test "regression: prepared row reuse preserves digest and clears park" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let row: JournalRow = JournalRow.new("prep", 4u64, "w", 0u64)
+        row.state = .Prepared
+        row.generation = 5u64
+        row.digest = .Some("digest-d")
+        row.park_until = .Some(1000u64)
+        row.park_generation = 2u64
+        Journal.put_row(mut e.journal, row, 0u64)?
+        let out: StartOutcome = Engine.start_with(mut e, "prep", 100u64, StartOptions { max_attempts: 4u64, lease_ms: 1000u64, owner: "w2" })?
+        assert out is .Started { generation: 6u64 }
+        let after: JournalRow = match Journal.get_row(e.journal, "prep") { .Some(r) => r, .None => return }
+        assert after.digest is .Some(d) && d == "digest-d"
+        assert after.park_until is .None && after.park_generation == 0u64
+        assert after.state is .InFlight && after.owner is .Some(o) && o == "w2"
+        assert after.lease_deadline is .Some(d) && d == 1100i64
+        assert Engine.parked(e).len() == 0u64
+        assert Engine.query(e, "prep")?.phase is .Running
+    }
+}
+
+test "regression: runtime consumes only signals the handler used" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let opts: StartOptions = StartOptions { max_attempts: 4u64, lease_ms: 0u64, owner: "w" }
+        let _ = Engine.start_with(mut e, "sig-park", 0u64, opts.clone())?
+        let _ = Engine.signal(mut e, "sig-park", "a", "aval", 1u64)?
+        let _ = Engine.signal(mut e, "sig-park", "b", "bval", 2u64)?
+        let r1: RunReport = execute_run(mut e, "sig-park", 0u64, opts.clone(), reg_fixed(100u64), reg_wf_signal_park)?
+        assert r1.outcome == "parked"
+        let pending: Vec<SignalRow> = Engine.pending_signals(e, "sig-park")
+        assert pending.len() == 1u64 && pending[0].signal_id == "b"
+        let r2: RunReport = execute_run(mut e, "sig-park", 1000u64, opts.clone(), reg_fixed(100u64), reg_wf_signal_park)?
+        assert r2.outcome == "settled" && r2.output == "|bval"
+        assert Engine.pending_signals(e, "sig-park").len() == 0u64
+
+        let _ = Engine.start_with(mut e, "sig-retry", 0u64, opts.clone())?
+        let _ = Engine.signal(mut e, "sig-retry", "a", "aval", 1u64)?
+        let _ = Engine.signal(mut e, "sig-retry", "b", "bval", 2u64)?
+        let r3: RunReport = execute_run(mut e, "sig-retry", 0u64, opts.clone(), reg_fixed(100u64), reg_wf_signal_retry)?
+        assert r3.outcome == "retry"
+        let pending2: Vec<SignalRow> = Engine.pending_signals(e, "sig-retry")
+        assert pending2.len() == 1u64 && pending2[0].signal_id == "b"
+        let r4: RunReport = execute_run(mut e, "sig-retry", 100u64, opts.clone(), reg_fixed(100u64), reg_wf_signal_retry)?
+        assert r4.outcome == "settled" && r4.output == "|bval"
+        assert Engine.pending_signals(e, "sig-retry").len() == 0u64
+    }
+}
+
+test "regression: consume_signals removes only named signals" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let _ = Engine.start(mut e, "cs", 0u64)?
+        let _ = Engine.signal(mut e, "cs", "a", "1", 1u64)?
+        let _ = Engine.signal(mut e, "cs", "b", "2", 2u64)?
+        Engine.consume_signals(mut e, "cs", [])?
+        assert Engine.pending_signals(e, "cs").len() == 2u64
+        Engine.consume_signals(mut e, "cs", ["a"])?
+        let pending: Vec<SignalRow> = Engine.pending_signals(e, "cs")
+        assert pending.len() == 1u64 && pending[0].signal_id == "b"
+        Engine.consume_signals(mut e, "cs", ["b"])?
+        assert Engine.pending_signals(e, "cs").len() == 0u64
+    }
+}
+
+test "journal recovery sweep matches latest committed state" {
+    provide { std.sys.MemFs } {
+        for trial in 0..30u64 {
+            let root: str = "/data/prop-journal-${trial}"
+            let _ = try { std.sys.Fs.make_dir_all(root.clone())?; true } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let j: Journal = Journal.new_file(root.clone())
+            let expected_row: u64 = 0u64
+            let expected_eff: str = ""
+            let saved: str = ""
+            let has_saved: bool = false
+            let ok: bool = true
+            let seed: u64 = 901u64 + trial * 7919u64
+            let r1: u64 = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+            let ops: u64 = r1 % 6u64 + 1u64
+            let state: u64 = r1
+            for i in 0..ops {
+                state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let choice: u64 = state % 4u64
+                if choice == 0u64 {
+                    let row: JournalRow = JournalRow.new("k", 4u64, "w", 0u64)
+                    row.generation = i + 1u64
+                    row.state = .InFlight
+                    let put_ok: bool = match Journal.put_row(mut j, row, 0u64) {
+                        .Ok(_) => true,
+                        .Err(_) => false,
+                    }
+                    if put_ok {
+                        expected_row = i + 1u64
+                    } else {
+                        ok = false
+                    }
+                } else if choice == 1u64 {
+                    let rec: EffectRecord = EffectRecord {
+                        key: effect_key("k", "s"),
+                        run_key: "k",
+                        step: "s",
+                        input_hash: input_hash("i"),
+                        status: "completed",
+                        output: "o${i}",
+                        error: "",
+                        attempts: 1u64,
+                        recorded_at_ms: 0u64,
+                    }
+                    let put_ok: bool = match Journal.put_effect(mut j, rec, 0u64) {
+                        .Ok(_) => true,
+                        .Err(_) => false,
+                    }
+                    if put_ok {
+                        expected_eff = "o${i}"
+                    } else {
+                        ok = false
+                    }
+                } else if choice == 2u64 {
+                    let text_opt: Option<str> = try { Option.Some<str>(std.sys.Fs.read_text("${root}/journal.json")?) } catch {
+                        std.sys.IoError { .. } => Option.None<str>,
+                        std.Malformed { .. } => Option.None<str>,
+                    }
+                    match text_opt {
+                        .Some(text) => {
+                            saved = text
+                            has_saved = true
+                        },
+                        .None => {},
+                    }
+                } else {
+                    let wrote: bool = try { std.sys.Fs.write_atomic("${root}/journal.json", std.bytes.of_str("{bad").view_of())?; true } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    if !wrote { ok = false }
+                }
+            }
+            if ok {
+                state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let mode: u64 = state % 3u64
+                if mode == 0u64 {
+                    let _ = try { std.sys.Fs.write_atomic("${root}/journal.json", std.bytes.of_str("{bad").view_of())?; true } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                } else if mode == 1u64 && has_saved {
+                    let _ = try { std.sys.Fs.write_atomic("${root}/journal.json", std.bytes.of_str(saved).view_of())?; true } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
+            }
+            let j2: Journal = Journal.new_file(root.clone())
+            let loaded: bool = match Journal.load(mut j2) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+            let row_ok: bool = if expected_row == 0u64 {
+                Journal.get_row(j2, "k") is .None
+            } else {
+                match Journal.get_row(j2, "k") {
+                    .Some(r) => r.generation == expected_row,
+                    .None => false,
+                }
+            }
+            let eff_ok: bool = if expected_eff == "" {
+                Journal.get_effect(j2, "k", "s") is .None
+            } else {
+                match Journal.get_effect(j2, "k", "s") {
+                    .Some(r) => r.output == expected_eff,
+                    .None => false,
+                }
+            }
+            assert ok
+            assert loaded
+            assert row_ok
+            assert eff_ok
+        }
+    }
+}
+
+test "regression: recover_from_streams clears stale in-memory journal state" {
+    provide { std.sys.MemFs } {
+        let root: str = "/data/reg-journal-rebuild"
+        let e1: Engine = Engine.new_file(root.clone())
+        let _ = Engine.start(mut e1, "rec", 100u64)?
+        let rec: EffectRecord = EffectRecord {
+            key: effect_key("rec", "s"),
+            run_key: "rec",
+            step: "s",
+            input_hash: input_hash("i"),
+            status: "completed",
+            output: "o",
+            error: "",
+            attempts: 1u64,
+            recorded_at_ms: 200u64,
+        }
+        Engine.record_effect(mut e1, rec, 200u64)?
+        let j: Journal = Journal.new_file(root.clone())
+        j.rows.insert("stale", JournalRow.new("stale", 3u64, "w", 1u64))
+        j.effects.insert("stale:s", rec.clone())
+        Journal.recover_from_streams(mut j)?
+        assert Journal.get_row(j, "stale") is .None
+        assert Journal.get_effect(j, "stale", "s") is .None
+        assert Journal.get_row(j, "rec") is .Some(_)
+        assert Journal.get_effect(j, "rec", "s") is .Some(_)
+    }
+}

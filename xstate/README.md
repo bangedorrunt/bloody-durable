@@ -56,10 +56,12 @@ assert sys.value(root) == std.json.Value.parse("""
 ### Verify integration
 
 `verify_tests.blood` defines a `MachineModel` in `xstate.tests` implementing
-`verify.Model<ModelState, Event>` and `verify.Named<Event>`. The package
+`verify.Model<ModelState, Event>` and `verify.Named<Event>`, plus a
+`MachineSut` conformance SUT over the real `Machine.step`. The package
 declares `verify` as a test dependency, so consumers do not need it at
-runtime. The tests explore a breaker machine, check input-driven initial
-snapshots, and render Mermaid.
+runtime. The tests explore a breaker machine, conform the model to the real
+engine, catch 3 planted model bugs with `verify.breaks`, reject broken SUTs,
+check input-driven initial snapshots, and render Mermaid.
 
 ## JSON machine format
 
@@ -90,7 +92,20 @@ blood test
 blood lint
 ```
 
-The suite includes unit tests for the engine, JSON round-tripping, actor behavior, and test-only `verify` integration, plus `conformance_tests.blood`: 176 differential cases whose expected values, context, status, output, and execution traces were captured from `xstate@6.0.0-beta.15` running under a simulated clock. The differential harness lives outside the package in `~/.capy/work/xstate-v6-study/`. The full suite currently has 283 tests.
+The suite includes unit tests for the engine, JSON round-tripping, actor behavior, and test-only `verify` integration, plus `conformance_tests.blood`: 176 differential cases whose expected values, context, status, output, and execution traces were captured from `xstate@6.0.0-beta.15` running under a simulated clock. The differential harness lives outside the package in `~/.capy/work/xstate-v6-study/`. The full suite currently has 287 tests.
+
+## Benchmarks
+
+`blood bench -k bench_` from the repository root (benchmarks live in the
+[`benchmarks`](../benchmarks) package; Blood 0.0.21, `-O3`, Apple arm64; median
+ns/iter):
+
+| Benchmark | ns/iter | p95 ns/iter | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `bench_xstate_mermaid` | 1306.93 | 1341.99 | 2.4 MiB |
+| `bench_xstate_actor_run` | 3175.11 | 3277.65 | 2.6 MiB |
+| `bench_xstate_initial_step` | 5174.52 | 5399.17 | 2.5 MiB |
+| `bench_xstate_json_compile` | 6006.27 | 6235.47 | 2.5 MiB |
 
 ## Known differences and limitations
 

@@ -1,0 +1,120 @@
+//! Benchmarks for xstate: pure initial/step, JSON machine compile, actor
+//! system run, and Mermaid export.
+
+namespace benchmarks
+
+fn xstate_bench_player() -> Option<xstate.Machine> {
+    try { Option.Some<xstate.Machine>(xstate.compile(xstate.MachineConfig {
+        id: "bench-player",
+        initial: "stopped",
+        states: [
+            xstate.StateNodeConfig {
+                key: "stopped",
+                on: [xstate.TransitionConfig { event: "play", target: "playing" }],
+            },
+            xstate.StateNodeConfig {
+                key: "playing",
+                on: [
+                    xstate.TransitionConfig { event: "pause", target: "paused" },
+                    xstate.TransitionConfig { event: "stop", target: "stopped" },
+                ],
+            },
+            xstate.StateNodeConfig {
+                key: "paused",
+                on: [
+                    xstate.TransitionConfig { event: "play", target: "playing" },
+                    xstate.TransitionConfig { event: "stop", target: "stopped" },
+                ],
+            },
+        ],
+    })?) } catch {
+        xstate.MachineError.DuplicateId { .. } | xstate.MachineError.UnknownTarget { .. } | xstate.MachineError.MissingInitial { .. } | xstate.MachineError.MissingHistoryTarget { .. } | xstate.MachineError.UnknownGuard { .. } | xstate.MachineError.UnknownDelay { .. } | xstate.MachineError.InvalidChoice { .. } | xstate.MachineError.InvalidConfig { .. } | xstate.MachineError.BadJson { .. } | xstate.MachineError.InfiniteTransition { .. } | xstate.MachineError.UnknownMachine { .. } | xstate.MachineError.UnknownActor { .. } => Option.None<xstate.Machine>,
+    }
+}
+
+fn xstate_bench_actor_machine() -> Option<xstate.Machine> {
+    try { Option.Some<xstate.Machine>(xstate.compile(xstate.MachineConfig {
+        id: "bench-actor",
+        initial: "stopped",
+        states: [
+            xstate.StateNodeConfig {
+                key: "stopped",
+                on: [xstate.TransitionConfig { event: "play", target: "playing" }],
+            },
+            xstate.StateNodeConfig {
+                key: "playing",
+                on: [xstate.TransitionConfig { event: "stop", target: "stopped" }],
+            },
+        ],
+    })?) } catch {
+        xstate.MachineError.DuplicateId { .. } | xstate.MachineError.UnknownTarget { .. } | xstate.MachineError.MissingInitial { .. } | xstate.MachineError.MissingHistoryTarget { .. } | xstate.MachineError.UnknownGuard { .. } | xstate.MachineError.UnknownDelay { .. } | xstate.MachineError.InvalidChoice { .. } | xstate.MachineError.InvalidConfig { .. } | xstate.MachineError.BadJson { .. } | xstate.MachineError.InfiniteTransition { .. } | xstate.MachineError.UnknownMachine { .. } | xstate.MachineError.UnknownActor { .. } => Option.None<xstate.Machine>,
+    }
+}
+
+pub fn bench_xstate_initial_step(mut b: std.perf.Bencher) -> u64 {
+    let m: xstate.Machine = match xstate_bench_player() {
+        .Some(v) => v,
+        .None => return 0u64,
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let out = m.initial(.Null)
+        let next = m.step(move out.state, xstate.Event.new("play"))
+        acc = acc.wrapping_add(if next.handled { 1u64 } else { 0u64 })
+    }
+    acc
+}
+
+pub fn bench_xstate_json_compile(mut b: std.perf.Bencher) -> u64 {
+    let json: str = "{\"id\":\"bench-json\",\"initial\":\"a\",\"states\":{\"a\":{\"on\":{\"go\":{\"target\":\"b\"}}},\"b\":{\"on\":{\"back\":{\"target\":\"a\"}}}}}"
+    let acc: u64 = 0u64
+    while b.step() {
+        let compiled: Option<xstate.Machine> = try { Option.Some<xstate.Machine>(xstate.machineFromJSON(json)?) } catch {
+            xstate.MachineError.DuplicateId { .. } | xstate.MachineError.UnknownTarget { .. } | xstate.MachineError.MissingInitial { .. } | xstate.MachineError.MissingHistoryTarget { .. } | xstate.MachineError.UnknownGuard { .. } | xstate.MachineError.UnknownDelay { .. } | xstate.MachineError.InvalidChoice { .. } | xstate.MachineError.InvalidConfig { .. } | xstate.MachineError.BadJson { .. } | xstate.MachineError.InfiniteTransition { .. } | xstate.MachineError.UnknownMachine { .. } | xstate.MachineError.UnknownActor { .. } => Option.None<xstate.Machine>,
+        }
+        match compiled {
+            .Some(m) => {
+                acc = acc.wrapping_add(m.nodes.len())
+            },
+            .None => {},
+        }
+    }
+    acc
+}
+
+pub fn bench_xstate_actor_run(mut b: std.perf.Bencher) -> u64 {
+    let sys = xstate.ActorSystem.new()
+    let m: xstate.Machine = match xstate_bench_actor_machine() {
+        .Some(v) => v,
+        .None => return 0u64,
+    }
+    sys.register("bench-actor", move m)
+    let spawned: Option<u64> = try { Option.Some<u64>(sys.spawn("bench-actor", .Null)?) } catch {
+        xstate.MachineError.DuplicateId { .. } | xstate.MachineError.UnknownTarget { .. } | xstate.MachineError.MissingInitial { .. } | xstate.MachineError.MissingHistoryTarget { .. } | xstate.MachineError.UnknownGuard { .. } | xstate.MachineError.UnknownDelay { .. } | xstate.MachineError.InvalidChoice { .. } | xstate.MachineError.InvalidConfig { .. } | xstate.MachineError.BadJson { .. } | xstate.MachineError.InfiniteTransition { .. } | xstate.MachineError.UnknownMachine { .. } | xstate.MachineError.UnknownActor { .. } => Option.None<u64>,
+    }
+    let root: u64 = match spawned {
+        .Some(v) => v,
+        .None => return 0u64,
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let ev: str = if acc % 2u64 == 0u64 { "play" } else { "stop" }
+        sys.send(root, xstate.Event.new(ev))
+        let _ = sys.run()
+        acc = acc.wrapping_add(if sys.matches(root, "playing") { 1u64 } else { 0u64 })
+    }
+    acc
+}
+
+pub fn bench_xstate_mermaid(mut b: std.perf.Bencher) -> u64 {
+    let m: xstate.Machine = match xstate_bench_player() {
+        .Some(v) => v,
+        .None => return 0u64,
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let text: str = m.to_mermaid()
+        acc = acc.wrapping_add(text.len())
+    }
+    acc
+}

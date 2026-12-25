@@ -88,9 +88,9 @@ pub fn Engine.load_any(mut engine: Engine, path: str) -> Result<Option<StreamDat
 }
 
 /// Persists metadata and caches the stream data.
-pub fn Engine.commit(mut engine: Engine, data: StreamData) -> Result<(), StreamError> needs { std.sys.Fs } {
+pub fn Engine.commit(mut engine: Engine, move data: StreamData) -> Result<(), StreamError> needs { std.sys.Fs } {
     Store.save_meta(engine.store, data.meta.clone())?
-    Store.cache(mut engine.store, data)
+    Store.cache(mut engine.store, move data)
     .Ok(())
 }
 
@@ -128,10 +128,42 @@ pub fn Engine.create(mut engine: Engine, path: str, opts: CreateOptions, now_ms:
             let closed_match: bool = opts.closed == data.meta.closed
             let fork_match: bool = match opts.fork_from {
                 .Some(src) => match data.meta.fork_from {
-                    .Some(existing_src) => existing_src == src && opts.fork_offset == data.meta.fork_offset && (opts.fork_sub_offset ?? 0u64) == data.meta.fork_sub_offset,
+                    .Some(existing_src) => existing_src == src,
                     .None => false,
                 },
                 .None => data.meta.fork_from is .None,
+            }
+            if fork_match && opts.fork_from is .Some(src) {
+                let source_opt: Option<StreamData> = Store.load(mut engine.store, src)?
+                match source_opt {
+                    .Some(source) => {
+                        let req_anchor: Option<str> = match opts.fork_offset {
+                            .Some(off) => .Some(off.clone()),
+                            .None => .Some(source.meta.tail.clone()),
+                        }
+                        let req_sub: u64 = opts.fork_sub_offset ?? 0u64
+                        let req_ttl: Option<u64> = match opts.ttl_seconds {
+                            .Some(t) => .Some(t),
+                            .None => match opts.expires_at_ms {
+                                .Some(_) => .None,
+                                .None => source.meta.ttl_seconds,
+                            },
+                        }
+                        let req_exp: Option<u64> = match opts.expires_at_ms {
+                            .Some(e) => .Some(e),
+                            .None => match opts.ttl_seconds {
+                                .Some(_) => .None,
+                                .None => source.meta.expires_at_ms,
+                            },
+                        }
+                        ttl_match = req_ttl == data.meta.ttl_seconds
+                        exp_match = req_exp == data.meta.expires_at_ms
+                        fork_match = req_anchor == data.meta.fork_offset && req_sub == data.meta.fork_sub_offset
+                    },
+                    .None => {
+                        fork_match = false
+                    },
+                }
             }
             if ct_match && ttl_match && exp_match && closed_match && fork_match {
                 .Ok(CreateOutcome { status: 200u16, created: false, meta: data.meta })
@@ -343,8 +375,8 @@ fn Engine.create_fork(mut engine: Engine, path: str, source_path: str, opts: Cre
     Store.write_stream(engine.store, data.clone())?
     Store.cache(mut engine.store, data.clone())
     let updated_source: StreamData = source
-    updated_source.meta.refcount = updated_source.meta.refcount + 1u64
-    Engine.commit(mut engine, updated_source)?
+    updated_source.meta.refcount = std.u64.saturating_add(updated_source.meta.refcount, 1u64)
+    Engine.commit(mut engine, move updated_source)?
     .Ok(CreateOutcome { status: 201u16, created: true, meta: data.meta })
 }
 
@@ -511,6 +543,13 @@ pub fn Engine.append(mut engine: Engine, path: str, body: Vec<u8>, opts: AppendO
         match mode {
             .Json => {
                 let messages: Vec<Vec<u8>> = flatten_append_body(body)?
+                let end_pos_opt: Option<u64> = try { Option.Some<u64>(mut_tail_pos.checked_add(messages.len())?) } catch {
+                    std.Overflow { .. } => Option.None<u64>,
+                }
+                match end_pos_opt {
+                    .Some(_) => {},
+                    .None => return .Err(err_bad_request("offset_overflow", "append would overflow the offset space")),
+                }
                 for msg in move messages {
                     let off: str = format_offset(mut_tail_pos)
                     let end: str = format_offset(mut_tail_pos + 1u64)
@@ -570,12 +609,12 @@ pub fn Engine.append(mut engine: Engine, path: str, body: Vec<u8>, opts: AppendO
         }
         mut_new_meta.producers = mut_producers
     }
+    Store.append_logs(engine.store, path.clone(), new_records.clone())?
     for rec in move new_records {
-        Store.append_log(engine.store, path.clone(), rec.clone())?
         mut_data.records.push(rec)
     }
     mut_data.meta = mut_new_meta
-    Engine.commit(mut engine, mut_data)?
+    Engine.commit(mut engine, move mut_data)?
     let status: u16 = if producer_present && body.len() > 0u64 { 200u16 } else { 204u16 }
     .Ok(AppendOutcome {
         status,
@@ -610,7 +649,7 @@ pub fn Engine.delete(mut engine: Engine, path: str, now_ms: u64) -> Result<(), S
         mut_meta.last_activity_ms = now_ms
         Store.save_meta(engine.store, mut_meta)?
         let mut_data: StreamData = StreamData { meta: mut_meta, records: data.records }
-        Store.cache(mut engine.store, mut_data)
+        Store.cache(mut engine.store, move mut_data)
         return .Ok(())
     }
     let fork_from: Option<str> = data.meta.fork_from
@@ -643,7 +682,7 @@ pub fn Engine.release_source(mut engine: Engine, source_path: str) -> Result<(),
             } else {
                 Store.save_meta(engine.store, mut_meta)?
                 let mut_data: StreamData = StreamData { meta: mut_meta, records: data.records }
-                Store.cache(mut engine.store, mut_data)
+                Store.cache(mut engine.store, move mut_data)
             }
             .Ok(())
         },
@@ -660,9 +699,9 @@ pub fn generate_cursor(now_ms: u64, client_cursor: Option<str>) -> str {
             .Some(client) => {
                 if client >= current {
                     let jitter: u64 = 1u64 + (now_ms % 3600u64)
-                    let mut_next: u64 = current + 1u64 + jitter
+                    let mut_next: u64 = std.u64.saturating_add(std.u64.saturating_add(current, 1u64), jitter)
                     if mut_next <= client {
-                        mut_next = client + 1u64
+                        mut_next = std.u64.saturating_add(client, 1u64)
                     }
                     format_offset(mut_next)
                 } else {
@@ -750,7 +789,7 @@ pub fn Engine.read(mut engine: Engine, path: str, opts: ReadOptions, now_ms: u64
                     }
                     messages.push(rec.data.clone())
                 }
-                mut_next_pos = mut_start + messages.len()
+                mut_next_pos = std.u64.saturating_add(mut_start, messages.len())
                 mut_up_to_date = mut_next_pos >= tail_pos
                 mut_body = encode_json_array(messages)
             },
@@ -769,7 +808,11 @@ pub fn Engine.read(mut engine: Engine, path: str, opts: ReadOptions, now_ms: u64
                         continue
                     }
                     let from: u64 = if rec_start < mut_start { mut_start - rec_start } else { 0u64 }
-                    let avail: u64 = rec.data.len() - from
+                    let data_len: u64 = rec.data.len()
+                    if from >= data_len {
+                        continue
+                    }
+                    let avail: u64 = data_len - from
                     if mut_body.len() > 0u64 && avail > mut_remaining {
                         break
                     }
@@ -785,7 +828,7 @@ pub fn Engine.read(mut engine: Engine, path: str, opts: ReadOptions, now_ms: u64
                         break
                     }
                 }
-                mut_next_pos = mut_start + mut_body.len()
+                mut_next_pos = std.u64.saturating_add(mut_start, mut_body.len())
                 mut_up_to_date = mut_next_pos >= tail_pos
             },
         }
@@ -809,10 +852,13 @@ pub fn Engine.read(mut engine: Engine, path: str, opts: ReadOptions, now_ms: u64
         },
         .None => {},
     }
-    let mut_meta: StreamMeta = mut_data.meta.clone()
-    mut_meta.last_activity_ms = now_ms
-    mut_data.meta = mut_meta
-    Engine.commit(mut engine, mut_data)?
+    let touches_ttl: bool = meta.ttl_seconds is .Some(_) || meta.expires_at_ms is .Some(_)
+    if touches_ttl {
+        let mut_meta: StreamMeta = mut_data.meta.clone()
+        mut_meta.last_activity_ms = now_ms
+        mut_data.meta = mut_meta
+        Engine.commit(mut engine, move mut_data)?
+    }
     if mut_not_modified {
         return .Ok(ReadOutcome {
             status: 304u16,
@@ -887,10 +933,9 @@ fn sse_control_frame(next_offset: str, cursor: Option<str>, up_to_date: bool, cl
 pub fn Engine.sse_body(mut engine: Engine, path: str, offset: Option<str>, cursor: Option<str>, now_ms: u64) -> Result<(ReadOutcome, str, bool), StreamError> needs { std.sys.Fs } {
     let read_opts: ReadOptions = ReadOptions { offset: offset.clone(), live: .Sse, cursor: cursor.clone(), if_none_match: .None, timeout_ms: 0u64 }
     let outcome: ReadOutcome = Engine.read(mut engine, path.clone(), read_opts, now_ms)?
-    let meta: StreamMeta = Engine.head(mut engine, path, now_ms)?
-    let text_mode: bool = is_text_content_type(meta.content_type.clone())
+    let text_mode: bool = is_text_content_type(outcome.content_type.clone())
     let mut_sse: str = ""
-    if outcome.body.len() > 0u64 {
+    if read_has_data(outcome.clone()) {
         mut_sse.push(sse_data_frame(outcome.body.clone(), text_mode))
     }
     mut_sse.push(sse_control_frame(outcome.next_offset.clone(), outcome.cursor.clone(), outcome.up_to_date, outcome.closed))
@@ -928,7 +973,7 @@ pub fn Engine.sse_live_open(mut engine: Engine, path: str, offset: Option<str>, 
         },
     }
     let cur: Option<str> = .Some(generate_cursor(now_ms, cursor))
-    let deadline: u64 = now_ms + timeout_ms
+    let deadline: u64 = std.u64.saturating_add(now_ms, timeout_ms)
     .Ok(SseLive {
         path: path.clone(),
         offset: format_offset(start),
@@ -955,7 +1000,7 @@ pub fn Engine.sse_live_step(mut engine: Engine, mut live: SseLive, now_ms: u64) 
     let text_mode: bool = !live.base64
     let frames: str = ""
     let mut_done: bool = false
-    if outcome.body.len() > 0u64 {
+    if read_has_data(outcome.clone()) {
         frames.push(sse_data_frame(outcome.body.clone(), text_mode))
         frames.push(sse_control_frame(outcome.next_offset.clone(), outcome.cursor.clone(), outcome.up_to_date, outcome.closed))
         live.started = true

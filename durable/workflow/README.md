@@ -101,7 +101,7 @@ A complete runnable demo is in
 
 ## Verification
 
-`blood test durable.workflow` runs 19 tests:
+`blood test durable.workflow` runs 20 tests:
 
 - **Workflow tests (14)**: run and complete, retry replay without re-calling
   steps, sleep park/resume, `wait_for` signal wake and payload resume, state
@@ -120,6 +120,8 @@ A complete runnable demo is in
     `failed_not_terminal`, `signal_not_consumed`, `cancel_not_terminal`);
   - property tests: definition defaults/overrides, registry register/lookup
     round-trip, history steps match recorded non-reserved effects.
+- **Regression tests (1)**: workflow consumes only the signals its handler
+  actually used, preserving unconsumed signals across park and retry.
 
 ## Benchmarks
 
@@ -129,12 +131,12 @@ ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `bench_registry_lookup` | 41.38 | 43.58 | 2.1 MiB |
-| `bench_join_workflows` | 334.70 | 344.20 | 2.7 MiB |
-| `bench_workflow_history` | 521.80 | 530.50 | 2.6 MiB |
-| `bench_workflow_saga_rollback` | 2817.10 | 3231.30 | 24.0 MiB |
-| `bench_workflow_run` | 3373.60 | 3407.40 | 6.7 MiB |
-| `bench_workflow_replay` | 4359.70 | 4418.50 | 5.6 MiB |
+| `bench_registry_lookup` | 44.04 | 45.14 | 2.0 MiB |
+| `bench_join_workflows` | 338.24 | 347.11 | 2.8 MiB |
+| `bench_workflow_history` | 529.16 | 540.20 | 2.6 MiB |
+| `bench_workflow_saga_rollback` | 2579.67 | 2978.17 | 29.0 MiB |
+| `bench_workflow_run` | 2993.25 | 3348.78 | 8.9 MiB |
+| `bench_workflow_replay` | 3894.45 | 3990.07 | 5.7 MiB |
 
 Run/replay/saga benchmarks reset the in-memory engine every 4096 iterations
 so peak RSS reflects steady-state work.

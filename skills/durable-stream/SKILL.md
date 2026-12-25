@@ -20,7 +20,7 @@ the package reference at [`durable/stream/README.md`](../../durable/stream/READM
 - Append-only event logs, replayable journals, or session capture streams.
 - Catch-up, long-poll, or SSE reads.
 - An HTTP server or client for the Durable Streams protocol.
-- Pull-wake workers or HMAC-signed webhook fan-out.
+- Pull-wake workers or Ed25519-signed webhook fan-out.
 - Producers with idempotent dedupe, epoch fencing, and sequence gaps.
 
 **Do NOT use when:**
@@ -133,11 +133,11 @@ Subscription configs are JSON:
 - Pull-wake:
   `{"type":"pull-wake","pattern":"events/*","wake_stream":"wake/pool","lease_ttl_ms":5000}`
 - Webhook:
-  `{"type":"webhook","pattern":"events/*","webhook":{"url":"http://hook.local/hook"},"lease_ttl_ms":5000}`
+  `{"type":"webhook","pattern":"events/*","webhook":{"url":"https://hooks.example.com/hook"},"lease_ttl_ms":5000}`
 
 Claim returns `wake_id`, `generation`, and `token`. Ack with the token and
 stream offsets; stale tokens/generations are fenced. Webhook callbacks are
-HMAC-signed and auto-ack on `{"done":true}`.
+Ed25519-signed and auto-ack on `{"done":true}`.
 
 ### 6. Test
 

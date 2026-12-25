@@ -134,7 +134,7 @@ Create a `webhook` subscription for matching streams. Appends trigger signed
 callbacks with retry and auto-ack.
 
 ```blood
-let cfg: str = "{\"type\":\"webhook\",\"pattern\":\"events/*\",\"webhook\":{\"url\":\"http://hook.local/hook\"},\"lease_ttl_ms\":5000}"
+let cfg: str = "{\"type\":\"webhook\",\"pattern\":\"events/*\",\"webhook\":{\"url\":\"https://hooks.example.com/hook\"},\"lease_ttl_ms\":5000}"
 let (status, body) = durable.stream.Client.put_subscription(c, "wh-1".clone(), cfg)?
 ```
 
@@ -162,8 +162,9 @@ let reports: Vec<durable.execution.RunReport> = durable.execution.recover(
     mut e, now_ms, opts, policy, handler)?
 ```
 
-`recover` expires overdue leases, resolves unknown runs, and drains due wakes.
-`tick` drives only due wakes. A recovered run replays recorded effects from
+`recover` re-drives runs left `Running` and drains due wakes. `tick` drives
+only due wakes. Expired leases are reclaimed by `claim_checked`/`expire_lease`;
+unknown runs require `reconcile`. A recovered run replays recorded effects from
 the journal instead of re-calling them; changed input for a recorded step is
 rejected as replay divergence. See
 [Durable execution guide](durable-execution.md).

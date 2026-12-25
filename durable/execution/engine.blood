@@ -76,6 +76,23 @@ fn phase_of(state: EffectState) -> RunPhase {
     }
 }
 
+fn run_from_journal(j: JournalRow) -> RunRow {
+    let parked: bool = j.park_until is .Some(_) && !j.state.is_terminal() && !(j.state is .Unknown | .ReconcilePending)
+    let phase: RunPhase = if parked { .Parked } else { phase_of(j.state) }
+    let until: Option<u64> = if parked { j.park_until } else { .None }
+    RunRow { key: j.key.clone(), phase, generation: j.generation, until_ms: until, attempt: j.attempts }
+}
+
+fn clear_park_fields(move row: JournalRow) -> JournalRow {
+    row.park_until = .None
+    row.park_generation = 0u64
+    row
+}
+
+fn persist_park_fields(e: Engine) -> bool {
+    e.root is .Some(_)
+}
+
 fn now_i64(now_ms: u64) -> i64 {
     if now_ms > 9223372036854775807u64 {
         9223372036854775807i64
@@ -93,7 +110,15 @@ fn saturating_add_i64(a: i64, b: i64) -> i64 {
 }
 
 /// Persists the engine snapshot (runs, parks, signals, digests).
+@inline(always)
 pub fn Engine.save(e: Engine) -> Result<(), EngineError> needs { std.sys.Fs } {
+    if e.root is .None {
+        return .Ok(())
+    }
+    Engine.save_slow(e)
+}
+
+fn Engine.save_slow(e: Engine) -> Result<(), EngineError> needs { std.sys.Fs } {
     let root: str = match e.root {
         .Some(r) => r,
         .None => return .Ok(()),
@@ -139,10 +164,15 @@ pub fn Engine.save(e: Engine) -> Result<(), EngineError> needs { std.sys.Fs } {
 
 /// Loads a file-backed engine: journal first, then the engine snapshot. When
 /// the snapshot is absent, runs and parks are rebuilt from journal rows.
+@inline(always)
 pub fn Engine.load(mut e: Engine) -> Result<(), EngineError> needs { std.sys.Fs } {
     if e.loaded {
         return .Ok(())
     }
+    Engine.load_slow(mut e)
+}
+
+fn Engine.load_slow(mut e: Engine) -> Result<(), EngineError> needs { std.sys.Fs } {
     Journal.load(mut e.journal)?
     let root: str = match e.root {
         .Some(r) => r,
@@ -156,75 +186,84 @@ pub fn Engine.load(mut e: Engine) -> Result<(), EngineError> needs { std.sys.Fs 
         std.sys.IoError { .. } => return .Err(err_storage("failed to stat engine snapshot")),
     }
     if exists {
-        let text: str = try { std.sys.Fs.read_text(path.clone())? } catch {
+        let text_opt: Option<str> = try { Option.Some<str>(std.sys.Fs.read_text(path.clone())?) } catch {
             std.sys.IoError { .. } => return .Err(err_storage("failed to read engine snapshot")),
-            std.Malformed { .. } => return .Err(err_storage("corrupt engine snapshot")),
+            std.Malformed { .. } => Option.None<str>,
         }
-        let snap: EngineSnapshot = try { std.json.decode<EngineSnapshot>(text)? } catch {
-            std.json.Bad { .. } => return .Err(err_storage("corrupt engine snapshot")),
-        }
-        for i in 0..snap.runs.len() {
-            let row: RunRow = snap.runs[i].clone()
-            e.runs.insert(row.key.clone(), row)
-        }
-        for i in 0..snap.parks.len() {
-            let row: ParkedRow = snap.parks[i].clone()
-            e.parks.insert(row.key.clone(), row)
-        }
-        for i in 0..snap.signals.len() {
-            let sig: SignalRow = snap.signals[i].clone()
-            e.signals.push_entry(sig.key.clone(), sig)
-        }
-        for i in 0..snap.signal_ids.len() {
-            e.signal_ids.insert(snap.signal_ids[i].clone(), true)
-        }
-        for i in 0..snap.signal_next.len() {
-            let entry: DigestEntry = snap.signal_next[i].clone()
-            let n: u64 = try { std.num.parse_u64(entry.digest.clone())? } catch {
-                std.Overflow { .. } => 1u64,
-                std.Malformed { .. } => 1u64,
-            }
-            e.signal_next.insert(entry.key.clone(), n)
-        }
-        for i in 0..snap.digests.len() {
-            let entry: DigestEntry = snap.digests[i].clone()
-            e.digests.insert(entry.key.clone(), entry.digest.clone())
-        }
-    } else {
-        let rows: Vec<JournalRow> = Journal.rows_snapshot(e.journal)
-        for i in 0..rows.len() {
-            let jr: JournalRow = rows[i].clone()
-            let phase: RunPhase = phase_of(jr.state)
-            let until: Option<u64> = if phase is .Parked { jr.park_until } else { .None }
-            e.runs.insert(jr.key.clone(), RunRow {
-                key: jr.key.clone(),
-                phase,
-                generation: jr.generation,
-                until_ms: until,
-                attempt: jr.attempts,
-            })
-            if phase is .Parked {
-                match jr.park_until {
-                    .Some(u) => {
-                        e.parks.insert(jr.key.clone(), ParkedRow {
-                            key: jr.key.clone(),
-                            until_ms: u,
-                            park_generation: jr.park_generation,
-                        })
+        match text_opt {
+            .Some(text) => {
+                let snap_opt: Option<EngineSnapshot> = try { Option.Some<EngineSnapshot>(std.json.decode<EngineSnapshot>(text)?) } catch {
+                    std.json.Bad { .. } => Option.None<EngineSnapshot>,
+                }
+                match snap_opt {
+                    .Some(snap) => {
+                        for i in 0..snap.runs.len() {
+                            let row: RunRow = snap.runs[i].clone()
+                            e.runs.insert(row.key.clone(), row)
+                        }
+                        for i in 0..snap.parks.len() {
+                            let row: ParkedRow = snap.parks[i].clone()
+                            e.parks.insert(row.key.clone(), row)
+                        }
+                        for i in 0..snap.signals.len() {
+                            let sig: SignalRow = snap.signals[i].clone()
+                            e.signals.push_entry(sig.key.clone(), sig)
+                        }
+                        for i in 0..snap.signal_ids.len() {
+                            e.signal_ids.insert(snap.signal_ids[i].clone(), true)
+                        }
+                        for i in 0..snap.signal_next.len() {
+                            let entry: DigestEntry = snap.signal_next[i].clone()
+                            let n: u64 = try { std.num.parse_u64(entry.digest.clone())? } catch {
+                                std.Overflow { .. } => 1u64,
+                                std.Malformed { .. } => 1u64,
+                            }
+                            e.signal_next.insert(entry.key.clone(), n)
+                        }
+                        for i in 0..snap.digests.len() {
+                            let entry: DigestEntry = snap.digests[i].clone()
+                            e.digests.insert(entry.key.clone(), entry.digest.clone())
+                        }
                     },
                     .None => {},
                 }
+            },
+            .None => {},
+        }
+    }
+    let rows: Vec<JournalRow> = Journal.rows_snapshot(e.journal)
+    for i in 0..rows.len() {
+        let jr: JournalRow = rows[i].clone()
+        let run: RunRow = run_from_journal(jr.clone())
+        e.runs.insert(jr.key.clone(), run)
+        if jr.park_until is .Some(_) && !jr.state.is_terminal() && !(jr.state is .Unknown | .ReconcilePending) {
+            match jr.park_until {
+                .Some(u) => {
+                    e.parks.insert(jr.key.clone(), ParkedRow {
+                        key: jr.key.clone(),
+                        until_ms: u,
+                        park_generation: jr.park_generation,
+                    })
+                },
+                .None => {},
             }
+        } else {
+            let _ = e.parks.remove(jr.key.clone())
+        }
+        if jr.state.is_terminal() {
+            let _ = e.signals.remove(jr.key.clone())
         }
     }
     e.loaded = true
     .Ok(())
 }
 
+@inline
 pub fn Engine.get_run(e: Engine, key: str) -> Option<RunRow> {
     e.runs.lookup_str(key)
 }
 
+@inline
 pub fn Engine.get_park(e: Engine, key: str) -> Option<ParkedRow> {
     e.parks.lookup_str(key)
 }
@@ -235,7 +274,18 @@ fn put_run_raw(mut e: Engine, row: RunRow) -> Result<(), EngineError> needs { st
 }
 
 fn clear_park_raw(mut e: Engine, key: str) -> Result<(), EngineError> needs { std.sys.Fs } {
-    let _ = e.parks.remove(key)
+    let _ = e.parks.remove(key.clone())
+    if persist_park_fields(e) {
+        match Journal.get_row(e.journal, key.clone()) {
+            .Some(j) => {
+                if j.park_until is .Some(_) || j.park_generation != 0u64 {
+                    let cleared: JournalRow = clear_park_fields(j)
+                    Journal.put_row(mut e.journal, cleared, 0u64)?
+                }
+            },
+            .None => {},
+        }
+    }
     Engine.save(e)
 }
 
@@ -246,6 +296,7 @@ fn clear_signals_raw(mut e: Engine, key: str) -> Result<(), EngineError> needs {
 
 /// Projects a journal row onto the run row. Active transitions clear parks;
 /// terminal rows also clear pending signals.
+@inline(always)
 fn project_row(mut e: Engine, row: JournalRow, now_ms: u64) -> Result<(), EngineError> needs { std.sys.Fs } {
     let phase: RunPhase = phase_of(row.state)
     let existing: Option<RunRow> = e.runs.lookup_str(row.key.clone())
@@ -265,15 +316,26 @@ fn project_row(mut e: Engine, row: JournalRow, now_ms: u64) -> Result<(), Engine
     run.until_ms = .None
     e.runs.insert(run.key.clone(), run)
     let _ = e.parks.remove(row.key.clone())
+    if persist_park_fields(e) && (row.park_until is .Some(_) || row.park_generation != 0u64) {
+        match Journal.get_row(e.journal, row.key.clone()) {
+            .Some(j) => {
+                if j.park_until is .Some(_) || j.park_generation != 0u64 {
+                    let cleared: JournalRow = clear_park_fields(j)
+                    Journal.put_row(mut e.journal, cleared, now_ms)?
+                }
+            },
+            .None => {},
+        }
+    }
     if row.state.is_terminal() {
         let _ = e.signals.remove(row.key.clone())
     }
-    let _ = now_ms
     Engine.save(e)
 }
 
 /// Projects a retry counter: a live park survives, only the fence and the
 /// attempt count move. A dead-letter is terminal and clears the park.
+@inline(always)
 fn project_attempt(mut e: Engine, row: JournalRow, now_ms: u64) -> Result<(), EngineError> needs { std.sys.Fs } {
     if row.state.is_terminal() {
         return project_row(mut e, row, now_ms)
@@ -304,38 +366,47 @@ fn status_of(row: RunRow) -> RunStatus {
     RunStatus { key: row.key.clone(), phase: row.phase, generation: row.generation, until_ms: row.until_ms }
 }
 
+@inline(always)
 fn status_with_journal(e: Engine, key: str, j: JournalRow) -> RunStatus {
-    let status: RunStatus = match e.runs.lookup_str(key.clone()) {
+    let mut_status: RunStatus = match e.runs.lookup_str(key.clone()) {
         .Some(row) => status_of(row),
-        .None => RunStatus {
-            key: key.clone(),
-            phase: phase_of(j.state),
-            generation: j.generation,
-            until_ms: .None,
+        .None => {
+            let run: RunRow = run_from_journal(j.clone())
+            RunStatus { key: key.clone(), phase: run.phase, generation: run.generation, until_ms: run.until_ms }
         },
     }
-    if j.generation > status.generation {
-        status.phase = phase_of(j.state)
-        status.until_ms = .None
-    }
+    let parked: bool = (j.park_until is .Some(_) && !j.state.is_terminal() && !(j.state is .Unknown | .ReconcilePending)) || (e.root is .None && mut_status.phase is .Parked)
     match j.state {
         .Settled | .Failed | .Cancelled | .Unknown | .ReconcilePending => {
-            status.phase = phase_of(j.state)
-            status.until_ms = .None
+            mut_status.phase = phase_of(j.state)
+            mut_status.until_ms = .None
         },
-        .Parked => status.phase = .Parked,
+        .Parked => {
+            mut_status.phase = .Parked
+            match j.park_until {
+                .Some(u) => mut_status.until_ms = .Some(u),
+                .None => {},
+            }
+        },
         .Prepared | .InFlight | .Accepted => {
-            if status.phase != .Parked {
-                status.phase = .Running
-                status.until_ms = .None
+            if parked {
+                mut_status.phase = .Parked
+                match j.park_until {
+                    .Some(u) => mut_status.until_ms = .Some(u),
+                    .None => {},
+                }
+            } else {
+                mut_status.phase = .Running
+                mut_status.until_ms = .None
             }
         },
     }
-    status.generation = j.generation
-    status
+    mut_status.generation = j.generation
+    mut_status
 }
 
 /// Reads status; `NotFound` when absent.
+@inline
 pub fn Engine.query(e: Engine, key: str) -> Result<RunStatus, EngineError> {
     match Journal.get_row(e.journal, key.clone()) {
         .Some(j) => .Ok(status_with_journal(e, key, j)),
@@ -371,10 +442,33 @@ fn require_live(e: Engine, key: str) -> Result<RunRow, EngineError> {
     .Ok(row)
 }
 
+fn ensure_run_from_journal(mut e: Engine, j: JournalRow) -> Result<(), EngineError> needs { std.sys.Fs } {
+    if e.runs.lookup_str(j.key.clone()) is .None {
+        let run: RunRow = run_from_journal(j.clone())
+        e.runs.insert(j.key.clone(), run)
+        if j.park_until is .Some(_) && !j.state.is_terminal() && !(j.state is .Unknown | .ReconcilePending) {
+            match j.park_until {
+                .Some(u) => {
+                    e.parks.insert(j.key.clone(), ParkedRow {
+                        key: j.key.clone(),
+                        until_ms: u,
+                        park_generation: j.park_generation,
+                    })
+                },
+                .None => {},
+            }
+        }
+        Engine.save(e)?
+    }
+    .Ok(())
+}
+
 /// Begin or re-attach a run with explicit journal options.
+@inline
 pub fn Engine.start_with(mut e: Engine, key: str, now_ms: u64, opts: StartOptions) -> Result<StartOutcome, EngineError> needs { std.sys.Fs } {
     Engine.load(mut e)?
     let existing_j: Option<JournalRow> = Journal.get_row(e.journal, key.clone())
+    let mut_reuse: Option<JournalRow> = .None
     match existing_j {
         .Some(j) => {
             let lease_live: bool = match j.lease_deadline {
@@ -386,18 +480,10 @@ pub fn Engine.start_with(mut e: Engine, key: str, now_ms: u64, opts: StartOption
             let plan: DispatchPlan = plan_attempt(.Some(view), cap)
             let completes: bool = j.state is .Prepared && plan is .DispatchNew
             if !completes {
-                if e.runs.lookup_str(key.clone()) is .None {
-                    let run: RunRow = RunRow {
-                        key: key.clone(),
-                        phase: phase_of(j.state),
-                        generation: j.generation,
-                        until_ms: .None,
-                        attempt: j.attempts,
-                    }
-                    put_run_raw(mut e, run)?
-                }
+                ensure_run_from_journal(mut e, j.clone())?
                 return .Ok(.Already { status: status_with_journal(e, key, j) })
             }
+            mut_reuse = .Some(j)
         },
         .None => {
             match e.runs.lookup_str(key.clone()) {
@@ -410,10 +496,25 @@ pub fn Engine.start_with(mut e: Engine, key: str, now_ms: u64, opts: StartOption
             }
         },
     }
-    let j: JournalRow = JournalRow.new(key.clone(), opts.max_attempts, opts.owner.clone(), now_ms)
-    j.owner = .None
-    j.lease_deadline = .None
-    j.generation = 0u64
+    let j: JournalRow = match mut_reuse {
+        .Some(existing) => {
+            let reused: JournalRow = existing
+            reused.max_attempts = opts.max_attempts
+            reused.owner = .None
+            reused.lease_deadline = .None
+            reused.park_until = .None
+            reused.park_generation = 0u64
+            reused.updated_at_ms = now_ms
+            reused
+        },
+        .None => {
+            let fresh: JournalRow = JournalRow.new(key.clone(), opts.max_attempts, opts.owner.clone(), now_ms)
+            fresh.owner = .None
+            fresh.lease_deadline = .None
+            fresh.generation = 0u64
+            fresh
+        },
+    }
     Journal.put_row(mut e.journal, j.clone(), now_ms)?
     let now: i64 = now_i64(now_ms)
     let lease_i64: i64 = if opts.lease_ms > 9223372036854775807u64 { 9223372036854775807i64 } else { opts.lease_ms.to_i64() }
@@ -421,16 +522,7 @@ pub fn Engine.start_with(mut e: Engine, key: str, now_ms: u64, opts: StartOption
     let claim_check: Result<(), ClaimRejection> = check_claim(j.state, j.owner, j.lease_deadline, opts.owner.clone(), now, j.generation, j.generation)
     match claim_check {
         .Err(_) => {
-            if j.state is .Prepared && e.runs.lookup_str(key.clone()) is .None {
-                let run: RunRow = RunRow {
-                    key: key.clone(),
-                    phase: phase_of(j.state),
-                    generation: j.generation,
-                    until_ms: .None,
-                    attempt: j.attempts,
-                }
-                put_run_raw(mut e, run)?
-            }
+            ensure_run_from_journal(mut e, j.clone())?
             return .Ok(.Already { status: status_with_journal(e, key, j) })
         },
         .Ok(_) => {},
@@ -438,7 +530,9 @@ pub fn Engine.start_with(mut e: Engine, key: str, now_ms: u64, opts: StartOption
     let claimed: JournalRow = j.clone()
     claimed.owner = .Some(opts.owner.clone())
     claimed.lease_deadline = .Some(lease_deadline)
-    claimed.generation = j.generation + 1u64
+    claimed.generation = std.u64.saturating_add(j.generation, 1u64)
+    claimed.park_until = .None
+    claimed.park_generation = 0u64
     claimed.updated_at_ms = now_ms
     Journal.put_row(mut e.journal, claimed.clone(), now_ms)?
     let inflight: JournalRow = claimed.clone()
@@ -464,6 +558,7 @@ pub fn Engine.start(mut e: Engine, key: str, now_ms: u64) -> Result<StartOutcome
 }
 
 /// Park until `until_ms`. The decision is `plan_park`.
+@inline
 pub fn Engine.park_until(mut e: Engine, key: str, until_ms: u64, max_wait_secs: u64, now_ms: u64, ceiling_secs: Option<u64>) -> Result<ParkOutcome, EngineError> needs { std.sys.Fs } {
     Engine.load(mut e)?
     let row: RunRow = require_live(e, key.clone())?
@@ -473,7 +568,7 @@ pub fn Engine.park_until(mut e: Engine, key: str, until_ms: u64, max_wait_secs: 
         .ResumeNow { overdue_ms } => {
             row.phase = .Running
             row.until_ms = .None
-            put_run_raw(mut e, row)?
+            e.runs.insert(key.clone(), row)
             clear_park_raw(mut e, key)?
             .Ok(.ResumeNow { overdue_ms })
         },
@@ -484,10 +579,22 @@ pub fn Engine.park_until(mut e: Engine, key: str, until_ms: u64, max_wait_secs: 
                     if p.until_ms == until_ms {
                         p.park_generation
                     } else {
-                        p.park_generation + 1u64
+                        std.u64.saturating_add(p.park_generation, 1u64)
                     }
                 },
                 .None => 1u64,
+            }
+            if persist_park_fields(e) {
+                match Journal.get_row(e.journal, key.clone()) {
+                    .Some(j) => {
+                        let mut_j: JournalRow = j.clone()
+                        mut_j.park_until = .Some(until_ms)
+                        mut_j.park_generation = park_generation
+                        mut_j.updated_at_ms = now_ms
+                        Journal.put_row(mut e.journal, mut_j, now_ms)?
+                    },
+                    .None => {},
+                }
             }
             row.phase = .Parked
             row.until_ms = .Some(until_ms)
@@ -500,6 +607,7 @@ pub fn Engine.park_until(mut e: Engine, key: str, until_ms: u64, max_wait_secs: 
 }
 
 /// Wake one parked run now, reporting the park generation.
+@inline
 pub fn Engine.wake_checked(mut e: Engine, key: str, now_ms: u64) -> Result<WakeOutcome, EngineError> needs { std.sys.Fs } {
     Engine.load(mut e)?
     let row: RunRow = require_live(e, key.clone())?
@@ -520,6 +628,18 @@ pub fn Engine.wake_checked(mut e: Engine, key: str, now_ms: u64) -> Result<WakeO
     row.until_ms = .None
     e.runs.insert(key.clone(), row)
     let _ = e.parks.remove(key.clone())
+    if persist_park_fields(e) {
+        match Journal.get_row(e.journal, key.clone()) {
+            .Some(j) => {
+                if j.park_until is .Some(_) || j.park_generation != 0u64 {
+                    let mut_j: JournalRow = clear_park_fields(j)
+                    mut_j.updated_at_ms = now_ms
+                    Journal.put_row(mut e.journal, mut_j, now_ms)?
+                }
+            },
+            .None => {},
+        }
+    }
     Engine.save(e)?
     .Ok(.Woken { overdue_ms, park_generation: park_gen })
 }
@@ -556,7 +676,7 @@ pub fn Engine.cancel(mut e: Engine, key: str, now_ms: u64) -> Result<(), EngineE
                 .Err(_) => return .Err(err_journal("refused cancel")),
                 .Ok(_) => {},
             }
-            let settled: JournalRow = j.clone()
+            let settled: JournalRow = clear_park_fields(j.clone())
             settled.state = .Cancelled
             settled.updated_at_ms = now_ms
             Journal.put_row(mut e.journal, settled.clone(), now_ms)?
@@ -624,6 +744,7 @@ pub fn Engine.parked(e: Engine) -> Vec<ParkedRow> {
 
 /// Settle a journal row toward `to` with a generation fence, reporting the
 /// refusal typed.
+@inline
 pub fn Engine.settle_checked(mut e: Engine, key: str, generation: u64, to: EffectState) -> Result<SettleOutcome, EngineError> needs { std.sys.Fs } {
     Engine.load(mut e)?
     let row: JournalRow = match Journal.get_row(e.journal, key.clone()) {
@@ -633,11 +754,11 @@ pub fn Engine.settle_checked(mut e: Engine, key: str, generation: u64, to: Effec
     let check: Result<(), SettleRejection> = check_settle(.Some(row.state), row.generation, generation, to)
     match check {
         .Err(rejection) => {
-            project_row(mut e, row, 0u64)?
+            project_attempt(mut e, row, 0u64)?
             .Ok(.Rejected { rejection })
         },
         .Ok(_) => {
-            let next: JournalRow = row.clone()
+            let next: JournalRow = clear_park_fields(row.clone())
             next.state = to
             Journal.put_row(mut e.journal, next.clone(), 0u64)?
             project_row(mut e, next.clone(), 0u64)?
@@ -656,6 +777,7 @@ pub fn Engine.settle(mut e: Engine, key: str, generation: u64, to: EffectState) 
 
 /// Claim a journal row (bumps generation), then project the fence onto the
 /// run row. A claim is a dispatch, so it clears any park.
+@inline
 pub fn Engine.claim_checked(mut e: Engine, key: str, owner: str, lease_deadline: i64, now_ms: i64, expected_generation: u64) -> Result<ClaimOutcome, EngineError> needs { std.sys.Fs } {
     Engine.load(mut e)?
     let row: JournalRow = match Journal.get_row(e.journal, key.clone()) {
@@ -665,14 +787,14 @@ pub fn Engine.claim_checked(mut e: Engine, key: str, owner: str, lease_deadline:
     let check: Result<(), ClaimRejection> = check_claim(row.state, row.owner, row.lease_deadline, owner.clone(), now_ms, expected_generation, row.generation)
     match check {
         .Err(rejection) => {
-            project_row(mut e, row, 0u64)?
+            project_attempt(mut e, row, 0u64)?
             .Ok(.Rejected { rejection })
         },
         .Ok(_) => {
-            let next: JournalRow = row.clone()
+            let next: JournalRow = clear_park_fields(row.clone())
             next.owner = .Some(owner.clone())
             next.lease_deadline = .Some(lease_deadline)
-            next.generation = row.generation + 1u64
+            next.generation = std.u64.saturating_add(row.generation, 1u64)
             next.updated_at_ms = if now_ms < 0i64 { 0u64 } else { now_ms.to_u64() }
             Journal.put_row(mut e.journal, next.clone(), next.updated_at_ms)?
             project_row(mut e, next.clone(), next.updated_at_ms)?
@@ -691,6 +813,7 @@ pub fn Engine.claim(mut e: Engine, key: str, owner: str, lease_deadline: i64, no
 
 /// Count one provider attempt against the journal fence. Past
 /// `max_attempts` the row dead-letters to `Failed`.
+@inline
 pub fn Engine.attempt(mut e: Engine, key: str, generation: u64) -> Result<Option<JournalRow>, EngineError> needs { std.sys.Fs } {
     Engine.load(mut e)?
     let row: JournalRow = match Journal.get_row(e.journal, key.clone()) {
@@ -702,9 +825,11 @@ pub fn Engine.attempt(mut e: Engine, key: str, generation: u64) -> Result<Option
         return .Ok(.None)
     }
     let next: JournalRow = row.clone()
-    next.attempts = row.attempts + 1u64
+    next.attempts = std.u64.saturating_add(row.attempts, 1u64)
     if next.attempts > next.max_attempts {
         next.state = .Failed
+        next.park_until = .None
+        next.park_generation = 0u64
     }
     Journal.put_row(mut e.journal, next.clone(), 0u64)?
     project_attempt(mut e, next.clone(), 0u64)?
@@ -737,11 +862,14 @@ pub fn Engine.mark_unknown(mut e: Engine, key: str) -> Result<(), EngineError> n
                     .Err(_) => return .Err(err_journal("refused Unknown")),
                     .Ok(_) => {},
                 }
-                let settled: JournalRow = j.clone()
+                let settled: JournalRow = clear_park_fields(j.clone())
                 settled.state = .Unknown
                 Journal.put_row(mut e.journal, settled.clone(), 0u64)?
                 row.generation = settled.generation
                 row.attempt = settled.attempts
+            } else if j.park_until is .Some(_) || j.park_generation != 0u64 {
+                let cleared: JournalRow = clear_park_fields(j.clone())
+                Journal.put_row(mut e.journal, cleared, 0u64)?
             }
         },
         .None => {},
@@ -762,7 +890,7 @@ pub fn Engine.reconcile(mut e: Engine, key: str, generation: u64, outcome: Effec
         .None => return .Ok(.None),
     }
     if current.generation != generation {
-        project_row(mut e, current, 0u64)?
+        project_attempt(mut e, current, 0u64)?
         return .Ok(.None)
     }
     let state: EffectState = current.state
@@ -770,31 +898,31 @@ pub fn Engine.reconcile(mut e: Engine, key: str, generation: u64, outcome: Effec
         let check: Result<(), SettleRejection> = check_settle(.Some(state), current.generation, generation, .ReconcilePending)
         match check {
             .Err(_) => {
-                project_row(mut e, current, 0u64)?
+                project_attempt(mut e, current, 0u64)?
                 return .Ok(.None)
             },
             .Ok(_) => {},
         }
-        let pending: JournalRow = current.clone()
+        let pending: JournalRow = clear_park_fields(current.clone())
         pending.state = .ReconcilePending
         Journal.put_row(mut e.journal, pending, 0u64)?
         state = .ReconcilePending
     } else if state != .ReconcilePending {
-        project_row(mut e, current, 0u64)?
+        project_attempt(mut e, current, 0u64)?
         return .Ok(.None)
     }
     let check2: Result<(), SettleRejection> = check_settle(.Some(state), current.generation, generation, outcome)
     match check2 {
         .Err(_) => {
             match Journal.get_row(e.journal, key.clone()) {
-                .Some(latest) => project_row(mut e, latest, 0u64)?,
+                .Some(latest) => project_attempt(mut e, latest, 0u64)?,
                 .None => {},
             }
             return .Ok(.None)
         },
         .Ok(_) => {},
     }
-    let next: JournalRow = current.clone()
+    let next: JournalRow = clear_park_fields(current.clone())
     next.state = outcome
     Journal.put_row(mut e.journal, next.clone(), 0u64)?
     project_row(mut e, next.clone(), 0u64)?
@@ -824,12 +952,12 @@ pub fn Engine.expire_lease(mut e: Engine, key: str, now_ms: u64) -> Result<Optio
     let check: Result<(), SettleRejection> = check_settle(.Some(row.state), row.generation, row.generation, .Unknown)
     match check {
         .Err(_) => {
-            project_row(mut e, row, now_ms)?
+            project_attempt(mut e, row, now_ms)?
             return .Ok(.None)
         },
         .Ok(_) => {},
     }
-    let next: JournalRow = row.clone()
+    let next: JournalRow = clear_park_fields(row.clone())
     next.state = .Unknown
     next.updated_at_ms = now_ms
     Journal.put_row(mut e.journal, next.clone(), now_ms)?
@@ -857,11 +985,11 @@ pub fn Engine.heartbeat(mut e: Engine, key: str, generation: u64, owner: str, le
             next.lease_deadline = .Some(deadline)
             next.updated_at_ms = if now_ms < 0i64 { 0u64 } else { now_ms.to_u64() }
             Journal.put_row(mut e.journal, next.clone(), next.updated_at_ms)?
-            project_row(mut e, next.clone(), next.updated_at_ms)?
+            project_attempt(mut e, next.clone(), next.updated_at_ms)?
             .Ok(.Renewed { lease_deadline: deadline, row: next })
         },
         .Err(rejection) => {
-            project_row(mut e, row.clone(), 0u64)?
+            project_attempt(mut e, row.clone(), 0u64)?
             if row.state is .Cancelled {
                 return .Ok(.Cancelled)
             }
@@ -884,7 +1012,7 @@ pub fn Engine.signal(mut e: Engine, key: str, signal_id: str, payload: str, now_
         .Some(n) => n,
         .None => 1u64,
     }
-    e.signal_next.insert(key.clone(), seq + 1u64)
+    e.signal_next.insert(key.clone(), std.u64.saturating_add(seq, 1u64))
     let sig: SignalRow = SignalRow { key: key.clone(), signal_id: signal_id.clone(), payload: payload.clone(), seq }
     e.signals.push_entry(key.clone(), sig)
     Engine.save(e)?
@@ -905,6 +1033,38 @@ pub fn Engine.take_signals(mut e: Engine, key: str) -> Result<Vec<SignalRow>, En
     let _ = e.signals.remove(key)
     Engine.save(e)?
     .Ok(pending)
+}
+
+/// Remove only the named signals, leaving unconsumed signals latched for the
+/// next attempt. Used by the runtime so a park or retry does not lose signals.
+pub fn Engine.consume_signals(mut e: Engine, key: str, signal_ids: Vec<str>) -> Result<(), EngineError> needs { std.sys.Fs } {
+    Engine.load(mut e)?
+    if signal_ids.len() == 0u64 {
+        return .Ok(())
+    }
+    let pending: Vec<SignalRow> = match e.signals.lookup_str(key.clone()) {
+        .Some(v) => v,
+        .None => [],
+    }
+    let kept: Vec<SignalRow> = []
+    for i in 0..pending.len() {
+        let sig: SignalRow = pending[i].clone()
+        let consumed: bool = false
+        for j in 0..signal_ids.len() {
+            if sig.signal_id == signal_ids[j] {
+                consumed = true
+            }
+        }
+        if !consumed {
+            kept.push(sig)
+        }
+    }
+    if kept.len() == 0u64 {
+        let _ = e.signals.remove(key.clone())
+    } else {
+        e.signals.insert(key.clone(), kept)
+    }
+    Engine.save(e)
 }
 
 /// Return latched signals, or park until `until_ms` when none wait. A signal
@@ -1057,6 +1217,7 @@ pub fn Engine.runs_snapshot(e: Engine) -> Vec<RunRow> {
 }
 
 /// Pending (unconsumed) signals for one run key, without consuming them.
+@inline(always)
 pub fn Engine.pending_signals(e: Engine, key: str) -> Vec<SignalRow> {
     match e.signals.lookup_str(key) {
         .Some(v) => v,

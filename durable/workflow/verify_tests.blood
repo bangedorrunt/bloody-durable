@@ -145,7 +145,6 @@ fn wf_exec(m: WfSpec, s: WfModelState, outcome: u8, version: u8, now: u16) -> Wf
         return n
     }
     let had_signal: bool = n.signal_pending
-    n.signal_pending = false
     let first: bool = n.attempts == 1u8
     match outcome {
         0u8 => {
@@ -199,6 +198,7 @@ fn wf_exec(m: WfSpec, s: WfModelState, outcome: u8, version: u8, now: u16) -> Wf
                     n.signal_pending = true
                     n.phase = .Completed
                 } else {
+                    n.signal_pending = false
                     n.signal_consumed = true
                     n.phase = .Completed
                 }

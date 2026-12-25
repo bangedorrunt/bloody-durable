@@ -81,8 +81,9 @@ let resumed: durable.execution.RunReport = durable.execution.execute_run(
 ```
 
 - `tick(e, now_ms, opts, policy, handler)` drives due wakes.
-- `recover(e, now_ms, opts, policy, handler)` expires overdue leases, resolves
-  unknown runs, and drains due wakes.
+- `recover(e, now_ms, opts, policy, handler)` re-drives runs left `Running`
+  and drains due wakes; expired leases are reclaimed by
+  `claim_checked`/`expire_lease`, and unknown runs require `reconcile`.
 - `Engine.drain_due` returns due wake intents in `(until_ms, key,
   park_generation)` order.
 

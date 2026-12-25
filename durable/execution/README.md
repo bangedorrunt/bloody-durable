@@ -38,7 +38,8 @@ Agent skill: [`skills/durable-execution/SKILL.md`](../skills/durable-execution/S
   replays recorded failures as failures, and records each effect once.
 - **Runtime**: `RunCtx` (`step`, `step_retry`, `park`, `signal`,
   `await_signal`, `set_state`), `execute_run`, `tick` (due wakes), `recover`
-  (expired leases, unknown runs, due wakes).
+  (re-drives Running runs and drains due wakes; expired leases are reclaimed by
+  `claim_checked`/`expire_lease`, and unknown runs require `reconcile`).
 - **Saga**: LIFO rollback planning over completed steps, compensation keys,
   and idempotent compensation tracking.
 - **Joins and rollover**: fail-fast `plan_join`, `continue_as_new`,
@@ -96,7 +97,7 @@ A complete runnable demo is in
 
 ## Verification
 
-`blood test durable.execution` runs 62 tests:
+`blood test durable.execution` runs 73 tests:
 
 - **Engine tests (22)**: start idempotence and terminal refusal, park/wake,
   cancel, due wakes, claim/heartbeat/settle fences, lease expiry, unknown and
@@ -131,6 +132,13 @@ A complete runnable demo is in
   - Property tests: exponential backoff monotonic/capped, park ceiling and
     overdue resume, cron next tick strictly after and within one period,
     retry exhaustion/cap, LIFO saga rollback, fail-fast join.
+- **Regression tests (11)**: cron overflow inputs, stale snapshot overlay,
+  corrupt snapshot fallback, journals with more than 1024 stream events,
+  park survival across snapshot loss with terminal signal clearing, rejected
+  fences/heartbeats preserving a live park, prepared-row reuse preserving
+  digest and clearing park, runtime signal consumption, `consume_signals`,
+  a deterministic 30-trial journal recovery sweep, and `recover_from_streams`
+  clearing stale in-memory journal state.
 
 ## Benchmarks
 
@@ -140,18 +148,18 @@ ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `bench_plan_park` | 0.25 | 0.25 | 2.0 MiB |
-| `bench_plan_retry` | 1.92 | 1.97 | 2.0 MiB |
-| `bench_backoff` | 1.96 | 2.30 | 2.0 MiB |
-| `bench_cron_next` | 39.93 | 43.38 | 2.2 MiB |
-| `bench_saga_rollback` | 99.82 | 102.30 | 2.1 MiB |
-| `bench_journal_put_row` | 141.70 | 146.90 | 5.2 MiB |
-| `bench_journal_rows_snapshot` | 2164.60 | 2201.40 | 2.7 MiB |
-| `bench_engine_park_wake` | 670.10 | 738.20 | 17.0 MiB |
-| `bench_engine_start_settle` | 742.00 | 784.70 | 14.7 MiB |
-| `bench_engine_claim_heartbeat` | 962.20 | 1120.30 | 16.4 MiB |
-| `bench_runtime_execute` | 2258.60 | 2295.00 | 18.9 MiB |
-| `bench_runtime_replay` | 2849.10 | 2944.80 | 4.4 MiB |
+| `bench_plan_park` | 0.25 | 0.26 | 2.0 MiB |
+| `bench_plan_retry` | 1.98 | 2.03 | 2.0 MiB |
+| `bench_backoff` | 1.96 | 2.00 | 2.0 MiB |
+| `bench_cron_next` | 38.64 | 40.38 | 2.1 MiB |
+| `bench_saga_rollback` | 99.49 | 102.37 | 2.0 MiB |
+| `bench_journal_put_row` | 127.23 | 130.80 | 7.0 MiB |
+| `bench_journal_rows_snapshot` | 2112.19 | 2170.26 | 2.7 MiB |
+| `bench_engine_park_wake` | 574.17 | 581.95 | 17.7 MiB |
+| `bench_engine_start_settle` | 652.47 | 669.53 | 19.5 MiB |
+| `bench_engine_claim_heartbeat` | 827.22 | 857.88 | 17.4 MiB |
+| `bench_runtime_execute` | 1979.00 | 2054.37 | 22.5 MiB |
+| `bench_runtime_replay` | 2582.44 | 2736.59 | 4.5 MiB |
 
 Engine/runtime benchmarks reset the in-memory engine every 4096 iterations so
 peak RSS reflects steady-state work rather than unbounded key accumulation.

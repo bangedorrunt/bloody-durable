@@ -111,7 +111,8 @@ pub fn plan_attempt(current: Option<EffectView>, cap: ProviderCapability) -> Dis
             } else if cap.supports_reconcile_query {
                 .ReconcileFirst { reason: "outcome uncertain after an expired lease; the provider is asked first" }
             } else if cap.supports_idempotency_key {
-                .RetrySameKey { attempt: view.attempt + 1i64 }
+                let next_attempt: i64 = if view.attempt >= 9223372036854775807i64 { 9223372036854775807i64 } else { view.attempt + 1i64 }
+                .RetrySameKey { attempt: next_attempt }
             } else {
                 .RefuseBlindRetry { reason: "outcome uncertain and the provider offers no contract" }
             }

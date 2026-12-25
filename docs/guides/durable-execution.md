@@ -152,7 +152,9 @@ Useful inspection methods:
 - `Engine.get_run(e, key)` / `Engine.get_park(e, key)` — current row/park.
 - `Journal.recover_from_streams` — rebuild from journal streams.
 
-`recover` drives expired leases, unknown runs, and due wakes:
+`recover` re-drives runs left `Running` by a crashed worker and drains due
+wakes. Expired leases are reclaimed by `claim_checked` or `expire_lease`;
+unknown runs require `reconcile`:
 
 ```blood
 let reports: Vec<durable.execution.RunReport> = durable.execution.recover(

@@ -5,13 +5,13 @@ standard library and the first-party `http` package. No Rust, C, or FFI.
 
 | Package | What it is | Tests | Verify models | Benchmarks |
 | --- | --- | ---: | --- | ---: |
-| [`durable.stream`](durable/stream/README.md) | Durable Streams protocol engine, live SSE HTTP server layers and typed client | 43 | 2 (`StreamSpec`, `SubSpec`), 10 planted bugs | 7 |
-| [`durable.execution`](durable/execution/README.md) | Runs, leases, generation fences, retries, parks, signals, cron, journal and runtime | 62 | 3 (`FenceSpec`, `ParkSpec`, `EffectSpec`), 19 planted bugs | 12 |
-| [`durable.workflow`](durable/workflow/README.md) | Rivet-workflows-shaped API: definitions, registry, actions, `run(ctx)`, replay, saga rollback, history | 19 | 1 (`WfSpec`), 10 planted bugs | 6 |
-| [`xstate`](xstate/README.md) | Blood-native XState v6 core: statechart engine, JSON machines, deterministic actor system, verify model, Mermaid | 283 | 1 (`MachineModel`) | — |
+| [`durable.stream`](durable/stream/README.md) | Durable Streams protocol engine, live SSE HTTP server layers and typed client | 56 | 2 (`StreamSpec`, `SubSpec`), 10 planted bugs | 7 |
+| [`durable.execution`](durable/execution/README.md) | Runs, leases, generation fences, retries, parks, signals, cron, journal and runtime | 73 | 3 (`FenceSpec`, `ParkSpec`, `EffectSpec`), 19 planted bugs | 12 |
+| [`durable.workflow`](durable/workflow/README.md) | Rivet-workflows-shaped API: definitions, registry, actions, `run(ctx)`, replay, saga rollback, history | 20 | 1 (`WfSpec`), 10 planted bugs | 6 |
+| [`xstate`](xstate/README.md) | Blood-native XState v6 core: statechart engine, JSON machines, deterministic actor system, verify model, Mermaid | 287 | 1 (`MachineModel`), 3 planted bugs | 4 |
 
-All 407 tests pass, all 7 `pkg/verify` models pass exhaustive safety and
-conformance over the real code, and all 39 planted bugs are caught by
+All 436 tests pass, all 7 `pkg/verify` models pass exhaustive safety and
+conformance over the real code, and all 42 planted bugs are caught by
 `verify.breaks`.
 
 ## Documentation
@@ -62,7 +62,7 @@ SSE per protocol §5.8 (connect at tail, data+control on appends, closure,
 ~60 s reconnect deadline, forked streams, binary base64), JSON mode
 flattening, TTL expiry, opaque sortable offsets and cursors, plus the `__ds`
 subscription control plane (glob stream sets, claim/ack/release with
-generation fencing and lease expiry, HMAC-signed webhooks with retry and
+generation fencing and lease expiry, Ed25519-signed webhooks with retry and
 auto-ack, JWKS). Ships an in-memory and file-backed engine, an `http.App`
 server layer (`DurableStreamsApp`), a streaming `http.Exchange` layer
 (`DurableStreamsExchange`) for live SSE, and a typed `Client` over
@@ -129,32 +129,35 @@ honest survives, and property tests:
 - `durable.workflow`: `WfSpec` (steps/sleep/wake/divergence/version/rollback/
   failed/signal/cancel) with 10 planted bugs; 3 property tests.
 - `xstate`: `MachineModel` (statechart exploration over `Machine.step`) with
-  input-driven initial snapshots and Mermaid rendering tests; 176 differential
-  conformance cases against XState v6.
+  conformance SUT over the real `Machine.step`, 3 planted bugs, input-driven
+  initial snapshots, Mermaid rendering tests, and 176 differential conformance
+  cases against XState v6.
 
 Run them with `blood test durable.stream`, `blood test durable.execution`,
 `blood test durable.workflow`, and `blood test xstate`.
 
 ## Benchmarks
 
-`blood bench -k bench_` runs 25 benchmarks from the `benchmarks` workspace
+`blood bench -k bench_` runs 29 benchmarks from the `benchmarks` workspace
 package (Blood 0.0.21, `-O3`, Apple arm64). Highlights (median ns/iter):
 
 | Package | Benchmark | ns/iter |
 | --- | --- | ---: |
-| durable.stream | `bench_offset_format_parse` | 71.88 |
-| durable.stream | `bench_engine_append_read` | 1542.40 |
-| durable.stream | `bench_engine_json_append` | 1989.30 |
+| durable.stream | `bench_offset_format_parse` | 74.49 |
+| durable.stream | `bench_engine_append_read` | 1375.76 |
+| durable.stream | `bench_engine_json_append` | 1871.05 |
 | durable.execution | `bench_plan_park` | 0.25 |
-| durable.execution | `bench_plan_retry` | 1.92 |
+| durable.execution | `bench_plan_retry` | 1.98 |
 | durable.execution | `bench_backoff` | 1.96 |
-| durable.execution | `bench_cron_next` | 39.93 |
-| durable.execution | `bench_engine_start_settle` | 742.00 |
-| durable.execution | `bench_runtime_execute` | 2258.60 |
-| durable.execution | `bench_runtime_replay` | 2849.10 |
-| durable.workflow | `bench_registry_lookup` | 41.38 |
-| durable.workflow | `bench_workflow_run` | 3373.60 |
-| durable.workflow | `bench_workflow_replay` | 4359.70 |
+| durable.execution | `bench_cron_next` | 38.64 |
+| durable.execution | `bench_engine_start_settle` | 652.47 |
+| durable.execution | `bench_runtime_execute` | 1979.00 |
+| durable.execution | `bench_runtime_replay` | 2582.44 |
+| durable.workflow | `bench_registry_lookup` | 44.04 |
+| durable.workflow | `bench_workflow_run` | 2993.25 |
+| durable.workflow | `bench_workflow_replay` | 3894.45 |
+| xstate | `bench_xstate_initial_step` | 5174.52 |
+| xstate | `bench_xstate_actor_run` | 3175.11 |
 
 Full tables with p95 and peak RSS are in each package README.
 
@@ -169,20 +172,20 @@ Median ns/iter:
 
 | Operation | Blood | Rust | Blood speedup |
 | --- | ---: | ---: | ---: |
-| Engine start + settle | 742.00 | 6468.32 | 8.7x |
-| Engine park + wake | 670.10 | 5567.93 | 8.3x |
-| Engine claim + heartbeat | 962.20 | 8103.50 | 8.4x |
-| Cron next tick | 39.93 | 43.05 | 1.08x |
-| Journal append | 141.70 | 595.53 | 4.2x |
-| Journal read (100 rows) | 2164.60 | 11743.59 | 5.4x |
+| Engine start + settle | 652.47 | 6468.32 | 9.9x |
+| Engine park + wake | 574.17 | 5567.93 | 9.7x |
+| Engine claim + heartbeat | 827.22 | 8103.50 | 9.8x |
+| Cron next tick | 38.64 | 43.05 | 1.11x |
+| Journal append | 127.23 | 595.53 | 4.7x |
+| Journal read (100 rows) | 2112.19 | 11743.59 | 5.6x |
 | Backoff delay | 1.96 | 2.00 | 1.02x |
-| Plan retry | 1.92 | 2.00 | 1.04x |
+| Plan retry | 1.98 | 2.00 | 1.01x |
 | Plan park | 0.25 | 0.00 | timer floor (Rust folded) |
-| Saga rollback plan | 99.82 | 175.15 | 1.75x |
-| Runtime execute vs elm loop send | 2258.60 | 25357.25 | 11.2x |
-| Runtime replay vs elm loop recover | 2849.10 | 2869.53 | 1.01x |
-| Workflow run vs elm loop run | 3373.60 | 19575.53 | 5.8x |
-| Workflow replay vs elm loop replay | 4359.70 | 21729.68 | 5.0x |
+| Saga rollback plan | 99.49 | 175.15 | 1.76x |
+| Runtime execute vs elm loop send | 1979.00 | 25357.25 | 12.8x |
+| Runtime replay vs elm loop recover | 2582.44 | 2869.53 | 1.11x |
+| Workflow run vs elm loop run | 2993.25 | 19575.53 | 6.5x |
+| Workflow replay vs elm loop replay | 3894.45 | 21729.68 | 5.6x |
 
 Blood wins or ties every comparable operation; the Rust `plan_park` harness
 compiled the pure call away to 0.00 ns, while Blood's 0.25 ns is the benchmark
@@ -302,7 +305,7 @@ durable/stream/          protocol engine, server, client, tests, verify, bench, 
 durable/execution/       state, cron, journal, engine, runtime, tests, verify, bench, README
 durable/workflow/        types, ctx, engine, tests, verify, README
 xstate/                  statechart engine, JSON machines, actor system, tests, verify, README
-benchmarks/              all 25 benchmarks for the durable packages
+benchmarks/              all 29 benchmarks for the durable packages
 examples/                runnable demos for all four packages
 examples/server/         runnable Durable Streams HTTP server
 ```

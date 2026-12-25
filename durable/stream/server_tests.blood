@@ -139,14 +139,14 @@ test "loopback webhook delivery is signed and auto-acks done" {
     provide { DurableStreamsApp("", TEST_SEED, "http://local"), http.Call.Loopback, http.Client.Stub(stub_cfg), std.sys.Clock.Test, std.sys.MemFs } {
         let c: Client = test_client()
         let _ = Client.create(c, "events/a", CreateOptions { content_type: .Some("text/plain"), ..CreateOptions.empty() })?
-        let cfg: str = "{\"type\":\"webhook\",\"pattern\":\"events/*\",\"webhook\":{\"url\":\"http://hook.local/hook\"},\"lease_ttl_ms\":5000}"
+        let cfg: str = "{\"type\":\"webhook\",\"pattern\":\"events/*\",\"webhook\":{\"url\":\"https://hooks.example.com/hook\"},\"lease_ttl_ms\":5000}"
         let (status, _) = Client.put_subscription(c, "wh-1", cfg)?
         assert status == 201u16
         let _ = Client.append(c, "events/a", std.bytes.of_str("hello"), AppendOptions { content_type: .Some("text/plain"), ..AppendOptions.empty() })?
         let reqs: Vec<http.ClientRequest> = http.ClientStubCtrl.requests()
         assert reqs.len() == 1u64
         let sent: http.ClientRequest = reqs[0].clone()
-        assert sent.url == "http://hook.local/hook"
+        assert sent.url == "https://hooks.example.com/hook"
         let sig: str = sent.headers.get("Webhook-Signature") ?? ""
         assert std.text.contains(sig.clone(), "t=")
         assert std.text.contains(sig.clone(), "kid=")

@@ -192,12 +192,12 @@ fn append_headers(opts: AppendOptions) -> Vec<(str, str)> {
     headers
 }
 
-fn parse_append_outcome(resp: http.ClientResponse) -> AppendOutcome {
+fn parse_append_outcome(resp: http.ClientResponse, producer_present: bool, has_body: bool) -> AppendOutcome {
     AppendOutcome {
         status: resp.status,
         next_offset: resp.headers.get("Stream-Next-Offset") ?? format_offset(0u64),
         closed: resp_header_true(resp, "Stream-Closed"),
-        duplicate: resp.status == 204u16,
+        duplicate: resp.status == 204u16 && producer_present && has_body,
         producer_epoch: header_u64(resp, "Producer-Epoch"),
         producer_seq: header_u64(resp, "Producer-Seq"),
         expected_seq: header_u64(resp, "Producer-Expected-Seq"),
@@ -208,10 +208,12 @@ fn parse_append_outcome(resp: http.ClientResponse) -> AppendOutcome {
 /// `POST` append bytes or JSON messages.
 pub fn Client.append(c: Client, path: str, body: Vec<u8>, opts: AppendOptions) -> Result<AppendOutcome, StreamError> needs { http.Call } {
     let url: str = Client.url(c, path)
+    let producer_present: bool = opts.producer_id is .Some(_) && opts.producer_epoch is .Some(_) && opts.producer_seq is .Some(_)
+    let has_body: bool = body.len() > 0u64
     let req: http.ClientRequest = build_request(http.Method.Post, url, append_headers(opts), body.clone())
     let resp: http.ClientResponse = execute(req)?
     if resp.status == 200u16 || resp.status == 204u16 || resp.status == 409u16 || resp.status == 403u16 {
-        return .Ok(parse_append_outcome(resp))
+        return .Ok(parse_append_outcome(resp, producer_present, has_body))
     }
     .Err(error_from_response(resp))
 }
@@ -264,7 +266,11 @@ fn read_query(opts: ReadOptions) -> str {
             q.push("offset=")
             q.push(off)
         },
-        .None => {},
+        .None => {
+            if !(opts.live is .CatchUp) {
+                q.push("offset=-1")
+            }
+        },
     }
     match opts.live {
         .CatchUp => {},
@@ -494,7 +500,9 @@ pub fn Client.jwks(c: Client) -> Result<str, StreamError> needs { http.Call } {
 
 pub fn Client.claim(c: Client, id: str, worker: str) -> Result<(u16, str), StreamError> needs { http.Call } {
     let url: str = ds_url(c, "subscriptions/${id}/claim")
-    let body: str = "{\"worker\":\"${worker}\"}"
+    let obj = std.json.object()
+    obj.push("worker", std.json.Value.Str { value: worker.clone() })
+    let body: str = std.json.encode(obj.finish())
     let headers: Vec<(str, str)> = [("Content-Type", "application/json")]
     let req: http.ClientRequest = build_request(http.Method.Post, url, headers, std.bytes.of_str(body))
     let resp: http.ClientResponse = execute(req)?

@@ -270,7 +270,7 @@ types:
 
 - `pull-wake`: appends to matching streams write wake records to a wake
   stream. Workers claim a wake, read the streams, then ack or release.
-- `webhook`: matching appends trigger HMAC-signed HTTP callbacks with retry
+- `webhook`: matching appends trigger Ed25519-signed HTTP callbacks with retry
   and auto-ack when the callback returns `{"done":true}`.
 
 Pull-wake example:
@@ -296,7 +296,7 @@ body shaped like:
 A stale token or generation is rejected with `FENCED`; a second worker
 claiming an active wake gets `ALREADY_CLAIMED`. Lease expiry and release are
 handled by the subscription engine. Webhook subscriptions are configured with
-`{"type":"webhook","pattern":"events/*","webhook":{"url":"http://hook.local/hook"},"lease_ttl_ms":5000}`.
+`{"type":"webhook","pattern":"events/*","webhook":{"url":"https://hooks.example.com/hook"},"lease_ttl_ms":5000}`.
 
 ## SSE
 
@@ -326,8 +326,11 @@ curl -N 'http://127.0.0.1:8080/demo?offset=now&live=sse'
 - `DurableStreamsExchange` keeps connections open and polls on the
   `serve_exchange` tick. `DurableStreamsApp` SSE sends the current batch plus
   control events and closes.
-- Webhook retries back off from 1 s to 60 s with jitter and stop after the
-  configured attempts.
+- Webhook retries back off from 1 s to 60 s with jitter and continue until
+  delivery succeeds or the subscription is deleted.
+- Webhook delivery runs synchronously while the server state lock is held; a
+  webhook target that calls back into the same server can deadlock. Deliver to
+  a separate worker/server or out of band when callbacks re-enter the server.
 - Subscription tokens and JWKS are implemented; stream-level authorization is
   left to the embedding server.
 - TLS is not built in; terminate TLS in front of the server or wrap the

@@ -22,7 +22,7 @@ built-in network actor mesh. Engines are deterministic, time is passed in as
 | Signals and human-in-the-loop approvals | `signal_workflow` + `WfCtx.wait_for`; `Engine.signal` + `RunCtx.await_signal` | [Recipes: approval](recipes.md#human-in-the-loop-approval) |
 | Cron jobs and scheduled runs | `parse_cron`, `next_after_ms`, `plan_cron_tick`, `fire_key`; drive runs with `execute_run`/`tick` | [Recipes: cron](recipes.md#scheduled-cron-jobs) |
 | Realtime streams and SSE | `durable.stream` live SSE (`DurableStreamsExchange`, `http.serve_exchange`, `Client.sse`) | [Durable streams guide](durable-streams.md), [Recipes: SSE](recipes.md#realtime-stream-over-http-and-sse) |
-| Webhooks and event fan-out | `durable.stream` `__ds` subscriptions: `pull-wake` and HMAC-signed `webhook` delivery | [Durable streams guide](durable-streams.md), [Recipes: webhooks](recipes.md#reliable-webhook-fan-out) |
+| Webhooks and event fan-out | `durable.stream` `__ds` subscriptions: `pull-wake` and Ed25519-signed `webhook` delivery | [Durable streams guide](durable-streams.md), [Recipes: webhooks](recipes.md#reliable-webhook-fan-out) |
 | Queues and append-only logs | `durable.stream` streams, offsets, producers, forks, TTL, subscriptions | [Durable streams guide](durable-streams.md) |
 | State machines and statecharts | `xstate` JSON machines, guards, actions, parallel/history/choice states, actors | [XState guide](xstate.md) |
 | Crash recovery | File-backed `durable.execution.Engine` journal snapshots + per-run `durable.stream` journal streams; `recover` | [Recipes: crash recovery](recipes.md#crash-recovery-and-replay) |
@@ -122,7 +122,7 @@ Rivet's webhook guides deliver events to external services. Here,
 
 - `pull-wake` subscriptions that write wake records to a wake stream for
   workers to claim/ack/release.
-- `webhook` subscriptions with HMAC-signed callbacks, retry with backoff, and
+- `webhook` subscriptions with Ed25519-signed callbacks, retry with backoff, and
   auto-ack when the callback returns `{"done":true}`.
 
 Stream-level authorization and TLS are left to the embedding server. See

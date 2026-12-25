@@ -1,0 +1,369 @@
+namespace durable.stream
+
+fn reg_request(raw: str) -> http.Request fails { std.NotFound } {
+    let bytes: Vec<u8> = std.bytes.of_str(raw.clone())
+    let scan: u64 = 0u64
+    let parsed: http.Parsed = http.next_request(bytes.view_of(), mut scan, 1048576u64)
+    match parsed {
+        .Whole { req: wire } => {
+            let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+            rx.push_bytes(bytes.view_of())
+            let r: http.Request = http.Request.from_wire(wire, move rx)
+            r.route_id = 3u32
+            r.match_status = 200u16
+            r
+        },
+        _ => fail std.NotFound {},
+    }
+}
+
+fn reg_exchange(meta: http.RequestMeta, raw: str) -> http.Response needs { http.Exchange } fails { std.NotFound } {
+    let req: http.Request = reg_request(raw)?
+    match http.Exchange.handle(meta, mut req, http.CompletedBody.Empty) {
+        .Reply(resp) => resp,
+        _ => http.Response.empty(500u16),
+    }
+}
+
+test "regression: header_true ignores non-true and 304 carries cursor" {
+    let req_yes: http.Request = reg_request("PUT /x HTTP/1.1\r\nHost: x\r\nStream-Closed: yes\r\nContent-Length: 0\r\n\r\n")?
+    let opts_yes: CreateOptions = parse_create_options(req_yes)?
+    assert !opts_yes.closed
+    let req_false: http.Request = reg_request("PUT /x HTTP/1.1\r\nHost: x\r\nStream-Closed: false\r\nContent-Length: 0\r\n\r\n")?
+    assert !parse_create_options(req_false)?.closed
+    let req_true: http.Request = reg_request("PUT /x HTTP/1.1\r\nHost: x\r\nStream-Closed: TRUE\r\nContent-Length: 0\r\n\r\n")?
+    assert parse_create_options(req_true)?.closed
+    let req_post: http.Request = reg_request("POST /x HTTP/1.1\r\nHost: x\r\nStream-Closed: 1\r\nContent-Length: 0\r\n\r\n")?
+    assert !parse_append_options(req_post)?.closed
+
+    let out: ReadOutcome = ReadOutcome {
+        status: 304u16,
+        body: [],
+        next_offset: format_offset(5u64),
+        up_to_date: true,
+        closed: false,
+        etag: .Some("etag"),
+        content_type: "text/plain",
+        cursor: .Some("cursor-1"),
+        not_modified: true,
+    }
+    let resp: http.Response = read_response(out)
+    assert resp.status == 304u16
+    assert resp.header("Stream-Cursor") == .Some("cursor-1")
+    assert resp.header("Stream-Next-Offset") == .Some(format_offset(5u64))
+}
+
+test "regression: timeout seconds saturate and claim rejects empty worker" {
+    let req: http.Request = reg_request("GET /x?offset=now&live=long-poll&timeout=18446744073709551615 HTTP/1.1\r\nHost: x\r\n\r\n")?
+    let opts: ReadOptions = parse_read_options(req)?
+    assert opts.timeout_ms == std.u64.MAX
+    let req2: http.Request = reg_request("GET /x?offset=now&live=long-poll&timeout=5 HTTP/1.1\r\nHost: x\r\n\r\n")?
+    assert parse_read_options(req2)?.timeout_ms == 5000u64
+
+    let empty: Vec<u8> = std.bytes.of_str("{\"worker\":\"\"}")
+    let bad: Result<str, StreamError> = parse_claim_body(empty.view_of())
+    assert bad is .Err(err) && err.code == "invalid_worker" && err.status == 400u16
+    let missing: Vec<u8> = std.bytes.of_str("{}")
+    let bad2: Result<str, StreamError> = parse_claim_body(missing.view_of())
+    assert bad2 is .Err(err) && err.code == "missing_worker"
+    let good: Vec<u8> = std.bytes.of_str("{\"worker\":\"w-1\"}")
+    let ok: Result<str, StreamError> = parse_claim_body(good.view_of())
+    assert ok is .Ok(w) && w == "w-1"
+}
+
+test "regression: read_has_data distinguishes empty json arrays" {
+    let json_empty: ReadOutcome = ReadOutcome {
+        status: 200u16,
+        body: bytes_of("[]"),
+        next_offset: format_offset(0u64),
+        up_to_date: true,
+        closed: false,
+        etag: .None,
+        content_type: "application/json",
+        cursor: .None,
+        not_modified: false,
+    }
+    assert !read_has_data(json_empty)
+    let json_data: ReadOutcome = ReadOutcome {
+        status: 200u16,
+        body: bytes_of("[1]"),
+        next_offset: format_offset(1u64),
+        up_to_date: true,
+        closed: false,
+        etag: .None,
+        content_type: "application/json",
+        cursor: .None,
+        not_modified: false,
+    }
+    assert read_has_data(json_data)
+    let bytes_empty: ReadOutcome = ReadOutcome {
+        status: 200u16,
+        body: [],
+        next_offset: format_offset(0u64),
+        up_to_date: true,
+        closed: false,
+        etag: .None,
+        content_type: "text/plain",
+        cursor: .None,
+        not_modified: false,
+    }
+    assert !read_has_data(bytes_empty)
+    let bytes_data: ReadOutcome = ReadOutcome {
+        status: 200u16,
+        body: bytes_of("x"),
+        next_offset: format_offset(1u64),
+        up_to_date: true,
+        closed: false,
+        etag: .None,
+        content_type: "text/plain",
+        cursor: .None,
+        not_modified: false,
+    }
+    assert read_has_data(bytes_data)
+}
+
+test "regression: store recovers truncated log and drops uncommitted records" {
+    provide { std.sys.MemFs } {
+        let root: str = "/data/reg-store"
+        let e1: Engine = Engine.new_file(root.clone())
+        let _ = create_bytes(mut e1, "s", 1000u64)?
+        let _ = append_text(mut e1, "s", "hello", 1001u64)?
+        let dir: str = Store.stream_dir(e1.store, "s") ?? ""
+        let log_path: str = "${dir}/data.log"
+        let original: str = std.sys.Fs.read_text(log_path.clone())?
+        let truncated: str = original.clone()
+        truncated.push("{\"offset\":\"00000000000000000005\"")
+        std.sys.Fs.write_atomic(log_path.clone(), std.bytes.of_str(truncated).view_of())?
+        let e2: Engine = Engine.new_file(root.clone())
+        let r2: ReadOutcome = Engine.read(mut e2, "s", ReadOptions.catch_up(.None), 1002u64)?
+        assert text_of(r2.body) == "hello"
+        let rewritten: str = std.sys.Fs.read_text(log_path.clone())?
+        assert std.text.contains(rewritten.clone(), "aGVsbG8=")
+        assert !std.text.contains(rewritten.clone(), "{\"offset\":\"00000000000000000005\"")
+
+        let extra: StoredRecord = StoredRecord {
+            offset: format_offset(5u64),
+            end_offset: format_offset(10u64),
+            data_b64: std.enc.base64_str(bytes_of("extra"), std.enc.Base64.Standard),
+            timestamp_ms: 1003u64,
+        }
+        let extra_line: str = std.json.encode(extra)
+        extra_line.push("\n")
+        let with_extra: str = rewritten.clone()
+        with_extra.push(extra_line.clone())
+        std.sys.Fs.write_atomic(log_path.clone(), std.bytes.of_str(with_extra).view_of())?
+        let e3: Engine = Engine.new_file(root.clone())
+        let r3: ReadOutcome = Engine.read(mut e3, "s", ReadOptions.catch_up(.None), 1004u64)?
+        assert text_of(r3.body) == "hello"
+        let rewritten2: str = std.sys.Fs.read_text(log_path.clone())?
+        assert !std.text.contains(rewritten2.clone(), "ZXh0cmE=")
+    }
+}
+
+test "regression: file-backed json batch append persists all messages" {
+    provide { std.sys.MemFs } {
+        let root: str = "/data/reg-json"
+        let e1: Engine = Engine.new_file(root.clone())
+        let _ = Engine.create(mut e1, "j", CreateOptions { content_type: .Some("application/json"), ..CreateOptions.empty() }, 1000u64)?
+        let a: AppendOutcome = Engine.append(mut e1, "j", bytes_of("[{\"n\":1},{\"n\":2},{\"n\":3}]"), AppendOptions { content_type: .Some("application/json"), ..AppendOptions.empty() }, 1001u64)?
+        assert a.next_offset == format_offset(3u64)
+        let e2: Engine = Engine.new_file(root.clone())
+        let r: ReadOutcome = Engine.read(mut e2, "j", ReadOptions.catch_up(.None), 1002u64)?
+        assert text_of(r.body) == "[{\"n\":1},{\"n\":2},{\"n\":3}]"
+        let r1: ReadOutcome = Engine.read(mut e2, "j", ReadOptions.catch_up(.Some(format_offset(1u64))), 1003u64)?
+        assert text_of(r1.body) == "[{\"n\":2},{\"n\":3}]"
+    }
+}
+
+test "regression: webhook url validation rejects unsafe hosts" {
+    let ok_urls: Vec<str> = [
+        "https://hooks.example.com/hook",
+        "https://fcbarcelona.com/hook",
+        "https://172.32.0.1/hook",
+        "http://localhost:8080/hook",
+        "http://127.0.0.1/hook",
+    ]
+    for url in ok_urls {
+        let cfg: SubscriptionConfig = SubscriptionConfig.empty()
+        cfg.sub_type = "webhook"
+        cfg.pattern = .Some("events/*")
+        cfg.webhook_url = .Some(url.clone())
+        let res: Result<str, StreamError> = subscription_config_hash(cfg)
+        assert res is .Ok(_)
+    }
+    let bad_urls: Vec<str> = [
+        "http://hooks.example.com/hook",
+        "http://127.0.0.1.evil.com/hook",
+        "https://user@hooks.example.com/hook",
+        "https://10.0.0.1/hook",
+        "https://192.168.1.1/hook",
+        "https://169.254.1.1/hook",
+        "https://172.16.0.1/hook",
+        "https://172.31.255.255/hook",
+        "https://[fd00::1]/hook",
+        "https://[fc00::1]/hook",
+        "https://[fe80::1]/hook",
+        "https://0.0.0.0/hook",
+        "https://[::1]/hook",
+        "https://printer.local/hook",
+        "https://metadata.internal/hook",
+        "ftp://hooks.example.com/hook",
+        "https:///hook",
+    ]
+    for url in bad_urls {
+        let cfg: SubscriptionConfig = SubscriptionConfig.empty()
+        cfg.sub_type = "webhook"
+        cfg.pattern = .Some("events/*")
+        cfg.webhook_url = .Some(url.clone())
+        let res: Result<str, StreamError> = subscription_config_hash(cfg)
+        assert res is .Err(err) && err.code == "invalid_webhook_url"
+    }
+}
+
+test "regression: http ack callback and release require bearer token" {
+    provide { DurableStreamsExchange("", TEST_SEED, "http://local"), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let meta: http.RequestMeta = exchange_meta()
+        let put_stream: http.Response = reg_exchange(meta, "PUT /events/a HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n")?
+        assert put_stream.status == 201u16
+        let cfg: str = "{\"type\":\"pull-wake\",\"pattern\":\"events/*\",\"wake_stream\":\"wake/pool\",\"lease_ttl_ms\":5000}"
+        let put_sub_raw: str = "PUT /__ds/subscriptions/sub HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${cfg.len()}\r\n\r\n${cfg}"
+        let put_sub: http.Response = reg_exchange(meta, put_sub_raw)?
+        assert put_sub.status == 201u16
+        let post_stream: http.Response = reg_exchange(meta, "POST /events/a HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 1\r\n\r\nx")?
+        assert post_stream.status == 204u16
+        let claim_body: str = "{\"worker\":\"w-1\"}"
+        let claim_raw: str = "POST /__ds/subscriptions/sub/claim HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${claim_body.len()}\r\n\r\n${claim_body}"
+        let claim_resp: http.Response = reg_exchange(meta, claim_raw)?
+        assert claim_resp.status == 200u16
+        let claim_text: str = std.text.from_utf8_lossy(claim_resp.body.as_bytes())
+        let claim_json: std.json.Value = std.json.Value.parse(claim_text)?
+        let wake_id: str = claim_json.get("wake_id")?.as_str() ?? ""
+        let generation: u64 = claim_json.get("generation")?.as_u64() ?? 0u64
+        let token: str = claim_json.get("token")?.as_str() ?? ""
+        let ack_body: str = "{\"wake_id\":\"${wake_id}\",\"generation\":${generation},\"acks\":[],\"done\":true}"
+        let ack_no_auth_raw: str = "POST /__ds/subscriptions/sub/ack HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${ack_body.len()}\r\n\r\n${ack_body}"
+        let ack_no_auth: http.Response = reg_exchange(meta, ack_no_auth_raw)?
+        assert ack_no_auth.status == 401u16
+        let callback_no_auth_raw: str = "POST /__ds/subscriptions/sub/callback HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${ack_body.len()}\r\n\r\n${ack_body}"
+        let callback_no_auth: http.Response = reg_exchange(meta, callback_no_auth_raw)?
+        assert callback_no_auth.status == 401u16
+        let release_body: str = "{\"wake_id\":\"${wake_id}\",\"generation\":${generation}}"
+        let release_no_auth_raw: str = "POST /__ds/subscriptions/sub/release HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${release_body.len()}\r\n\r\n${release_body}"
+        let release_no_auth: http.Response = reg_exchange(meta, release_no_auth_raw)?
+        assert release_no_auth.status == 401u16
+        let ack_auth_raw: str = "POST /__ds/subscriptions/sub/ack HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: ${ack_body.len()}\r\n\r\n${ack_body}"
+        let ack_auth: http.Response = reg_exchange(meta, ack_auth_raw)?
+        assert ack_auth.status == 200u16
+    }
+}
+
+test "regression: webhook done false keeps wake in flight and lease expiry redelivers" {
+    let hook_headers: http.ClientHeaders = http.ClientHeaders.new()
+    let hook_route: http.StubRoute = http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/hook" }, 200u16, hook_headers, std.bytes.of_str("{\"done\":false}"))
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(hook_route)
+    provide { DurableStreamsApp("", TEST_SEED, "http://local"), http.Call.Loopback, http.Client.Stub(stub_cfg), std.sys.Clock.Test, std.sys.MemFs } {
+        let c: Client = test_client()
+        let _ = Client.create(c, "events/a", CreateOptions { content_type: .Some("text/plain"), ..CreateOptions.empty() })?
+        let cfg: str = "{\"type\":\"webhook\",\"pattern\":\"events/*\",\"webhook\":{\"url\":\"https://hooks.example.com/hook\"},\"lease_ttl_ms\":5000}"
+        let (status, _) = Client.put_subscription(c, "wh-1", cfg)?
+        assert status == 201u16
+        let _ = Client.append(c, "events/a", std.bytes.of_str("hello"), AppendOptions { content_type: .Some("text/plain"), ..AppendOptions.empty() })?
+        assert http.ClientStubCtrl.requests().len() == 1u64
+        let sub_json: str = Client.get_subscription(c, "wh-1")?
+        assert std.text.contains(sub_json.clone(), "\"status\":\"active\"")
+        assert !std.text.contains(sub_json.clone(), "\"acked_offset\":\"${format_offset(5u64)}\"")
+        std.sys.Clock.Test.advance(std.time.millis(6000i64))
+        let _ = Client.get_subscription(c, "wh-1")?
+        assert http.ClientStubCtrl.requests().len() == 2u64
+    }
+}
+
+test "regression: webhook failure schedules retry and maintenance redelivers" {
+    let hook_headers: http.ClientHeaders = http.ClientHeaders.new()
+    let hook_route: http.StubRoute = http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/hook" }, 500u16, hook_headers, std.bytes.of_str("{}"))
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty().with_route(hook_route)
+    provide { DurableStreamsApp("", TEST_SEED, "http://local"), http.Call.Loopback, http.Client.Stub(stub_cfg), std.sys.Clock.Test, std.sys.MemFs } {
+        let c: Client = test_client()
+        let _ = Client.create(c, "events/a", CreateOptions { content_type: .Some("text/plain"), ..CreateOptions.empty() })?
+        let cfg: str = "{\"type\":\"webhook\",\"pattern\":\"events/*\",\"webhook\":{\"url\":\"https://hooks.example.com/hook\"},\"lease_ttl_ms\":5000}"
+        let (status, _) = Client.put_subscription(c, "wh-1", cfg)?
+        assert status == 201u16
+        let _ = Client.append(c, "events/a", std.bytes.of_str("hello"), AppendOptions { content_type: .Some("text/plain"), ..AppendOptions.empty() })?
+        assert http.ClientStubCtrl.requests().len() == 1u64
+        let sub_json: str = Client.get_subscription(c, "wh-1")?
+        assert std.text.contains(sub_json.clone(), "\"status\":\"failed\"")
+        std.sys.Clock.Test.advance(std.time.millis(2000i64))
+        let _ = Client.get_subscription(c, "wh-1")?
+        assert http.ClientStubCtrl.requests().len() == 2u64
+    }
+}
+
+test "regression: client duplicate flag and claim worker escaping" {
+    provide { DurableStreamsApp("", TEST_SEED, "http://local"), http.Call.Loopback, http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c: Client = test_client()
+        let _ = Client.create(c, "events/a", CreateOptions { content_type: .Some("text/plain"), ..CreateOptions.empty() })?
+        let a1: AppendOutcome = Client.append(c, "events/a", std.bytes.of_str("one"), AppendOptions { content_type: .Some("text/plain"), ..AppendOptions.empty() })?
+        assert a1.status == 204u16 && !a1.duplicate
+        let _ = Client.create(c, "wake/pool", CreateOptions { content_type: .Some("application/json"), ..CreateOptions.empty() })?
+        let cfg: str = "{\"type\":\"pull-wake\",\"pattern\":\"events/*\",\"wake_stream\":\"wake/pool\",\"lease_ttl_ms\":5000}"
+        let (status, _) = Client.put_subscription(c, "sub-1", cfg)?
+        assert status == 201u16
+        let _ = Client.append(c, "events/a", std.bytes.of_str("two"), AppendOptions { content_type: .Some("text/plain"), ..AppendOptions.empty() })?
+        let worker: str = "w\"x\\y"
+        let (claim_status, claim_body) = Client.claim(c, "sub-1", worker.clone())?
+        assert claim_status == 200u16
+        let (claim2_status, claim2_body) = Client.claim(c, "sub-1", "other")?
+        assert claim2_status == 409u16
+        let claim2_json: std.json.Value = std.json.Value.parse(claim2_body)?
+        let holder: str = claim2_json.get("error")?.get("current_holder")?.as_str() ?? ""
+        assert holder == worker
+    }
+}
+
+test "property: claim body round-trips escaped workers" {
+    verify.property(seed: 902u64, trials: 100) { mut t =>
+        let n: u64 = t.draw<u64>() % 1000u64
+        let worker: str = "w\"${n}\\x\ny"
+        let obj = std.json.object()
+        obj.push("worker", std.json.Value.Str { value: worker.clone() })
+        let body: str = std.json.encode(obj.finish())
+        let bytes: Vec<u8> = std.bytes.of_str(body)
+        match parse_claim_body(bytes.view_of()) {
+            .Ok(w) => w == worker,
+            .Err(_) => false,
+        }
+    }
+}
+
+test "regression: fork creation is idempotent with omitted offset and inherited ttl" {
+    provide { std.sys.MemFs } {
+        let e: Engine = Engine.new_memory()
+        let src_opts: CreateOptions = CreateOptions { content_type: .Some("text/plain"), ttl_seconds: .Some(60u64), ..CreateOptions.empty() }
+        let _ = Engine.create(mut e, "src", src_opts, 1000u64)?
+        let _ = append_text(mut e, "src", "hello", 1001u64)?
+        let fork_opts: CreateOptions = CreateOptions { fork_from: .Some("src"), ..CreateOptions.empty() }
+        let first: CreateOutcome = Engine.create(mut e, "fork", fork_opts, 1002u64)?
+        assert first.status == 201u16 && first.meta.fork_offset == .Some(format_offset(5u64))
+        assert first.meta.ttl_seconds == .Some(60u64)
+        let retry: CreateOutcome = Engine.create(mut e, "fork", CreateOptions { fork_from: .Some("src"), ..CreateOptions.empty() }, 1003u64)?
+        assert retry.status == 200u16 && !retry.created
+        let explicit: CreateOutcome = Engine.create(mut e, "fork", CreateOptions { fork_from: .Some("src"), fork_offset: .Some(format_offset(5u64)), ..CreateOptions.empty() }, 1004u64)?
+        assert explicit.status == 200u16
+        let bad_ttl: Result<CreateOutcome, StreamError> = Engine.create(mut e, "fork", CreateOptions { fork_from: .Some("src"), ttl_seconds: .Some(30u64), ..CreateOptions.empty() }, 1005u64)
+        assert bad_ttl is .Err(err) && err.status == 409u16
+        let _ = append_text(mut e, "src", "!", 1006u64)?
+        let moved: Result<CreateOutcome, StreamError> = Engine.create(mut e, "fork", CreateOptions { fork_from: .Some("src"), ..CreateOptions.empty() }, 1007u64)
+        assert moved is .Err(err) && err.status == 409u16
+        let still: CreateOutcome = Engine.create(mut e, "fork", CreateOptions { fork_from: .Some("src"), fork_offset: .Some(format_offset(5u64)), ..CreateOptions.empty() }, 1008u64)?
+        assert still.status == 200u16
+    }
+}
+
+test "regression: live reads require an offset" {
+    let lp: http.Request = reg_request("GET /x?live=long-poll HTTP/1.1\r\nHost: x\r\n\r\n")?
+    assert parse_read_options(lp) is .Err(err) && err.status == 400u16 && err.code == "missing_offset"
+    let sse: http.Request = reg_request("GET /x?live=sse HTTP/1.1\r\nHost: x\r\n\r\n")?
+    assert parse_read_options(sse) is .Err(err) && err.status == 400u16 && err.code == "missing_offset"
+    let ok: http.Request = reg_request("GET /x?offset=now&live=long-poll HTTP/1.1\r\nHost: x\r\n\r\n")?
+    assert parse_read_options(ok)?.live is .LongPoll
+}

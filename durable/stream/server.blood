@@ -70,9 +70,32 @@ fn now_ms_from_clock() -> u64 needs { std.sys.Clock } {
     }
 }
 
-/// Collects the current tail of every stream linked by any subscription.
-fn collect_tails(mut st: ServerState) -> Map<str, str> needs { std.sys.Fs } {
+/// Collects the current tail of every live stream so glob subscriptions can
+/// eagerly backfill existing streams and pending checks see all links.
+fn collect_tails(mut st: ServerState, now_ms: u64) -> Map<str, str> needs { std.sys.Fs } {
     let tails: Map<str, str> = Map.new()
+    let paths_opt: Option<Vec<str>> = try { Option.Some<Vec<str>>(Store.list_paths(mut st.engine.store)?) } catch {
+        StreamError { .. } => Option.None<Vec<str>>,
+    }
+    match paths_opt {
+        .Some(paths) => {
+            for path in paths {
+                let meta_opt: Option<StreamMeta> = try { Store.peek_meta(st.engine.store, path.clone())? } catch {
+                    StreamError { .. } => Option.None<StreamMeta>,
+                }
+                match meta_opt {
+                    .Some(meta) => {
+                        if meta.deleted || meta_expired(meta.clone(), now_ms) {
+                            continue
+                        }
+                        tails.insert(path.clone(), meta.tail.clone())
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
     for entry in st.subs.subs.entries() {
         let sub: Subscription = entry.1.clone()
         for i in 0..sub.links.len() {
@@ -80,16 +103,56 @@ fn collect_tails(mut st: ServerState) -> Map<str, str> needs { std.sys.Fs } {
             if tails.contains(path.clone()) {
                 continue
             }
-            let tail_opt: Option<str> = try { Option.Some<str>(Engine.head(mut st.engine, path.clone(), 0u64)?.tail) } catch {
-                StreamError { .. } => Option.None<str>,
+            let meta_opt: Option<StreamMeta> = try { Store.peek_meta(st.engine.store, path.clone())? } catch {
+                StreamError { .. } => Option.None<StreamMeta>,
             }
-            match tail_opt {
-                .Some(t) => tails.insert(path, t),
+            match meta_opt {
+                .Some(meta) => {
+                    if meta.deleted || meta_expired(meta.clone(), now_ms) {
+                        continue
+                    }
+                    tails.insert(path.clone(), meta.tail.clone())
+                },
                 .None => {},
             }
         }
     }
     tails
+}
+
+fn has_due_lease(se: SubscriptionEngine, now_ms: u64) -> bool {
+    for entry in se.subs.entries() {
+        let sub: Subscription = entry.1.clone()
+        if sub.deleted || !sub.wake_in_flight {
+            continue
+        }
+        if sub.sub_type == "webhook" && sub.next_attempt_at_ms is .Some(_) {
+            continue
+        }
+        match sub.lease_deadline_ms {
+            .Some(d) => {
+                if d <= now_ms {
+                    return true
+                }
+            },
+            .None => {},
+        }
+    }
+    false
+}
+
+fn run_maintenance(mut st: ServerState, now_ms: u64) needs { std.sys.Fs, http.Client } {
+    if has_due_lease(st.subs, now_ms) {
+        let tails: Map<str, str> = collect_tails(mut st, now_ms)
+        let expired: Option<Vec<WakeAction>> = try { Option.Some<Vec<WakeAction>>(SubscriptionEngine.expire_leases(mut st.subs, tails, now_ms)?) } catch {
+            StreamError { .. } => Option.None<Vec<WakeAction>>,
+        }
+        match expired {
+            .Some(actions) => handle_wake_actions(mut st, actions, now_ms),
+            .None => {},
+        }
+    }
+    process_due_webhooks(mut st, now_ms)
 }
 
 fn ensure_wake_stream(mut st: ServerState, wake_stream: str, now_ms: u64) needs { std.sys.Fs } {
@@ -116,6 +179,22 @@ fn make_webhook_request(url: str, signature: str, body: str) -> http.ClientReque
     let with_ct: http.ClientRequest = base.with_header("Content-Type", "application/json") ?? http.ClientRequest.post(url.clone())
     let with_sig: http.ClientRequest = with_ct.with_header("Webhook-Signature", signature.clone()) ?? http.ClientRequest.post(url.clone())
     with_sig.with_text_body(body)
+}
+
+fn response_done(body: [u8]) -> bool {
+    let parsed: Option<std.json.Value> = try { Option.Some<std.json.Value>(std.json.Value.parse_bytes(body)?) } catch {
+        std.json.Bad { .. } => Option.None<std.json.Value>,
+    }
+    match parsed {
+        .Some(v) => match v.get_view("done") {
+            .Some(d) => match d {
+                .Bool { value } => value,
+                _ => false,
+            },
+            .None => false,
+        },
+        .None => false,
+    }
 }
 
 fn deliver_webhook(mut st: ServerState, sub_id: str, now_ms: u64) needs { std.sys.Fs, http.Client } {
@@ -150,8 +229,7 @@ fn deliver_webhook(mut st: ServerState, sub_id: str, now_ms: u64) needs { std.sy
     }
     match result {
         .Some(resp) => {
-            let resp_text: str = std.text.from_utf8_lossy(resp.body)
-            let done: bool = std.text.contains(resp_text.clone(), "\"done\":true") || std.text.contains(resp_text.clone(), "\"done\": true")
+            let done: bool = response_done(resp.body)
             if resp.status >= 200u16 && resp.status < 300u16 {
                 let mut_sub: Subscription = sub.clone()
                 mut_sub.status = "active"
@@ -162,7 +240,7 @@ fn deliver_webhook(mut st: ServerState, sub_id: str, now_ms: u64) needs { std.sy
                 }
                 if done {
                     let acks: Vec<(str, str)> = snapshot_acks(sub.clone())
-                    let tails: Map<str, str> = collect_tails(mut st)
+                    let tails: Map<str, str> = collect_tails(mut st, now_ms)
                     let ack_out: Option<AckOutcome> = try { Option.Some<AckOutcome>(SubscriptionEngine.ack(mut st.subs, sub_id.clone(), wake_id.clone(), sub.generation, .None, acks, true, tails, now_ms)?) } catch {
                         StreamError { .. } => Option.None<AckOutcome>,
                     }
@@ -186,17 +264,23 @@ fn deliver_webhook(mut st: ServerState, sub_id: str, now_ms: u64) needs { std.sy
 fn schedule_retry(mut st: ServerState, sub: Subscription, now_ms: u64) needs { std.sys.Fs } {
     let mut_sub: Subscription = sub
     mut_sub.status = "failed"
-    mut_sub.retry_attempt = mut_sub.retry_attempt + 1u64
+    mut_sub.retry_attempt = std.u64.saturating_add(mut_sub.retry_attempt, 1u64)
     let mut_backoff: u64 = 1000u64
     let shift: u64 = if mut_sub.retry_attempt > 6u64 { 6u64 } else { mut_sub.retry_attempt - 1u64 }
     for _ in 0..shift {
-        mut_backoff = mut_backoff * 2u64
+        mut_backoff = std.u64.saturating_mul(mut_backoff, 2u64)
     }
     if mut_backoff > 60000u64 {
         mut_backoff = 60000u64
     }
     let jitter: u64 = (now_ms % 200u64) * mut_backoff / 1000u64
-    mut_sub.next_attempt_at_ms = .Some(now_ms + mut_backoff + jitter)
+    mut_sub.next_attempt_at_ms = .Some(std.u64.saturating_add(std.u64.saturating_add(now_ms, mut_backoff), jitter))
+    mut_sub.holder = .None
+    mut_sub.wake_token = .None
+    mut_sub.wake_in_flight = false
+    mut_sub.lease_deadline_ms = .None
+    mut_sub.wake_id = .None
+    mut_sub.wake_snapshot = []
     let _ = try { SubscriptionEngine.save_with(mut st.subs, mut_sub)?; true } catch {
         StreamError { .. } => false,
     }
@@ -231,7 +315,7 @@ fn process_due_webhooks(mut st: ServerState, now_ms: u64) needs { std.sys.Fs, ht
     let ids: Vec<str> = []
     for entry in st.subs.subs.entries() {
         let sub: Subscription = entry.1.clone()
-        if sub.deleted || sub.sub_type != "webhook" || !sub.wake_in_flight {
+        if sub.deleted || sub.sub_type != "webhook" {
             continue
         }
         match sub.next_attempt_at_ms {
@@ -243,7 +327,31 @@ fn process_due_webhooks(mut st: ServerState, now_ms: u64) needs { std.sys.Fs, ht
             .None => {},
         }
     }
+    if ids.len() == 0u64 {
+        return
+    }
+    let tails: Map<str, str> = collect_tails(mut st, now_ms)
     for id in ids {
+        let sub_opt: Option<Subscription> = try { Option.Some<Subscription>(SubscriptionEngine.get(st.subs, id.clone())?) } catch {
+            StreamError { .. } => Option.None<Subscription>,
+        }
+        let sub: Subscription = match sub_opt {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if sub.deleted || sub.sub_type != "webhook" {
+            continue
+        }
+        let mut_sub: Subscription = sub
+        if !mut_sub.wake_in_flight {
+            mut_sub = start_wake(mut st.subs, move mut_sub, now_ms)
+            let snapshot: Vec<StreamLink> = subscription_snapshot(mut_sub.clone(), tails.clone())
+            mut_sub.wake_snapshot = snapshot
+        }
+        mut_sub.next_attempt_at_ms = .None
+        let _ = try { SubscriptionEngine.save_with(mut st.subs, mut_sub)?; true } catch {
+            StreamError { .. } => false,
+        }
         deliver_webhook(mut st, id, now_ms)
     }
 }
@@ -292,6 +400,13 @@ fn subscription_response_status(status: u16, se: SubscriptionEngine, sub: Subscr
         .with_header("Cache-Control", "no-store")
 }
 
+fn require_bearer(req: http.Request) -> Result<str, http.Response> {
+    match req.bearer() {
+        .Some(t) => .Ok(t),
+        .None => .Err(json_error(401u16, "unauthorized", "Authorization: Bearer token is required")),
+    }
+}
+
 fn handle_ds(mut st: ServerState, mut req: http.Request, segs: Vec<str>, now_ms: u64) -> http.Response needs { std.sys.Fs, http.Client } {
     if segs.len() == 2u64 && segs[1] == "jwks.json" {
         if req.method() is .Get {
@@ -303,7 +418,7 @@ fn handle_ds(mut st: ServerState, mut req: http.Request, segs: Vec<str>, now_ms:
         return json_error(404u16, "not_found", "unknown __ds endpoint")
     }
     let id: str = segs[2].clone()
-    let tails: Map<str, str> = collect_tails(mut st)
+    let tails: Map<str, str> = collect_tails(mut st, now_ms)
     if segs.len() == 3u64 {
         match req.method() {
             .Put => {
@@ -366,8 +481,11 @@ fn handle_ds(mut st: ServerState, mut req: http.Request, segs: Vec<str>, now_ms:
             .Ok(v) => v,
             .Err(err) => return error_response(err),
         }
-        let token: Option<str> = req.bearer()
-        match SubscriptionEngine.ack(mut st.subs, id.clone(), wake_id, generation, token, acks, done, tails, now_ms) {
+        let token: str = match require_bearer(req) {
+            .Ok(t) => t,
+            .Err(resp) => return resp,
+        }
+        match SubscriptionEngine.ack(mut st.subs, id.clone(), wake_id, generation, .Some(token), acks, done, tails, now_ms) {
             .Ok(out) => {
                 if out.ok && out.next_wake {
                     dispatch_wake(mut st, id.clone(), now_ms)
@@ -399,8 +517,11 @@ fn handle_ds(mut st: ServerState, mut req: http.Request, segs: Vec<str>, now_ms:
             .Ok(v) => v,
             .Err(err) => return error_response(err),
         }
-        let token: Option<str> = req.bearer()
-        match SubscriptionEngine.ack(mut st.subs, id.clone(), wake_id, generation, token, acks, done, tails, now_ms) {
+        let token: str = match require_bearer(req) {
+            .Ok(t) => t,
+            .Err(resp) => return resp,
+        }
+        match SubscriptionEngine.ack(mut st.subs, id.clone(), wake_id, generation, .Some(token), acks, done, tails, now_ms) {
             .Ok(out) => {
                 if out.ok && out.next_wake {
                     dispatch_wake(mut st, id.clone(), now_ms)
@@ -419,8 +540,11 @@ fn handle_ds(mut st: ServerState, mut req: http.Request, segs: Vec<str>, now_ms:
             .Ok(v) => v,
             .Err(err) => return error_response(err),
         }
-        let token: Option<str> = req.bearer()
-        match SubscriptionEngine.release(mut st.subs, id.clone(), wake_id, generation, token, tails, now_ms) {
+        let token: str = match require_bearer(req) {
+            .Ok(t) => t,
+            .Err(resp) => return resp,
+        }
+        match SubscriptionEngine.release(mut st.subs, id.clone(), wake_id, generation, .Some(token), tails, now_ms) {
             .Ok(out) => {
                 if out.ok && out.next_wake {
                     dispatch_wake(mut st, id.clone(), now_ms)
@@ -473,8 +597,8 @@ fn handle_stream(mut st: ServerState, mut req: http.Request, stream_path: str, n
             let outcome: Result<AppendOutcome, StreamError> = Engine.append(mut st.engine, stream_path.clone(), body, opts, now_ms)
             match outcome {
                 .Ok(out) => {
-                    if out.status == 200u16 || out.status == 204u16 {
-                        let tails: Map<str, str> = collect_tails(mut st)
+                    if (out.status == 200u16 || out.status == 204u16) && !out.duplicate {
+                        let tails: Map<str, str> = collect_tails(mut st, now_ms)
                         let actions: Option<Vec<WakeAction>> = try { Option.Some<Vec<WakeAction>>(SubscriptionEngine.on_append(mut st.subs, stream_path.clone(), tail_before, out.next_offset.clone(), tails, now_ms)?) } catch {
                             StreamError { .. } => Option.None<Vec<WakeAction>>,
                         }
@@ -505,40 +629,31 @@ fn handle_stream(mut st: ServerState, mut req: http.Request, stream_path: str, n
                     }
                 },
                 .LongPoll => {
-                    let deadline: u64 = now_ms + opts.timeout_ms
-                    let mut_now: u64 = now_ms
-                    loop {
-                        let read_opts: ReadOptions = ReadOptions { offset: opts.offset.clone(), live: .LongPoll, cursor: opts.cursor.clone(), if_none_match: .None, timeout_ms: opts.timeout_ms }
-                        let outcome: Result<ReadOutcome, StreamError> = Engine.read(mut st.engine, stream_path.clone(), read_opts, mut_now)
-                        match outcome {
-                            .Err(err) => return error_response(err),
-                            .Ok(out) => {
-                                if out.body.len() > 0u64 {
-                                    return read_response(out)
-                                }
-                                if out.closed {
-                                    let resp: http.Response = http.Response.empty(204u16)
-                                        .with_header("Stream-Next-Offset", out.next_offset.clone())
-                                        .with_header("Stream-Up-To-Date", "true")
-                                        .with_header("Stream-Closed", "true")
-                                        .with_header("Cache-Control", "no-store")
-                                    return resp
-                                }
-                                if mut_now >= deadline {
-                                    let resp: http.Response = http.Response.empty(204u16)
-                                        .with_header("Stream-Next-Offset", out.next_offset.clone())
-                                        .with_header("Stream-Up-To-Date", "true")
-                                        .with_header("Cache-Control", "no-store")
-                                    let resp2: http.Response = match out.cursor {
-                                        .Some(c) => resp.with_header("Stream-Cursor", c),
-                                        .None => resp,
-                                    }
-                                    return resp2
-                                }
-                                std.sys.Clock.sleep(std.time.millis(5i64))
-                                mut_now = now_ms_from_clock()
-                            },
-                        }
+                    let read_opts: ReadOptions = ReadOptions { offset: opts.offset.clone(), live: .LongPoll, cursor: opts.cursor.clone(), if_none_match: .None, timeout_ms: opts.timeout_ms }
+                    match Engine.read(mut st.engine, stream_path.clone(), read_opts, now_ms) {
+                        .Err(err) => return error_response(err),
+                        .Ok(out) => {
+                            if read_has_data(out.clone()) {
+                                return read_response(out)
+                            }
+                            if out.closed {
+                                let resp: http.Response = http.Response.empty(204u16)
+                                    .with_header("Stream-Next-Offset", out.next_offset.clone())
+                                    .with_header("Stream-Up-To-Date", "true")
+                                    .with_header("Stream-Closed", "true")
+                                    .with_header("Cache-Control", "no-store")
+                                return resp
+                            }
+                            let resp: http.Response = http.Response.empty(204u16)
+                                .with_header("Stream-Next-Offset", out.next_offset.clone())
+                                .with_header("Stream-Up-To-Date", "true")
+                                .with_header("Cache-Control", "no-store")
+                            let resp2: http.Response = match out.cursor {
+                                .Some(c) => resp.with_header("Stream-Cursor", c),
+                                .None => resp,
+                            }
+                            return resp2
+                        },
                     }
                 },
                 .CatchUp => {
@@ -566,7 +681,7 @@ fn handle_stream(mut st: ServerState, mut req: http.Request, stream_path: str, n
 }
 
 fn handle_inner(mut st: ServerState, mut req: http.Request, now_ms: u64) -> http.Response needs { std.sys.Clock, std.sys.Fs, http.Client } {
-    process_due_webhooks(mut st, now_ms)
+    run_maintenance(mut st, now_ms)
     let path: str = std.text.from_utf8_lossy(req.path())
     let segs: Vec<str> = path_segments(path.clone())
     if segs.len() > 0u64 && segs[0] == "__ds" {
@@ -574,6 +689,61 @@ fn handle_inner(mut st: ServerState, mut req: http.Request, now_ms: u64) -> http
     }
     let stream_path: str = if std.text.starts_with(path.clone(), "/") { path[1..].clone() } else { path.clone() }
     handle_stream(mut st, mut req, stream_path, now_ms)
+}
+
+fn long_poll_shared(state: std.sync.Shared<std.sync.Mutex<ServerState>>, stream_path: str, opts: ReadOptions, start_now_ms: u64) -> http.Response needs { std.sys.Clock, std.sys.Fs, http.Client } {
+    let deadline: u64 = std.u64.saturating_add(start_now_ms, opts.timeout_ms)
+    let mut_now: u64 = start_now_ms
+    let mut_offset: Option<str> = opts.offset.clone()
+    let mut_resolved: bool = false
+    loop {
+        let outcome_res: Result<ReadOutcome, StreamError> = std.sync.Shared.with_mutex<ServerState, Result<ReadOutcome, StreamError>>(state, { mut st: ServerState =>
+            ServerState.ensure_loaded(mut st)
+            run_maintenance(mut st, mut_now)
+            let read_opts: ReadOptions = ReadOptions { offset: mut_offset.clone(), live: .LongPoll, cursor: opts.cursor.clone(), if_none_match: .None, timeout_ms: opts.timeout_ms }
+            Engine.read(mut st.engine, stream_path.clone(), read_opts, mut_now)
+        })
+        match outcome_res {
+            .Err(err) => return error_response(err),
+            .Ok(out) => {
+                if !mut_resolved {
+                    match opts.offset {
+                        .Some(off) => {
+                            if off == OFFSET_NOW {
+                                mut_offset = .Some(out.next_offset.clone())
+                            }
+                        },
+                        .None => {},
+                    }
+                    mut_resolved = true
+                }
+                if read_has_data(out.clone()) {
+                    return read_response(out)
+                }
+                if out.closed {
+                    let resp: http.Response = http.Response.empty(204u16)
+                        .with_header("Stream-Next-Offset", out.next_offset.clone())
+                        .with_header("Stream-Up-To-Date", "true")
+                        .with_header("Stream-Closed", "true")
+                        .with_header("Cache-Control", "no-store")
+                    return resp
+                }
+                if mut_now >= deadline {
+                    let resp: http.Response = http.Response.empty(204u16)
+                        .with_header("Stream-Next-Offset", out.next_offset.clone())
+                        .with_header("Stream-Up-To-Date", "true")
+                        .with_header("Cache-Control", "no-store")
+                    let resp2: http.Response = match out.cursor {
+                        .Some(c) => resp.with_header("Stream-Cursor", c),
+                        .None => resp,
+                    }
+                    return resp2
+                }
+                std.sys.Clock.sleep(std.time.millis(5i64))
+                mut_now = now_ms_from_clock()
+            },
+        }
+    }
 }
 
 /// The `http.App` layer serving Durable Streams. `root` empty selects an
@@ -594,6 +764,18 @@ pub layer DurableStreamsApp(move root: str, move seed: [u8; 32], move base_url: 
             return res
         }
         let now_ms: u64 = now_ms_from_clock()
+        if req.method() is .Get {
+            match parse_read_options(req) {
+                .Ok(opts) => {
+                    if opts.live is .LongPoll {
+                        let path: str = std.text.from_utf8_lossy(req.path())
+                        let stream_path: str = if std.text.starts_with(path.clone(), "/") { path[1..].clone() } else { path.clone() }
+                        return long_poll_shared(state, stream_path, opts, now_ms)
+                    }
+                },
+                .Err(_) => {},
+            }
+        }
         std.sync.Shared.with_mutex<ServerState, http.Response>(state, { mut st: ServerState =>
             ServerState.ensure_loaded(mut st)
             handle_inner(mut st, mut req, now_ms)
@@ -645,6 +827,7 @@ pub layer DurableStreamsExchange(move root: str, move seed: [u8; 32], move base_
         if segs.len() > 0u64 && segs[0] == "__ds" {
             let resp: http.Response = std.sync.Shared.with_mutex<ServerState, http.Response>(state, { mut st: ServerState =>
                 ServerState.ensure_loaded(mut st)
+                run_maintenance(mut st, now_ms)
                 handle_ds(mut st, mut req, segs, now_ms)
             })
             return http.Outcome.Reply(resp)
@@ -656,7 +839,7 @@ pub layer DurableStreamsExchange(move root: str, move seed: [u8; 32], move base_
                     if opts.live is .Sse {
                         let opened: Result<SseLive, StreamError> = std.sync.Shared.with_mutex<ServerState, Result<SseLive, StreamError>>(state, { mut st: ServerState =>
                             ServerState.ensure_loaded(mut st)
-                            process_due_webhooks(mut st, now_ms)
+                            run_maintenance(mut st, now_ms)
                             Engine.sse_live_open(mut st.engine, stream_path.clone(), opts.offset.clone(), opts.cursor.clone(), now_ms, opts.timeout_ms)
                         })
                         match opened {
@@ -670,13 +853,16 @@ pub layer DurableStreamsExchange(move root: str, move seed: [u8; 32], move base_
                             .Err(err) => return http.Outcome.Reply(error_response(err)),
                         }
                     }
+                    if opts.live is .LongPoll {
+                        return http.Outcome.Reply(long_poll_shared(state, stream_path, opts, now_ms))
+                    }
                 },
                 .Err(_) => {},
             }
         }
         let resp: http.Response = std.sync.Shared.with_mutex<ServerState, http.Response>(state, { mut st: ServerState =>
             ServerState.ensure_loaded(mut st)
-            process_due_webhooks(mut st, now_ms)
+            run_maintenance(mut st, now_ms)
             handle_stream(mut st, mut req, stream_path, now_ms)
         })
         http.Outcome.Reply(resp)

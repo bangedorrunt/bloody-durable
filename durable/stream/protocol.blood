@@ -144,11 +144,7 @@ fn header_true(req: http.Request, name: str) -> Result<bool, StreamError> {
         .None => .Ok(false),
         .Some(v) => {
             let lower: str = std.text.ascii_lower_str(std.text.trim(v))
-            if lower == "true" {
-                .Ok(true)
-            } else {
-                .Err(err_bad_request("invalid_header", "${name} must be true when present"))
-            }
+            .Ok(lower == "true")
         },
     }
 }
@@ -270,12 +266,15 @@ pub fn parse_read_options(req: http.Request) -> Result<ReadOptions, StreamError>
         } else if key == "timeout" {
             match parse_strict_u64(value.clone()) {
                 .Some(n) => {
-                    mut_timeout_ms = n * 1000u64
+                    mut_timeout_ms = std.u64.saturating_mul(n, 1000u64)
                     mut_timeout_set = true
                 },
                 .None => return .Err(err_bad_request("invalid_timeout", "timeout must be a non-negative integer")),
             }
         }
+    }
+    if !(mut_live is .CatchUp) && mut_offset is .None {
+        return .Err(err_bad_request("missing_offset", "offset is required for live reads"))
     }
     let if_none_match: Option<str> = req.header("If-None-Match")
     let timeout_ms: u64 = if mut_timeout_set {
@@ -354,10 +353,14 @@ pub fn read_response(outcome: ReadOutcome) -> http.Response {
         } else {
             resp3
         }
+        let resp5: http.Response = match outcome.cursor {
+            .Some(c) => resp4.with_header("Stream-Cursor", c),
+            .None => resp4,
+        }
         return if outcome.closed {
-            resp4.with_header("Stream-Closed", "true")
+            resp5.with_header("Stream-Closed", "true")
         } else {
-            resp4
+            resp5
         }
     }
     let resp: http.Response = http.Response.bytes(outcome.status, outcome.body.clone())
@@ -450,7 +453,13 @@ pub fn parse_claim_body(body: [u8]) -> Result<str, StreamError> {
     }
     match value.get_view("worker") {
         .Some(v) => match v {
-            .Str { value } => .Ok(value.clone()),
+            .Str { value } => {
+                if value.len() == 0u64 {
+                    .Err(err_bad_request("invalid_worker", "worker must not be empty"))
+                } else {
+                    .Ok(value.clone())
+                }
+            },
             _ => .Err(err_bad_request("invalid_worker", "worker must be a string")),
         },
         .None => .Err(err_bad_request("missing_worker", "worker is required")),

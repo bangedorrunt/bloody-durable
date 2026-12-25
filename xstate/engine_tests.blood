@@ -1117,3 +1117,30 @@ test "partial rejection emits the rejection effect after accepted transition eff
     assert out2.state.matches(m, "r2.d")
     assert effect_names(out2.effects) == ["moved", "emit"]
 }
+
+test "expression arithmetic overflows to f64 instead of trapping" {
+    let ev = xstate.Event.new("go")
+    let max = xstate.Expr.Literal { value: std.json.Value.from_i64(std.i64.MAX) }
+    let min = xstate.Expr.Literal { value: std.json.Value.from_i64(std.i64.MIN) }
+    let one = xstate.Expr.Literal { value: std.json.Value.from_i64(1) }
+    let two = xstate.Expr.Literal { value: std.json.Value.from_i64(2) }
+    let neg_one = xstate.Expr.Literal { value: std.json.Value.from_i64(-1) }
+
+    let add = xstate.eval(xstate.Expr.Call { op: .Add, args: [max.clone(), one.clone()] }, .Null, ev.clone(), .Null)
+    assert add.as_f64() is .Some(f) && f > 9.0e18
+    let sub = xstate.eval(xstate.Expr.Call { op: .Sub, args: [min.clone(), one.clone()] }, .Null, ev.clone(), .Null)
+    assert sub.as_f64() is .Some(f) && f < -9.0e18
+    let mul = xstate.eval(xstate.Expr.Call { op: .Mul, args: [max.clone(), two.clone()] }, .Null, ev.clone(), .Null)
+    assert mul.as_f64() is .Some(f) && f > 1.0e19
+    let neg = xstate.eval(xstate.Expr.Call { op: .Neg, args: [min.clone()] }, .Null, ev.clone(), .Null)
+    assert neg.as_f64() is .Some(f) && f > 9.0e18
+    let div = xstate.eval(xstate.Expr.Call { op: .Div, args: [min.clone(), neg_one.clone()] }, .Null, ev.clone(), .Null)
+    assert div.as_f64() is .Some(f) && f > 9.0e18
+    let rem = xstate.eval(xstate.Expr.Call { op: .Mod, args: [min.clone(), neg_one.clone()] }, .Null, ev.clone(), .Null)
+    assert rem.as_f64() is .Some(f) && f == 0.0
+    let fmod = xstate.eval(xstate.Expr.Call { op: .Mod, args: [
+        xstate.Expr.Literal { value: std.json.Value.from_f64(7.5) },
+        xstate.Expr.Literal { value: std.json.Value.from_f64(2.0) },
+    ] }, .Null, ev.clone(), .Null)
+    assert fmod.as_f64() is .Some(f) && f == 1.5
+}

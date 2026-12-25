@@ -85,6 +85,105 @@ pub fn SubscriptionConfig.empty() -> SubscriptionConfig {
     }
 }
 
+fn is_loopback_v4(host: str) -> bool {
+    if !std.text.starts_with(host.clone(), "127.0.0.") {
+        return false
+    }
+    let parts: Vec<str> = std.text.split(host, ".")
+    if parts.len() != 4u64 {
+        return false
+    }
+    for p in parts {
+        if parse_strict_u64(p) is .None {
+            return false
+        }
+    }
+    true
+}
+
+fn webhook_url_error(url: str) -> Option<StreamError> {
+    let lower: str = std.text.ascii_lower_str(url.clone())
+    let scheme_https: bool = std.text.starts_with(lower.clone(), "https://")
+    let rest: str = if scheme_https {
+        url[8..].clone()
+    } else if std.text.starts_with(lower.clone(), "http://") {
+        url[7..].clone()
+    } else {
+        return .Some(err_bad_request("invalid_webhook_url", "webhook.url must be an http(s) URL"))
+    }
+    let mut_end: u64 = rest.len()
+    for i in 0..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            mut_end = i
+            break
+        }
+    }
+    let authority: str = rest[0..mut_end].clone()
+    if authority.len() == 0u64 {
+        return .Some(err_bad_request("invalid_webhook_url", "webhook.url must include a host"))
+    }
+    if std.text.contains(authority.clone(), "@") {
+        return .Some(err_bad_request("invalid_webhook_url", "webhook.url must not include userinfo"))
+    }
+    let host: str = if std.text.starts_with(authority.clone(), "[") {
+        let close_opt: Option<u64> = try { Option.Some<u64>(std.text.find(authority.clone(), "]")?) } catch {
+            std.NotFound { .. } => Option.None<u64>,
+        }
+        match close_opt {
+            .Some(close) => authority[1..close].clone(),
+            .None => return .Some(err_bad_request("invalid_webhook_url", "webhook.url has an invalid host")),
+        }
+    } else {
+        let mut_colon: Option<u64> = .None
+        for i in 0..authority.len() {
+            if authority.byte(i) == ':' {
+                mut_colon = .Some(i)
+                break
+            }
+        }
+        match mut_colon {
+            .Some(i) => authority[0..i].clone(),
+            .None => authority.clone(),
+        }
+    }
+    let host_lower: str = std.text.ascii_lower_str(host.clone())
+    if host_lower.len() == 0u64 {
+        return .Some(err_bad_request("invalid_webhook_url", "webhook.url must include a host"))
+    }
+    let is_localhost: bool = host_lower == "localhost" || is_loopback_v4(host_lower.clone())
+    if !scheme_https && !is_localhost {
+        return .Some(err_bad_request("invalid_webhook_url", "webhook.url must use https (http is allowed only for localhost)"))
+    }
+    if is_localhost {
+        return .None
+    }
+    if host_lower == "0.0.0.0" || host_lower == "::" || host_lower == "::1" {
+        return .Some(err_bad_request("invalid_webhook_url", "webhook.url must not target a loopback or unspecified address"))
+    }
+    let is_ipv6: bool = std.text.contains(host_lower.clone(), ":")
+    if std.text.starts_with(host_lower.clone(), "10.") || std.text.starts_with(host_lower.clone(), "192.168.") || std.text.starts_with(host_lower.clone(), "169.254.") || (is_ipv6 && (std.text.starts_with(host_lower.clone(), "fe80:") || std.text.starts_with(host_lower.clone(), "fc") || std.text.starts_with(host_lower.clone(), "fd"))) {
+        return .Some(err_bad_request("invalid_webhook_url", "webhook.url must not target a private or link-local address"))
+    }
+    if std.text.starts_with(host_lower.clone(), "172.") {
+        let parts: Vec<str> = std.text.split(host_lower.clone(), ".")
+        if parts.len() >= 2u64 {
+            match parse_strict_u64(parts[1].clone()) {
+                .Some(n) => {
+                    if n >= 16u64 && n <= 31u64 {
+                        return .Some(err_bad_request("invalid_webhook_url", "webhook.url must not target a private address"))
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    if std.text.ends_with(host_lower.clone(), ".local") || std.text.ends_with(host_lower.clone(), ".internal") {
+        return .Some(err_bad_request("invalid_webhook_url", "webhook.url must not target a local network host"))
+    }
+    .None
+}
+
 /// Validates a subscription configuration and returns its normalized hash.
 pub fn subscription_config_hash(cfg: SubscriptionConfig) -> Result<str, StreamError> {
     if cfg.sub_type != "webhook" && cfg.sub_type != "pull-wake" {
@@ -102,6 +201,10 @@ pub fn subscription_config_hash(cfg: SubscriptionConfig) -> Result<str, StreamEr
             .Some(url) => {
                 if url.len() == 0u64 {
                     return .Err(err_bad_request("missing_webhook_url", "webhook.url is required for webhook subscriptions"))
+                }
+                match webhook_url_error(url.clone()) {
+                    .Some(err) => return .Err(err),
+                    .None => {},
                 }
             },
             .None => return .Err(err_bad_request("missing_webhook_url", "webhook.url is required for webhook subscriptions")),
@@ -683,7 +786,7 @@ pub fn SubscriptionEngine.on_stream_created(mut se: SubscriptionEngine, path: st
 }
 
 fn next_wake_id(mut se: SubscriptionEngine, sub_id: str, now_ms: u64) -> str {
-    se.wake_counter = se.wake_counter + 1u64
+    se.wake_counter = std.u64.saturating_add(se.wake_counter, 1u64)
     "w_${sub_id}_${se.wake_counter}_${now_ms}"
 }
 
@@ -695,15 +798,26 @@ fn wake_token(se: SubscriptionEngine, sub_id: str, generation: u64, wake_id: str
 }
 
 fn start_wake(mut se: SubscriptionEngine, move mut_sub: Subscription, now_ms: u64) -> Subscription {
-    mut_sub.generation = mut_sub.generation + 1u64
+    mut_sub.generation = std.u64.saturating_add(mut_sub.generation, 1u64)
     let wake_id: str = next_wake_id(mut se, mut_sub.id.clone(), now_ms)
     let token: str = wake_token(se, mut_sub.id.clone(), mut_sub.generation, wake_id.clone())
     mut_sub.wake_id = .Some(wake_id)
     mut_sub.wake_token = .Some(token)
     mut_sub.wake_in_flight = true
     mut_sub.holder = .None
-    mut_sub.lease_deadline_ms = .Some(now_ms + mut_sub.lease_ttl_ms)
+    mut_sub.lease_deadline_ms = if mut_sub.sub_type == "webhook" {
+        .Some(std.u64.saturating_add(now_ms, mut_sub.lease_ttl_ms))
+    } else {
+        .None
+    }
     mut_sub.wake_snapshot = []
+    mut_sub
+}
+
+fn reset_retry(move mut_sub: Subscription) -> Subscription {
+    mut_sub.status = "active"
+    mut_sub.retry_attempt = 0u64
+    mut_sub.next_attempt_at_ms = .None
     mut_sub
 }
 
@@ -956,7 +1070,7 @@ pub fn SubscriptionEngine.on_append(mut se: SubscriptionEngine, stream_path: str
         let idle: bool = !mut_sub.wake_in_flight && mut_sub.holder is .None
         let pending: bool = subscription_pending(mut_sub.clone(), mut_tails.clone())
         if idle && pending {
-            mut_sub = start_wake(mut se, move mut_sub, now_ms)
+            mut_sub = reset_retry(start_wake(mut se, move mut_sub, now_ms))
             let snapshot: Vec<StreamLink> = subscription_snapshot(mut_sub.clone(), mut_tails.clone())
             mut_sub.wake_snapshot = snapshot.clone()
             match wake_action(se, mut_sub.clone(), snapshot, now_ms) {
@@ -979,6 +1093,9 @@ pub fn SubscriptionEngine.claim(mut se: SubscriptionEngine, id: str, worker: str
     let mut_sub: Subscription = sub
     if mut_sub.sub_type != "pull-wake" {
         return .Err(err_bad_request("not_pull_wake", "claim is only valid for pull-wake subscriptions"))
+    }
+    if worker.len() == 0u64 {
+        return .Err(err_bad_request("invalid_worker", "worker must not be empty"))
     }
     if mut_sub.holder is .Some(h) {
         let deadline: u64 = mut_sub.lease_deadline_ms ?? 0u64
@@ -1019,7 +1136,7 @@ pub fn SubscriptionEngine.claim(mut se: SubscriptionEngine, id: str, worker: str
                 current_holder: .None,
             })
         }
-        mut_sub = start_wake(mut se, move mut_sub, now_ms)
+        mut_sub = reset_retry(start_wake(mut se, move mut_sub, now_ms))
     }
     let wake_id: str = match mut_sub.wake_id {
         .Some(w) => w.clone(),
@@ -1030,7 +1147,7 @@ pub fn SubscriptionEngine.claim(mut se: SubscriptionEngine, id: str, worker: str
         .None => "",
     }
     mut_sub.holder = .Some(worker.clone())
-    mut_sub.lease_deadline_ms = .Some(now_ms + mut_sub.lease_ttl_ms)
+    mut_sub.lease_deadline_ms = .Some(std.u64.saturating_add(now_ms, mut_sub.lease_ttl_ms))
     let snapshot: Vec<StreamLink> = subscription_snapshot(mut_sub.clone(), tails.clone())
     mut_sub.wake_snapshot = snapshot.clone()
     se.subs.insert(id.clone(), mut_sub.clone())
@@ -1058,12 +1175,27 @@ fn fenced_outcome(sub: Subscription) -> AckOutcome {
     }
 }
 
-fn validate_fence(sub: Subscription, wake_id: str, generation: u64, token: Option<str>) -> bool {
+fn validate_fence(sub: Subscription, wake_id: str, generation: u64, token: Option<str>, now_ms: u64) -> bool {
     if sub.deleted {
         return false
     }
     if !sub.wake_in_flight {
         return false
+    }
+    if sub.sub_type == "pull-wake" && sub.holder is .None {
+        return false
+    }
+    match sub.lease_deadline_ms {
+        .Some(d) => {
+            if now_ms >= d {
+                return false
+            }
+        },
+        .None => {
+            if sub.sub_type == "webhook" {
+                return false
+            }
+        },
     }
     match sub.wake_id {
         .Some(w) => {
@@ -1118,12 +1250,12 @@ pub fn SubscriptionEngine.ack(mut se: SubscriptionEngine, id: str, wake_id: str,
         .Some(s) => s,
         .None => return .Err(err_not_found(id)),
     }
-    if !validate_fence(sub.clone(), wake_id.clone(), generation, token) {
+    if !validate_fence(sub.clone(), wake_id.clone(), generation, token, now_ms) {
         return .Ok(fenced_outcome(sub))
     }
     let mut_sub: Subscription = apply_acks(move sub, acks)
     if !done {
-        mut_sub.lease_deadline_ms = .Some(now_ms + mut_sub.lease_ttl_ms)
+        mut_sub.lease_deadline_ms = .Some(std.u64.saturating_add(now_ms, mut_sub.lease_ttl_ms))
         se.subs.insert(id.clone(), mut_sub.clone())
         SubscriptionEngine.save(se)?
         return .Ok(AckOutcome { ok: true, next_wake: false, fenced: false, error_code: "", current_holder: mut_sub.holder, generation: mut_sub.generation })
@@ -1135,7 +1267,9 @@ pub fn SubscriptionEngine.ack(mut se: SubscriptionEngine, id: str, wake_id: str,
     let pending: bool = subscription_pending(mut_sub.clone(), tails.clone())
     let mut_next_wake: bool = false
     if pending {
-        mut_sub = start_wake(mut se, move mut_sub, now_ms)
+        mut_sub = reset_retry(start_wake(mut se, move mut_sub, now_ms))
+        let snapshot: Vec<StreamLink> = subscription_snapshot(mut_sub.clone(), tails.clone())
+        mut_sub.wake_snapshot = snapshot
         mut_next_wake = true
     }
     se.subs.insert(id.clone(), mut_sub.clone())
@@ -1152,7 +1286,7 @@ pub fn SubscriptionEngine.release(mut se: SubscriptionEngine, id: str, wake_id: 
         .Some(s) => s,
         .None => return .Err(err_not_found(id)),
     }
-    if !validate_fence(sub.clone(), wake_id, generation, token) {
+    if !validate_fence(sub.clone(), wake_id, generation, token, now_ms) {
         return .Ok(fenced_outcome(sub))
     }
     let mut_sub: Subscription = sub
@@ -1163,7 +1297,9 @@ pub fn SubscriptionEngine.release(mut se: SubscriptionEngine, id: str, wake_id: 
     let pending: bool = subscription_pending(mut_sub.clone(), tails.clone())
     let mut_next_wake: bool = false
     if pending {
-        mut_sub = start_wake(mut se, move mut_sub, now_ms)
+        mut_sub = reset_retry(start_wake(mut se, move mut_sub, now_ms))
+        let snapshot: Vec<StreamLink> = subscription_snapshot(mut_sub.clone(), tails.clone())
+        mut_sub.wake_snapshot = snapshot
         mut_next_wake = true
     }
     se.subs.insert(id.clone(), mut_sub.clone())
@@ -1188,10 +1324,17 @@ pub fn SubscriptionEngine.expire_leases(mut se: SubscriptionEngine, tails: Map<s
             .Some(s) => s,
             .None => continue,
         }
-        if sub.deleted || sub.holder is .None {
+        if sub.deleted || !sub.wake_in_flight {
             continue
         }
-        let deadline: u64 = sub.lease_deadline_ms ?? 0u64
+        if sub.sub_type == "webhook" && sub.next_attempt_at_ms is .Some(_) {
+            continue
+        }
+        let deadline_opt: Option<u64> = sub.lease_deadline_ms
+        let deadline: u64 = match deadline_opt {
+            .Some(d) => d,
+            .None => continue,
+        }
         if deadline > now_ms {
             continue
         }
@@ -1202,7 +1345,7 @@ pub fn SubscriptionEngine.expire_leases(mut se: SubscriptionEngine, tails: Map<s
         mut_sub.lease_deadline_ms = .None
         let pending: bool = subscription_pending(mut_sub.clone(), tails.clone())
         if pending {
-            mut_sub = start_wake(mut se, move mut_sub, now_ms)
+            mut_sub = reset_retry(start_wake(mut se, move mut_sub, now_ms))
             let snapshot: Vec<StreamLink> = subscription_snapshot(mut_sub.clone(), tails.clone())
             mut_sub.wake_snapshot = snapshot.clone()
             match wake_action(se, mut_sub.clone(), snapshot, now_ms) {

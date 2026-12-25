@@ -1,0 +1,49 @@
+namespace durable.workflow
+
+fn wf_reg_signal_park(mut ctx: WfCtx) -> Result<str, str> {
+    let a: Option<str> = ctx.signal("a")
+    if ctx.attempt() == 1u64 {
+        let _ = ctx.sleep(1000u64)
+        return .Ok("")
+    }
+    let b: Option<str> = ctx.signal("b")
+    .Ok("${a ?? ""}|${b ?? ""}")
+}
+
+fn wf_reg_signal_retry(mut ctx: WfCtx) -> Result<str, str> {
+    let a: Option<str> = ctx.signal("a")
+    if ctx.attempt() == 1u64 {
+        return .Err("retry")
+    }
+    let b: Option<str> = ctx.signal("b")
+    .Ok("${a ?? ""}|${b ?? ""}")
+}
+
+test "regression: workflow consumes only signals the handler used" {
+    provide { std.sys.MemFs } {
+        let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let def: WorkflowDef = def_hello()
+        let opts: durable.execution.StartOptions = durable.execution.StartOptions { max_attempts: 4u64, lease_ms: 0u64, owner: "workflow" }
+        let _ = durable.execution.Engine.start_with(mut e, "wf-sig-park", 0u64, opts.clone())?
+        let _ = signal_workflow(mut e, "wf-sig-park", "a", "aval", 1u64)?
+        let _ = signal_workflow(mut e, "wf-sig-park", "b", "bval", 2u64)?
+        let r1: WorkflowResult = run_workflow(mut e, def.clone(), "wf-sig-park", "in", 0u64, wf_reg_signal_park)?
+        assert r1.status is .Sleeping
+        let pending: Vec<durable.execution.SignalRow> = durable.execution.Engine.pending_signals(e, "wf-sig-park")
+        assert pending.len() == 1u64 && pending[0].signal_id == "b"
+        let r2: WorkflowResult = run_workflow(mut e, def.clone(), "wf-sig-park", "in", 1000u64, wf_reg_signal_park)?
+        assert r2.status is .Completed && r2.output == "|bval"
+        assert durable.execution.Engine.pending_signals(e, "wf-sig-park").len() == 0u64
+
+        let _ = durable.execution.Engine.start_with(mut e, "wf-sig-retry", 0u64, opts.clone())?
+        let _ = signal_workflow(mut e, "wf-sig-retry", "a", "aval", 1u64)?
+        let _ = signal_workflow(mut e, "wf-sig-retry", "b", "bval", 2u64)?
+        let r3: WorkflowResult = run_workflow(mut e, def.clone(), "wf-sig-retry", "in", 0u64, wf_reg_signal_retry)?
+        assert r3.status is .Sleeping
+        let pending2: Vec<durable.execution.SignalRow> = durable.execution.Engine.pending_signals(e, "wf-sig-retry")
+        assert pending2.len() == 1u64 && pending2[0].signal_id == "b"
+        let r4: WorkflowResult = run_workflow(mut e, def.clone(), "wf-sig-retry", "in", 100u64, wf_reg_signal_retry)?
+        assert r4.status is .Completed && r4.output == "|bval"
+        assert durable.execution.Engine.pending_signals(e, "wf-sig-retry").len() == 0u64
+    }
+}

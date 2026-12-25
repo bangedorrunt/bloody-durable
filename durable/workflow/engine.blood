@@ -329,7 +329,7 @@ fn run_workflow_core(mut e: durable.execution.Engine, def: WorkflowDef, key: str
             effects.insert(rec.step.clone(), rec)
         }
     }
-    let pending_signals: Vec<durable.execution.SignalRow> = durable.execution.Engine.take_signals(mut e, key.clone())?
+    let pending_signals: Vec<durable.execution.SignalRow> = if e.signals.len() == 0u64 { [] } else { durable.execution.Engine.pending_signals(e, key.clone()) }
     let signals: Map<str, str> = Map.new()
     for i in 0..pending_signals.len() {
         let sig: durable.execution.SignalRow = pending_signals[i].clone()
@@ -356,6 +356,16 @@ fn run_workflow_core(mut e: durable.execution.Engine, def: WorkflowDef, key: str
         checkpoints: [],
     }
     let result: Result<str, str> = handler(mut ctx)
+    let consumed_ids: Vec<str> = []
+    for i in 0..pending_signals.len() {
+        let sig: durable.execution.SignalRow = pending_signals[i].clone()
+        if ctx.inner.signals.lookup_str(sig.signal_id.clone()) is .None {
+            consumed_ids.push(sig.signal_id.clone())
+        }
+    }
+    if consumed_ids.len() > 0u64 {
+        durable.execution.Engine.consume_signals(mut e, key.clone(), consumed_ids)?
+    }
     for i in 0..ctx.inner.pending_effects.len() {
         let rec: durable.execution.EffectRecord = ctx.inner.pending_effects[i].clone()
         durable.execution.Engine.record_effect(mut e, rec, now_ms)?

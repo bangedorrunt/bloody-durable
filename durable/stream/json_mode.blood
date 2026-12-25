@@ -88,6 +88,16 @@ pub fn encode_json_array(messages: Vec<Vec<u8>>) -> Vec<u8> {
     out
 }
 
+/// Whether a read outcome carries data. JSON mode encodes an empty range as
+/// `[]`, which is a valid body but not data.
+pub fn read_has_data(outcome: ReadOutcome) -> bool {
+    if content_mode(outcome.content_type.clone()) is .Json {
+        outcome.body.len() > 2u64
+    } else {
+        outcome.body.len() > 0u64
+    }
+}
+
 /// Whether `bytes` is exactly the empty JSON array `[]` (ignoring whitespace).
 pub fn is_empty_json_array(bytes: [u8]) -> bool {
     match parse_json_value(bytes) {

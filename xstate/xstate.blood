@@ -455,6 +455,30 @@ pub fn eval(expr: Expr, ctx: std.json.Value, event: Event, output: std.json.Valu
     }
 }
 
+priv fn i64_add_checked(a: i64, b: i64) -> Option<i64> {
+    try { .Some(a.checked_add(b)?) } catch { std.Overflow => .None }
+}
+
+priv fn i64_sub_checked(a: i64, b: i64) -> Option<i64> {
+    try { .Some(a.checked_sub(b)?) } catch { std.Overflow => .None }
+}
+
+priv fn i64_mul_checked(a: i64, b: i64) -> Option<i64> {
+    try { .Some(a.checked_mul(b)?) } catch { std.Overflow => .None }
+}
+
+priv fn i64_neg_checked(a: i64) -> Option<i64> {
+    try { .Some(a.checked_neg()?) } catch { std.Overflow => .None }
+}
+
+priv fn i64_div_checked(a: i64, b: i64) -> Option<i64> {
+    try { .Some(a.checked_div(b)?) } catch { std.DivByZero => .None, std.Overflow => .None }
+}
+
+priv fn i64_rem_checked(a: i64, b: i64) -> Option<i64> {
+    try { .Some(a.checked_rem(b)?) } catch { std.DivByZero => .None, std.Overflow => .None }
+}
+
 priv fn eval_call(op: Op, args: Vec<Expr>, ctx: std.json.Value, event: Event, output: std.json.Value, params: std.json.Value = .Null) -> std.json.Value {
     let n: u64 = args.len()
     if op is Op.Not {
@@ -464,7 +488,10 @@ priv fn eval_call(op: Op, args: Vec<Expr>, ctx: std.json.Value, event: Event, ou
     if op is Op.Neg {
         if n == 0 { return .Null }
         let v: std.json.Value = eval(expr_or_null(args.get_cloned(0)), ctx, event, output, params)
-        if num_i64(v) is .Some(i) { return std.json.Value.from_i64(-i) }
+        if num_i64(v) is .Some(i) {
+            if i64_neg_checked(i) is .Some(n) { return std.json.Value.from_i64(n) }
+            return std.json.Value.from_f64(-i.to_f64())
+        }
         if num_f64(v) is .Some(f) { return std.json.Value.from_f64(-f) }
         return .Null
     }
@@ -517,11 +544,12 @@ priv fn eval_call(op: Op, args: Vec<Expr>, ctx: std.json.Value, event: Event, ou
             return .Str { value: s }
         }
         let all_int: bool = true
+        let int_overflow: bool = false
         let sum_i: i64 = 0
         let sum_f: f64 = 0.0
         for v in vals {
             if num_i64(v) is .Some(x) {
-                sum_i += x
+                if i64_add_checked(sum_i, x) is .Some(next) { sum_i = next } else { int_overflow = true }
                 sum_f += x.to_f64()
             } else if num_f64(v) is .Some(x) {
                 all_int = false
@@ -530,7 +558,7 @@ priv fn eval_call(op: Op, args: Vec<Expr>, ctx: std.json.Value, event: Event, ou
                 return .Null
             }
         }
-        if all_int { return std.json.Value.from_i64(sum_i) }
+        if all_int && !int_overflow { return std.json.Value.from_i64(sum_i) }
         return std.json.Value.from_f64(sum_f)
     }
     if n == 0 { return .Null }
@@ -539,20 +567,28 @@ priv fn eval_call(op: Op, args: Vec<Expr>, ctx: std.json.Value, event: Event, ou
     let b: std.json.Value = eval(expr_or_null(args.get_cloned(1)), ctx, event, output, params)
     match op {
         Op.Sub => {
-            if num_i64(a) is .Some(x) && num_i64(b) is .Some(y) { return std.json.Value.from_i64(x - y) }
+            if num_i64(a) is .Some(x) && num_i64(b) is .Some(y) {
+                if i64_sub_checked(x, y) is .Some(r) { return std.json.Value.from_i64(r) }
+                return std.json.Value.from_f64(x.to_f64() - y.to_f64())
+            }
             if num_f64(a) is .Some(x) && num_f64(b) is .Some(y) { return std.json.Value.from_f64(x - y) }
             .Null
         },
         Op.Mul => {
-            if num_i64(a) is .Some(x) && num_i64(b) is .Some(y) { return std.json.Value.from_i64(x * y) }
+            if num_i64(a) is .Some(x) && num_i64(b) is .Some(y) {
+                if i64_mul_checked(x, y) is .Some(r) { return std.json.Value.from_i64(r) }
+                return std.json.Value.from_f64(x.to_f64() * y.to_f64())
+            }
             if num_f64(a) is .Some(x) && num_f64(b) is .Some(y) { return std.json.Value.from_f64(x * y) }
             .Null
         },
         Op.Div => {
             if num_f64(a) is .Some(x) && num_f64(b) is .Some(y) {
                 if y == 0.0 { return .Null }
-                if num_i64(a) is .Some(xi) && num_i64(b) is .Some(yi) && yi != 0 && xi % yi == 0 {
-                    return std.json.Value.from_i64(xi / yi)
+                if num_i64(a) is .Some(xi) && num_i64(b) is .Some(yi) && yi != 0 {
+                    if i64_rem_checked(xi, yi) is .Some(0) {
+                        if i64_div_checked(xi, yi) is .Some(q) { return std.json.Value.from_i64(q) }
+                    }
                 }
                 return std.json.Value.from_f64(x / y)
             }
@@ -561,7 +597,12 @@ priv fn eval_call(op: Op, args: Vec<Expr>, ctx: std.json.Value, event: Event, ou
         Op.Mod => {
             if num_i64(a) is .Some(x) && num_i64(b) is .Some(y) {
                 if y == 0 { return .Null }
-                return std.json.Value.from_i64(x % y)
+                if i64_rem_checked(x, y) is .Some(r) { return std.json.Value.from_i64(r) }
+                return std.json.Value.from_f64(0.0)
+            }
+            if num_f64(a) is .Some(x) && num_f64(b) is .Some(y) {
+                if y == 0.0 { return .Null }
+                return std.json.Value.from_f64(x % y)
             }
             .Null
         },

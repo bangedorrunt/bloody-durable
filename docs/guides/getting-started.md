@@ -20,7 +20,7 @@ blood run examples
 
 `blood run examples` runs the stream, execution, workflow, and xstate demos,
 plus a loopback HTTP client/server round trip. The repository currently has
-407 tests across the four packages.
+436 tests across the four packages.
 
 To run the Durable Streams HTTP server:
 

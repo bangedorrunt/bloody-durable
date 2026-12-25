@@ -29,7 +29,7 @@ Agent skill: [`skills/durable-stream/SKILL.md`](../skills/durable-stream/SKILL.m
   and automatic base64 for binary content.
 - **Subscriptions (`__ds`)**: glob-matched stream sets, pull-wake claim/ack/
   release with generation fencing and lease expiry, webhook delivery with
-  HMAC-signed callbacks, auto-ack, retry with backoff, and JWKS.
+  Ed25519-signed callbacks, auto-ack, retry with backoff, and JWKS.
 - **Storage**: in-memory or file-backed (`<root>/streams/<id>/...`), atomic
   metadata writes, append-only record log, copy-on-fork, reopen recovery.
 
@@ -117,7 +117,7 @@ Client methods need `http.Call`; in tests or examples provide
 
 ## Verification
 
-`blood test durable.stream` runs 43 tests:
+`blood test durable.stream` runs 56 tests:
 
 - **Engine tests (24)**: create idempotence/config mismatch, append/read,
   close, atomic append+close, JSON flattening and empty arrays, producer
@@ -147,6 +147,14 @@ Client methods need `http.Call`; in tests or examples provide
   - Property tests: offset round-trip/sortability, JSON flattening
     boundaries, glob matching, cursor monotonicity, RFC3339 round-trip,
     webhook signature tamper rejection.
+- **Regression tests (13)**: `header_true` ignores non-true values and 304
+  carries `Stream-Cursor`, timeout saturation and empty-worker rejection,
+  `read_has_data` on empty JSON arrays, truncated-log recovery and uncommitted
+  record drop, file-backed JSON batch append, webhook URL validation, bearer
+  auth for ack/callback/release, webhook `done: false` lease expiry
+  redelivery, webhook failure retry maintenance, client duplicate/claim
+  escaping, fork idempotency with omitted offset/inherited TTL, live-read
+  offset requirement, and a property test for escaped claim workers.
 
 ## Benchmarks
 
@@ -156,13 +164,13 @@ ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `bench_offset_format_parse` | 71.88 | 74.59 | 2.1 MiB |
-| `bench_glob_match` | 98.86 | 104.30 | 2.1 MiB |
-| `bench_subscription_hash` | 192.50 | 197.90 | 2.2 MiB |
-| `bench_json_flatten` | 329.90 | 334.00 | 2.2 MiB |
-| `bench_engine_sse_body` | 805.10 | 816.60 | 2.4 MiB |
-| `bench_engine_append_read` | 1542.40 | 1561.50 | 2.4 MiB |
-| `bench_engine_json_append` | 1989.30 | 2392.50 | 2.4 MiB |
+| `bench_offset_format_parse` | 74.49 | 76.19 | 2.0 MiB |
+| `bench_glob_match` | 98.12 | 103.56 | 2.0 MiB |
+| `bench_subscription_hash` | 193.18 | 196.03 | 2.1 MiB |
+| `bench_json_flatten` | 334.66 | 345.33 | 2.2 MiB |
+| `bench_engine_sse_body` | 697.56 | 733.90 | 2.5 MiB |
+| `bench_engine_append_read` | 1375.76 | 1577.47 | 2.5 MiB |
+| `bench_engine_json_append` | 1871.05 | 1913.19 | 2.6 MiB |
 
 ## Using it from another package
 
@@ -197,7 +205,10 @@ grants shown in the root README when you consume it from a workspace.
   the last `streamNextOffset`. The buffered `DurableStreamsApp` SSE path sends
   the current batch plus control events and closes.
 - Webhook delivery uses the provided `http.Client`; retries back off from 1 s
-  to 60 s with jitter and stop after the configured attempts.
+  to 60 s with jitter and continue until delivery succeeds or the subscription is deleted.
+- Webhook delivery runs synchronously while the server state lock is held; a
+  webhook target that calls back into the same server can deadlock. Deliver to
+  a separate worker/server or out of band when callbacks re-enter the server.
 - Subscription tokens and JWKS are implemented; stream-level authorization is
   left to the embedding server (the `http.App` layer is the seam).
 - TLS is not built in; terminate TLS in front of the server or wrap the

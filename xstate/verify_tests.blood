@@ -1,10 +1,19 @@
 namespace xstate.tests
 
+@derive(std.Eq, Copy)
+pub enum MachineBug {
+    None
+    DropActive
+    SetError
+    ClearContext
+}
+
 /// A machine plus the event representatives to explore.
 pub struct MachineModel {
     pub machine: xstate.Machine,
     pub events: Vec<xstate.Event>,
-    pub input: std.json.Value = .Null
+    pub input: std.json.Value = .Null,
+    pub bug: MachineBug = .None
 }
 
 /// A machine snapshot with a canonical key for `Eq`/`Hash` in `verify`.
@@ -83,15 +92,31 @@ impl verify.Model<ModelState, xstate.Event> for MachineModel {
         let st: xstate.MachineState = s.state.clone()
         let out = m.machine.step(move st, a)
         if !out.handled { return .None }
-        .Some(ModelState { key: model_key(out.state), state: out.state })
+        let next: xstate.MachineState = out.state
+        match m.bug {
+            .DropActive => {
+                next.active = []
+            },
+            .SetError => {
+                next.status = .Error
+            },
+            .ClearContext => {
+                next.context = .Null
+            },
+            .None => {},
+        }
+        .Some(ModelState { key: model_key(next), state: next })
     }
 
-    fn check(_m: Self, s: ModelState, mut broken: Vec<verify.FailureId>) {
+    fn check(m: Self, s: ModelState, mut broken: Vec<verify.FailureId>) {
         if s.state.status is .Error {
             broken.push(verify.FailureId.invariant("machine", verify.FailureKind.Custom("error")))
         }
         if s.state.active.len() == 0 {
             broken.push(verify.FailureId.invariant("machine", verify.FailureKind.Custom("no_active_state")))
+        }
+        if !(m.machine.context is .Null) && s.state.context is .Null {
+            broken.push(verify.FailureId.invariant("machine", verify.FailureKind.Custom("context_lost")))
         }
     }
 }
@@ -99,6 +124,51 @@ impl verify.Model<ModelState, xstate.Event> for MachineModel {
 impl verify.Named<xstate.Event> for MachineModel {
     fn action_name(_m: Self, a: xstate.Event) -> str {
         a.kind.clone()
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum MachineSutBug {
+    None
+    SkipStep
+    DropContext
+}
+
+pub struct MachineSut {
+    pub machine: xstate.Machine,
+    pub input: std.json.Value,
+    pub state: xstate.MachineState,
+    pub bug: MachineSutBug,
+}
+
+pub fn MachineSut.fresh(move machine: xstate.Machine) -> MachineSut {
+    let st: xstate.MachineState = machine.initial(.Null).state
+    MachineSut { machine, input: .Null, state: st, bug: .None }
+}
+
+impl verify.Sut<ModelState, xstate.Event> for MachineSut {
+    fn reset(mut sut: Self) {
+        sut.state = sut.machine.initial(sut.input.clone()).state
+    }
+
+    fn apply(mut sut: Self, a: xstate.Event) fails { verify.Refused } {
+        if sut.bug is .SkipStep {
+            return
+        }
+        let st: xstate.MachineState = sut.state.clone()
+        let out = sut.machine.step(move st, a)
+        if !out.handled {
+            fail verify.Refused {}
+        }
+        sut.state = out.state
+        if sut.bug is .DropContext {
+            sut.state.context = .Null
+        }
+    }
+
+    fn observe(sut: Self) -> ModelState {
+        let st: xstate.MachineState = sut.state.clone()
+        ModelState { key: model_key(st.clone()), state: st }
     }
 }
 
@@ -193,4 +263,90 @@ test "verify model uses input for the initial snapshot" {
     let explored = sp.try_explore(.{ name: "input_model", deadlock: false })
     assert explored.verdict is .Proved { .. }
     assert explored.space.states_len() >= 2
+}
+
+priv fn breaker_machine() -> xstate.Machine fails { xstate.MachineError } {
+    xstate.machineFromJSON("""
+    {
+      "id": "breaker",
+      "initial": "closed",
+      "context": { "failures": 0 },
+      "states": {
+        "closed": {
+          "on": {
+            "fail": {
+              "guard": { "op": "lt", "args": [ { "path": "context.failures" }, { "literal": 2 } ] },
+              "actions": [
+                { "type": "assign", "path": "failures", "value": { "op": "add", "args": [ { "path": "context.failures" }, { "literal": 1 } ] } }
+              ]
+            },
+            "trip": {
+              "guard": { "op": "ge", "args": [ { "path": "context.failures" }, { "literal": 2 } ] },
+              "target": "open"
+            }
+          }
+        },
+        "open": {
+          "on": {
+            "cooldown": { "target": "halfOpen" }
+          }
+        },
+        "halfOpen": {
+          "on": {
+            "probeOk": { "target": "closed", "actions": [ { "type": "assign", "path": "failures", "value": { "literal": 0 } } ] },
+            "probeFail": { "target": "open" }
+          }
+        }
+      }
+    }
+    """)?
+}
+
+fn breaker_events() -> Vec<xstate.Event> {
+    [
+        xstate.Event.new("fail"),
+        xstate.Event.new("trip"),
+        xstate.Event.new("cooldown"),
+        xstate.Event.new("probeOk"),
+        xstate.Event.new("probeFail"),
+    ]
+}
+
+fn break_result_text(r: Result<u64, str>) -> str {
+    match r {
+        .Ok(n) => "ok:${n}",
+        .Err(e) => "err:${e}",
+    }
+}
+
+test "machine model conforms to real Machine.step" {
+    let model = MachineModel { machine: breaker_machine()?, events: breaker_events() }
+    let sp = verify.spec<MachineModel, ModelState, xstate.Event>(model)
+    let found = sp.try_explore(.{ name: "xstate_machine_breaker", deadlock: false })
+    assert found.verdict is .Proved { .. }
+    let sut: MachineSut = MachineSut.fresh(move breaker_machine()?)
+    let conformed = sp.try_conform(found.space, mut sut, .{ name: "xstate_machine_breaker_sut" })
+    assert conformed is .Proved { .. }
+}
+
+test "machine model mutation gate catches planted bugs" {
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("drop_active", verify.spec<MachineModel, ModelState, xstate.Event>(MachineModel { machine: breaker_machine()?, events: breaker_events(), bug: .DropActive }).try_explore(.{ name: "xstate_machine_breaker", deadlock: false }).verdict, op: .Some("machine"), kind: .Some(verify.FailureKind.Custom("no_active_state"))),
+        verify.breaks("set_error", verify.spec<MachineModel, ModelState, xstate.Event>(MachineModel { machine: breaker_machine()?, events: breaker_events(), bug: .SetError }).try_explore(.{ name: "xstate_machine_breaker", deadlock: false }).verdict, op: .Some("machine"), kind: .Some(verify.FailureKind.Custom("error"))),
+        verify.breaks("clear_context", verify.spec<MachineModel, ModelState, xstate.Event>(MachineModel { machine: breaker_machine()?, events: breaker_events(), bug: .ClearContext }).try_explore(.{ name: "xstate_machine_breaker", deadlock: false }).verdict, op: .Some("machine"), kind: .Some(verify.FailureKind.Custom("context_lost"))),
+    ]
+    let res: str = break_result_text(verify.all_break(checks))
+    assert res == "ok:3"
+}
+
+test "broken machine SUTs fail conformance" {
+    let model = MachineModel { machine: breaker_machine()?, events: breaker_events() }
+    let sp = verify.spec<MachineModel, ModelState, xstate.Event>(model)
+    let found = sp.try_explore(.{ name: "xstate_machine_breaker", deadlock: false })
+    let skip_sut: MachineSut = MachineSut { machine: breaker_machine()?, input: .Null, state: breaker_machine()?.initial(.Null).state, bug: .SkipStep }
+    let skip_conformed = sp.try_conform(found.space, mut skip_sut, .{ name: "xstate_machine_breaker_skip_sut" })
+    assert !(skip_conformed is .Proved { .. })
+    let drop_sut: MachineSut = MachineSut { machine: breaker_machine()?, input: .Null, state: breaker_machine()?.initial(.Null).state, bug: .DropContext }
+    let drop_conformed = sp.try_conform(found.space, mut drop_sut, .{ name: "xstate_machine_breaker_drop_sut" })
+    assert !(drop_conformed is .Proved { .. })
 }

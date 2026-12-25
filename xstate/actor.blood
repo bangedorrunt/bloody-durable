@@ -403,7 +403,7 @@ priv fn process_effects(mut s: ActorSystem, idx: u64, effects: Vec<Effect>) {
                     let t: str = src.clone()
                     t.push(":")
                     t.push_u64(count)
-                    a.spawn_counts.insert(src.clone(), count + 1u64)
+                    a.spawn_counts.insert(src.clone(), std.u64.saturating_add(count, 1u64))
                     t
                 }
                 let dup: bool = if a.children.lookup_str(sid) is .Some(cid) {
@@ -450,7 +450,7 @@ priv fn process_effects(mut s: ActorSystem, idx: u64, effects: Vec<Effect>) {
                 } else {
                     let t: str = "timer."
                     t.push_u64(s.timer_seq)
-                    s.timer_seq += 1u64
+                    s.timer_seq = std.u64.saturating_add(s.timer_seq, 1u64)
                     t
                 }
                 let kept: Vec<TimerRecord> = []
@@ -458,8 +458,8 @@ priv fn process_effects(mut s: ActorSystem, idx: u64, effects: Vec<Effect>) {
                     if t.id != tid { kept.push(t.clone()) }
                 }
                 let seq: u64 = s.timer_seq
-                s.timer_seq += 1u64
-                kept.push(TimerRecord { id: tid, delay_ms, due_ms: s.now_ms + delay_ms, seq, event })
+                s.timer_seq = std.u64.saturating_add(s.timer_seq, 1u64)
+                kept.push(TimerRecord { id: tid, delay_ms, due_ms: std.u64.saturating_add(s.now_ms, delay_ms), seq, event })
                 a.timers = kept
             },
             Effect.TimerCancel { id } => {
@@ -515,7 +515,7 @@ priv fn drain_actor(mut s: ActorSystem, idx: u64) {
         let out = m.step(move a.state, ev)
         let slot2 = s.actors.items.slice_mut(idx, idx + 1u64)
         slot2[0].state = out.state
-        s.steps += 1u64
+        s.steps = std.u64.saturating_add(s.steps, 1u64)
         if s.steps > s.max_steps {
             s.errors.push("step budget exceeded")
             let slot3 = s.actors.items.slice_mut(idx, idx + 1u64)
@@ -552,7 +552,7 @@ pub fn ActorSystem.run(mut s: ActorSystem) -> bool {
 
 /// Advances the virtual clock by `delta_ms`, firing due timers in order.
 pub fn ActorSystem.advance(mut s: ActorSystem, delta_ms: u64) {
-    let target: u64 = s.now_ms + delta_ms
+    let target: u64 = std.u64.saturating_add(s.now_ms, delta_ms)
     loop {
         let best_actor: Option<u64> = .None
         let best_timer: Option<u64> = .None

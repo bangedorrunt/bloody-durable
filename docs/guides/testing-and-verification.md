@@ -10,14 +10,14 @@ Run the fast checks before sending a change.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check                 # typecheck and sync the workspace
-blood test                  # all 407 tests
+blood test                  # all 436 tests
 blood test durable.stream   # package-specific
 blood test durable.execution
 blood test durable.workflow
 blood test xstate
-blood lint                  # lint; advisory warnings do not fail the run
+blood lint                  # lint; warnings fail the run, advice does not
 blood run examples          # run all four demos + loopback HTTP round trip
-blood bench -k bench_       # 25 benchmarks
+blood bench -k bench_       # 29 benchmarks
 ```
 
 `blood check` and `blood test` sync the workspace automatically. `blood test`
@@ -28,12 +28,12 @@ if a package-specific run reports no tests.
 
 | Package | Tests | Files |
 | --- | ---: | --- |
-| `durable.stream` | 43 | `engine_tests.blood` (24), `server_tests.blood` (9), `verify_tests.blood` (10) |
-| `durable.execution` | 62 | `engine_tests.blood` (22), `runtime_tests.blood` (12), `cron_tests.blood` (7), `state_tests.blood` (9), `verify_tests.blood` (12) |
-| `durable.workflow` | 19 | `workflow_tests.blood` (14), `verify_tests.blood` (5) |
-| `xstate` | 283 | `machine_tests.blood`, `engine_tests.blood`, `json_tests.blood`, `actor_tests.blood`, `verify_tests.blood`, `conformance_tests.blood` |
+| `durable.stream` | 56 | `engine_tests.blood` (24), `server_tests.blood` (9), `verify_tests.blood` (10), `regression_tests.blood` (13) |
+| `durable.execution` | 73 | `engine_tests.blood` (22), `runtime_tests.blood` (12), `cron_tests.blood` (7), `state_tests.blood` (9), `verify_tests.blood` (12), `regression_tests.blood` (11) |
+| `durable.workflow` | 20 | `workflow_tests.blood` (14), `verify_tests.blood` (5), `regression_tests.blood` (1) |
+| `xstate` | 287 | `machine_tests.blood`, `engine_tests.blood`, `json_tests.blood`, `actor_tests.blood`, `verify_tests.blood`, `conformance_tests.blood` |
 
-The total is 407 tests. `verify_tests.blood` files are test-only; `verify` is
+The total is 436 tests. `verify_tests.blood` files are test-only; `verify` is
 declared as a test dependency, so library consumers do not need it at runtime.
 
 ## `pkg/verify` models and mutation gates
@@ -50,10 +50,10 @@ honest survives, and property tests.
 | `durable.execution` | `ParkSpec` | park/wake/signal/cancel/take | 7 |
 | `durable.execution` | `EffectSpec` | replay/divergence/failure/record-once | 4 |
 | `durable.workflow` | `WfSpec` | steps/sleep/wake/divergence/version/rollback/failed/signal/cancel | 10 |
-| `xstate` | `MachineModel` | statechart exploration over `Machine.step`, input-driven initial snapshots, Mermaid | — |
+| `xstate` | `MachineModel` | statechart exploration over `Machine.step`, conformance SUT, input-driven initial snapshots, Mermaid | 3 |
 
 All 7 models pass exhaustive safety and conformance over the real code, and
-all 39 planted bugs are caught by `verify.breaks`. Property tests cover offset
+all 42 planted bugs are caught by `verify.breaks`. Property tests cover offset
 round-trip/sortability, JSON flattening boundaries, glob matching, cursor
 monotonicity, RFC3339 round-trip, webhook signature tamper rejection,
 exponential backoff monotonic/capped behavior, park ceilings and overdue
@@ -91,7 +91,7 @@ the captured expectations with a clear explanation in the change.
 
 ## Benchmarks
 
-`blood bench -k bench_` runs 25 benchmarks from the `benchmarks` workspace
+`blood bench -k bench_` runs 29 benchmarks from the `benchmarks` workspace
 package (Blood 0.0.21, `-O3`, Apple arm64). Highlights are in the root
 [README](../../README.md#benchmarks); full tables with p95 and peak RSS are in
 each package README.
