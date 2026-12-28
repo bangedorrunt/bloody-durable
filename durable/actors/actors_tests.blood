@@ -172,7 +172,7 @@ test "durable replay skips completed host calls across a timer wait" {
         let early: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 999u64, sleepy_handler)?
         assert early.len() == 0u64
         let reps: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 1000u64, sleepy_handler)?
-        assert reps.len() == 1u64 && reps[0].ok && reps[0].output == "a|b|false"
+        assert reps.len() == 1u64 && reps[0].ok && reps[0].output == "a|b|true"
         let view: ActorView = ActorSystem.view(sys, "Sleepy", "s1")?
         assert view.state == "a|b" && view.status == "idle"
     }
@@ -270,6 +270,25 @@ test "snapshots, forks, updates and revert work" {
         ActorSystem.update_actor(mut sys, "Counter", "c1", "2", true, "100", 6u64)?
         let updated: ActorView = ActorSystem.view(sys, "Counter", "c1")?
         assert updated.state == "100" && updated.revision == "2"
+    }
+}
+
+test "phantom fork route to the fork record and reject missing ones" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, test_counter_def())?
+        let _ = ActorSystem.call(mut sys, "Counter", "c1", "add", "5", 0u64, CallOptions.default(), counter_handler)?
+        let _ = ActorSystem.call(mut sys, "Counter", "c1", "add", "6", 1u64, CallOptions.default(), counter_handler)?
+        let fork: ActorFork = ActorSystem.fork(mut sys, "Counter", "c1", "", 2u64)?
+        assert fork.outcome is .Copy && fork.actor_id == fork.phantom_id
+        let opts: CallOptions = CallOptions { phantom_id: .Some(fork.phantom_id.clone()), ..CallOptions.default() }
+        let routed: ActorCallResult = ActorSystem.call(mut sys, "Counter", "c1", "add", "1", 3u64, opts, counter_handler)?
+        assert routed.ok && routed.output == "12" && routed.actor_id == fork.phantom_id
+        assert ActorSystem.state_of(sys, "Counter", "c1")? == "11"
+        assert ActorSystem.state_of(sys, "Counter", fork.phantom_id.clone())? == "12"
+        let missing_opts: CallOptions = CallOptions { phantom_id: .Some("missing"), ..CallOptions.default() }
+        let missing: Result<ActorCallResult, ActorError> = ActorSystem.call(mut sys, "Counter", "c1", "add", "1", 4u64, missing_opts, counter_handler)
+        assert missing is .Err(err) && err.code == "not_found"
     }
 }
 
@@ -418,9 +437,9 @@ test "replay divergence fails the call with bad_value" {
         let sys: ActorSystem = ActorSystem.new_memory()
         ActorSystem.register(mut sys, ActorDef { actor_type: "Diverge", initial_state: "", ..ActorDef.default() })?
         let first: ActorCallResult = ActorSystem.call(mut sys, "Diverge", "d1", "run", "", 0u64, CallOptions.default(), divergent_handler)?
-        assert first.status == "waiting"
+        assert !first.ok && first.error_code == BAD_VALUE_CODE
         let reps: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 1000u64, divergent_handler)?
-        assert reps.len() == 1u64 && !reps[0].ok && reps[0].error_code == BAD_VALUE_CODE
+        assert reps.len() == 0u64
     }
 }
 

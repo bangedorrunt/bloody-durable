@@ -150,9 +150,12 @@ them from the log on replay. A changed name, effect, or input returns
 `bad_value`. `sleep` suspends the call; `tick` at or after 5000 resumes it,
 replays the step, and finishes without calling `lookup` again.
 
-Host calls and steps persist at suspension boundaries. A crash in the middle
-of a handler before a suspension reruns the handler from the invocation start.
-Write remote effects with an idempotency key so a repeated attempt is safe.
+Each completed `host_call` or `durable_step` is a save point. After it runs,
+the runtime suspends with `wait_kind == "step"`, persists the active invocation,
+and resumes by replay until the handler returns. `ActorSystem.recover` resumes
+saved step pauses after a restart. An effect that was in flight when a crash
+happened has no saved result yet, so it repeats on recovery. Write remote
+effects with an idempotency key so a repeated attempt is safe.
 
 ## Waits and promises
 
@@ -170,10 +173,12 @@ fn pay(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorErro
 }
 ```
 
-The runtime resumes calls through `tick`, `resume`, or `drain`. A host server
-owns the HTTP route for webhook URLs and calls `deliver_webhook` with the body.
-`complete_promise` is the direct in-process completion path.
-`promises_for` and `promise_status` inspect promise records.
+The runtime resumes calls through `tick`, `resume`, or `drain`.
+`durable.host.HostExchange` serves `POST /webhooks/{name}/{promise_id}` and
+calls `deliver_webhook` with the body, then resumes the waiting actor. You can
+also bind your own server to `deliver_webhook`, or use `complete_promise` as
+the direct in-process completion path. `promises_for` and `promise_status`
+inspect promise records.
 
 ## Schedules
 
@@ -214,7 +219,10 @@ let saved: str = durable.actors.ActorSystem.snapshot_now(
 ```
 
 A fork keeps its own state after copying. Changing the copy does not change
-the source. Phantom routing is not included; pass an explicit new actor id.
+the source. `fork` marks the copy as a phantom; pass `CallOptions { phantom_id:
+.Some(fork.phantom_id), ..CallOptions.default() }` to route a call to the fork
+record while keeping the source id in the call metadata. An unknown phantom id
+returns `not_found`.
 
 ## Retries
 
@@ -285,19 +293,20 @@ let sys: durable.actors.ActorSystem = durable.actors.ActorSystem.new_file("/var/
 
 ## Limits and gaps
 
-- Host calls and steps persist at suspension boundaries. A crash in the middle
-  of a handler before a suspension reruns the handler from the invocation
-  start.
-- Promise URLs are deterministic strings; the package includes no HTTP server.
-  Bind your server to `deliver_webhook` or `complete_promise`.
-- Fork copies records to an explicit new id; hosted phantom routing is not
-  included.
+- Each completed host call or durable step is a save point: the runtime
+  suspends, persists and replays until the handler returns. An effect in
+  flight when a crash happens repeats on recovery.
+- Promise URLs are deterministic strings. `durable.host.HostExchange` serves
+  webhook completion and resumes waiting actors; the package itself has no
+  HTTP server.
+- Fork copies records to a new id and routes calls that pass
+  `CallOptions.phantom_id` to the fork record.
 - State is one JSON string in `actors.json`. There is no per-actor SQLite
   database, file snapshot, or custom snapshot trait.
-- There is no generated HTTP endpoint, OpenAPI, auth, CORS, router, or
-  WebSocket layer. Use the `http` package or `durable.stream` server layers.
-- The hosted Golem gateway, control plane, and agent runtime are outside this
-  library.
+- `durable.host` adds a host layer with actor call, view, history, promise
+  and webhook routes, optional bearer-token auth, and journaled agent turns.
+  OpenAPI, JWT issuance, per-actor policies, CORS policy, WebSockets, a
+  control plane, and an agent sandbox are not included.
 
 ## Testing
 
@@ -305,7 +314,7 @@ let sys: durable.actors.ActorSystem = durable.actors.ActorSystem.new_file("/var/
 blood test durable.actors
 ```
 
-The package has 26 tests: 17 behavior tests and 9 verify tests. The verify
+The package has 27 tests: 18 behavior tests and 9 verify tests. The verify
 suite runs the exhaustive `ActorSpec` lifecycle model with a conformance SUT
 over the real `ActorSystem`, six planted-bug mutation gates, broken-SUT
 checks, and six property tests for call/idempotency, FIFO queue/cancel drain

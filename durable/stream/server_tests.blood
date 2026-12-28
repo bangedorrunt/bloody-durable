@@ -304,3 +304,20 @@ test "read options default sse timeout is 60s and long-poll is 25s" {
     let lp_opts: ReadOptions = parse_read_options(lp_req)?
     assert lp_opts.timeout_ms == 25000u64
 }
+
+test "actor-scoped stream endpoints map onto actor stream paths" {
+    provide { DurableStreamsApp("", TEST_SEED, "http://local"), http.Call.Loopback, http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+        let c: Client = test_client()
+        let _ = Client.create(c, "actors/Counter/tea/streams/events", CreateOptions { content_type: .Some("text/plain"), ..CreateOptions.empty() })?;
+        let _ = Client.append(c, "actors/Counter/tea/streams/events", std.bytes.of_str("hello"), AppendOptions { content_type: .Some("text/plain"), ..AppendOptions.empty() })?;
+        let r: ReadOutcome = Client.read(c, "actors/Counter/tea/events", ReadOptions.catch_up(.None))?
+        assert std.text.from_utf8_lossy(r.body) == "hello"
+        let mapped: Option<str> = actor_stream_path("/actors/Counter/tea/streams/events")
+        let ok: bool = match mapped {
+            .Some(p) => p == "actors/Counter/tea/events",
+            .None => false,
+        }
+        assert ok
+        assert (actor_stream_path("/events") is .None)
+    }
+}

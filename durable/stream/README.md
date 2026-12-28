@@ -5,7 +5,7 @@ file-backed stream engine, the HTTP wire protocol, `http.App` and
 `http.Exchange` server layers, a typed HTTP client, and the `__ds`
 subscription/wakeup control plane.
 
-No Rust, C, or FFI. Built on Blood 0.0.21 and the first-party `http` package.
+No Rust, C, or FFI. Built on Blood 0.0.25 and the first-party `http` package.
 
 Full guide: [`docs/guides/durable-streams.md`](../../docs/guides/durable-streams.md).
 Upstream guide: [Golem mapping](../../docs/guides/golem-mapping.md).
@@ -34,9 +34,10 @@ Agent skill: [`skills/durable-stream/SKILL.md`](../../skills/durable-stream/SKIL
   release with generation fencing and lease expiry, webhook delivery with
   Ed25519-signed callbacks, auto-ack, retry with backoff, and JWKS.
 - **Limits and batching**: 1 MiB record/body limit and 4096 JSON message
-  batch limit; `DurableWriter` batches entries, repairs producer sequence
-  gaps, bumps stale epochs and retries transient I/O; `DurableReader` pages
-  JSON entries and tracks closure.
+  batch limit; `DurableWriter` and `HttpDurableWriter` batch entries, repair
+  producer sequence gaps, bump stale epochs and retry transient I/O;
+  `DurableReader` and `HttpDurableReader` page JSON entries and track closure.
+  The `Http` variants run over the protocol with `http.Call`.
 - **Storage**: in-memory or file-backed (`<root>/streams/<id>/...`), atomic
   metadata writes, append-only record log, copy-on-fork, reopen recovery.
 
@@ -51,12 +52,12 @@ Agent skill: [`skills/durable-stream/SKILL.md`](../../skills/durable-stream/SKIL
 | `engine.blood` | Protocol engine: create/fork/append/close/read/delete/SSE |
 | `subscriptions.blood` | Subscription config, glob matching, claim/ack/release, webhooks, JWKS |
 | `protocol.blood` | HTTP request parsing and response encoding |
-| `server.blood` | `DurableStreamsShared` state, `DurableStreamsApp` `http.App` layer, `DurableStreamsExchange` live-SSE `http.Exchange` layer, `DurableStreamsWorker`, and `__ds` routes |
+| `server.blood` | `DurableStreamsShared` state, `DurableStreamsApp` `http.App` layer, `DurableStreamsExchange` live-SSE `http.Exchange` layer, `DurableStreamsWorker`, `__ds` routes, and actor-scoped `/actors/{type}/{id}/streams/...` path mapping |
 | `client.blood` | Typed HTTP client over `http.Call` |
-| `durable_io.blood` | Golem-shaped `DurableReader` and `DurableWriter` with limits, batching and retries |
+| `durable_io.blood` | Golem-shaped `DurableReader` / `DurableWriter` and `HttpDurableReader` / `HttpDurableWriter` with limits, batching and retries |
 | `engine_tests.blood` | Engine behavior tests (24) |
-| `durable_io_tests.blood` | Reader/writer, sequence repair, epoch bump and limit tests (4) |
-| `server_tests.blood` | Loopback HTTP server/client and exchange tests (9) |
+| `durable_io_tests.blood` | Reader/writer, HTTP reader/writer, sequence repair, epoch bump and limit tests (5) |
+| `server_tests.blood` | Loopback HTTP server/client, exchange, and actor-scoped path tests (10) |
 | `verify_tests.blood` | `pkg/verify` models, mutation gates, property tests (11) |
 | `regression_tests.blood` | Protocol, server, auth, retry, and fork regressions (14) |
 
@@ -153,7 +154,7 @@ Client methods need `http.Call`; in tests or examples provide
 
 ## Verification
 
-`blood test durable.stream` runs 62 tests. The official
+`blood test durable.stream` runs 64 tests. The official
 `@durable-streams/server-conformance-tests@0.3.7` suite passed 332 tests with
 6 skipped against this server and against the upstream
 `@durable-streams/server@0.3.9` reference server (both exit 0; the 6 skipped
@@ -168,14 +169,16 @@ are opt-in subscription API checks):
   and live SSE: connect at tail, append from another task and receive
   data+control, closure, reconnect deadline and resume from offset, forked
   stream inherited-then-fork delivery, and binary base64.
-- **Reader/writer tests (4)**: batching, flush-on-close, reader paging,
-  producer sequence gap repair, stale epoch bump, and oversized body, batch
-  and record rejection.
-- **Server tests (9)**: loopback create/append/read/head/close/delete, JSON
+- **Reader/writer tests (5)**: batching, flush-on-close, reader paging,
+  producer sequence gap repair, stale epoch bump, oversized body, batch and
+  record rejection, and HTTP-backed writer/reader round-trip over a loopback
+  server.
+- **Server tests (10)**: loopback create/append/read/head/close/delete, JSON
   mode and producers, fork and soft delete, SSE and long-poll timeout,
   pull-wake subscription claim/ack/release/fencing, signed webhook delivery
   with auto-ack, exchange live SSE data/control/closure/timeout, exchange
-  base64 advertisement, and default SSE/long-poll timeouts (60 s / 25 s).
+  base64 advertisement, default SSE/long-poll timeouts (60 s / 25 s), and
+  actor-scoped stream path mapping.
 - **Verify tests (11)**: two `pkg/verify` models with conformance SUTs over
   the real `Engine` and `SubscriptionEngine`:
   - `StreamSpec` (create/append/close/delete/fork/producer protocol):
@@ -203,7 +206,7 @@ are opt-in subscription API checks):
 ## Benchmarks
 
 `blood bench -k bench_` from the repository root (benchmarks live in the
-[`benchmarks`](../../benchmarks) package; Blood 0.0.21, `-O3`, Apple arm64; median
+[`benchmarks`](../../benchmarks) package; Blood 0.0.25, `-O3`, Apple arm64; median
 ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |
@@ -266,6 +269,12 @@ grants shown in the root README when you consume it from a workspace.
   webhook target that calls back into the same server can deadlock. Deliver to
   a separate worker/server or out of band when callbacks re-enter the server.
 - Subscription tokens and JWKS are implemented; stream-level authorization is
-  left to the embedding server (the `http.App` layer is the seam).
+  left to the embedding server (the `http.App` layer or `HostExchange` is the
+  seam).
+- Actor-scoped paths map `/actors/{type}/{id}/streams/{path}` to
+  `actors/{type}/{id}/{path}`. The server does not check that the actor exists
+  or authorize per actor.
+- `durable.host.HostExchange` shares the exchange with host routes and the
+  worker body plan; streams still use the `durable.stream` export functions.
 - TLS is not built in; terminate TLS in front of the server or wrap the
   `http` layer.

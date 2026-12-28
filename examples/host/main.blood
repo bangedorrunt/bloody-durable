@@ -1,0 +1,87 @@
+//! Runs the durable host on 127.0.0.1:8081: actor HTTP API, webhooks,
+//! journaled agent turns and Durable Streams on one exchange.
+//! Try it with: curl -X POST http://127.0.0.1:8081/actors/Counter/demo/call/add -d 3
+
+namespace examples_host
+
+fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s.clone())? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+fn demo_handler(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+    if ctx.method == "add" {
+        let cur: u64 = parse_u64_or(ctx.state.clone(), 0u64)
+        let by: u64 = parse_u64_or(ctx.input.clone(), 0u64)
+        ctx.set_state("${cur + by}")
+        return .Ok(ctx.state.clone())
+    }
+    if ctx.method == "get" {
+        return .Ok(ctx.state.clone())
+    }
+    if ctx.method == "pay" {
+        let hook: durable.actors.WebhookHandle = ctx.new_promise("payment")?
+        let value: str = ctx.await_promise(hook.id.clone())?
+        ctx.set_state(value.clone())
+        return .Ok(value)
+    }
+    .Ok(ctx.state.clone())
+}
+
+layer DemoHandler: durable.host.HostHandler {
+    fn handle(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+        demo_handler(mut ctx)
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, durable.host.HostError } {
+    let seed: [u8; 32] = [7u8; 32]
+    let base: str = "http://127.0.0.1:8081"
+    let agents: Vec<durable.host.AgentDef> = [
+        durable.host.AgentDef {
+            name: "echo",
+            model_url: "http://127.0.0.1:11434/v1/chat/completions",
+            model: "llama3.2",
+            system_prompt: "Answer in one short sentence.",
+            max_turns: 8u64,
+            api_key: .None,
+        },
+    ]
+    std.sys.Stdio.eprintln("durable.host server listening on http://127.0.0.1:8081")
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        durable.stream.DurableStreamsShared.New("", seed, base.clone()),
+        durable.stream.DurableStreamsWorker,
+        http.Client.Live,
+        http.Ticker.None,
+        http.SseHub.None,
+        http.PipeLane.None,
+        DemoHandler,
+        durable.host.ActorHost.New("", base, agents, .None),
+    } {
+        durable.host.ActorHost.register(durable.actors.ActorDef { actor_type: "Counter", initial_state: "0", ..durable.actors.ActorDef.default() })?;
+        let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 32u64 },
+            workers: 4u64,
+            max_response_bytes: 0u64,
+        })?;
+        defer pool.release()
+        scope {
+            let t_pool = fork { pool.run() }
+            defer {
+                pool.close()
+                let _ = std.tasks.Task.join_ok<()>(move t_pool)
+            }
+            provide {
+                durable.host.HostExchange,
+                http.WorkerLane.FromPool(pool),
+            } {
+                http.serve_exchange(8081u16, http.ServeOptions { tick_ms: .Some(5u64), drain_ms: 5000u64 })?
+            }
+        }
+    }
+}

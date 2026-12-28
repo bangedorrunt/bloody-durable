@@ -1,0 +1,11 @@
+Package {
+    name: "examples_host"
+    version: "0.1.0"
+    entry: "examples_host.main"
+    deps: [
+        Dep { name: "durable.actors", caps: [.Fs] }
+        Dep { name: "durable.host", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "durable.stream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

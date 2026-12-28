@@ -1,0 +1,104 @@
+namespace durable.host
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HostError {
+    pub code: str,
+    pub message: str,
+    pub status: u16,
+}
+
+pub fn HostError.new(code: str, message: str, status: u16) -> HostError {
+    HostError { code: code.clone(), message: message.clone(), status }
+}
+
+pub fn HostError.not_found(message: str) -> HostError {
+    HostError { code: "not_found", message: message.clone(), status: 404u16 }
+}
+
+pub fn HostError.conflict(code: str, message: str) -> HostError {
+    HostError { code: code.clone(), message: message.clone(), status: 409u16 }
+}
+
+pub fn HostError.internal(message: str) -> HostError {
+    HostError { code: "internal", message: message.clone(), status: 500u16 }
+}
+
+pub fn HostError.upstream(code: str, message: str) -> HostError {
+    HostError { code: code.clone(), message: message.clone(), status: 502u16 }
+}
+
+pub fn host_error_from_actor(err: durable.actors.ActorError) -> HostError {
+    let status: u16 = if err.code == "not_found" {
+        404u16
+    } else if err.code == "denied" {
+        403u16
+    } else if err.code == "conflict" {
+        409u16
+    } else if err.code == "bad_value" {
+        400u16
+    } else if err.code == "read_only_side_effect" || err.code == "blocked" || err.code == "refused" {
+        409u16
+    } else {
+        500u16
+    }
+    HostError { code: err.code.clone(), message: err.message.clone(), status }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AgentDef {
+    pub name: str,
+    pub model_url: str,
+    pub model: str = "",
+    pub system_prompt: str = "",
+    pub max_turns: u64 = 4,
+    pub api_key: Option<str> = .None,
+}
+
+pub fn AgentDef.new(name: str, model_url: str) -> AgentDef {
+    AgentDef { name: name.clone(), model_url: model_url.clone(), ..AgentDef.default() }
+}
+
+pub fn AgentDef.default() -> AgentDef {
+    AgentDef {
+        name: "",
+        model_url: "",
+        model: "",
+        system_prompt: "",
+        max_turns: 4u64,
+        api_key: .None,
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AgentTurn {
+    pub agent: str,
+    pub run_id: str,
+    pub turn: u64,
+    pub input: str,
+    pub reply: str,
+    pub status: str,
+    pub replayed: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AgentTurnRecord {
+    pub turn: u64,
+    pub input: str,
+    pub reply: str,
+    pub status: str,
+    pub error: str,
+    pub recorded_at_ms: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AgentRun {
+    pub agent: str,
+    pub run_id: str,
+    pub turns: Vec<AgentTurnRecord>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WebhookDelivery {
+    pub completed: bool,
+    pub results: Vec<durable.actors.ActorCallResult>,
+}

@@ -31,10 +31,10 @@ The pinned source and surface status live in
 | §10 caching and collapsing | Monotonic cursor generation, ETag and `304`; reads with an ETag use `Cache-Control: public, max-age=60, stale-while-revalidate=300`, reads from `offset=now` use `no-store`; CDN deployment is yours |
 | §12 security, §12.7 browser security headers | CORS headers, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: cross-origin`, and `OPTIONS` 204 replies; subscription bearer tokens, Ed25519 webhook signatures, JWKS, webhook URL validation; stream-level auth and TLS stay in the host server |
 | §13 IANA port | The example server binds `127.0.0.1:8080`; pick `4437/tcp` in deployment if you want the protocol default |
-| Golem-shaped `DurableReader` / `DurableWriter` | `durable.stream.DurableReader`, `DurableWriter`, `WriterConfig`, `ReaderConfig`; adapted without a host HTTP sidecar |
+| Golem-shaped `DurableReader` / `DurableWriter` | `durable.stream.DurableReader`, `DurableWriter`, `HttpDurableReader`, `HttpDurableWriter`, `WriterConfig`, `ReaderConfig`; engine-backed and HTTP-backed |
 
-Protocol `streams.protocol` and `streams.subscriptions` are `full` in the
-contract. Golem `streams.reader-writer` is `adapted`. The upstream CLI,
+Protocol `streams.protocol`, `streams.subscriptions`, and Golem
+`streams.reader-writer` are `full` in the contract. The upstream CLI,
 Durable Proxy, Durable State, StreamDB, and StreamFS packages are not included.
 For a full surface list, read [Upstream docs parity](upstream-parity.md).
 
@@ -229,8 +229,10 @@ let fork: durable.stream.CreateOutcome = durable.stream.Engine.create(
 ## Durable reader and writer
 
 `DurableReader` and `DurableWriter` add Golem-shaped stream I/O on top of the
-engine. They are the local replacement for Golem actor stream helpers, adapted
-without a host HTTP sidecar.
+engine. `HttpDurableReader` and `HttpDurableWriter` provide the same record
+batching, limits, epoch bump, and sequence-gap repair over the HTTP protocol
+with `http.Call`. They are the local replacement for Golem actor stream
+helpers.
 
 ```blood
 provide { std.sys.MemFs } {
@@ -281,7 +283,29 @@ Reader behavior:
 - `DurableReader.read_all` reads until closure or `max_batches`; it stops on
   an empty non-closed batch. It returns `Vec<DurableReadOutcome>`.
 
+The HTTP-backed variants take a base URL instead of an engine and need
+`http.Call`:
+
+```blood
+provide { http.Client.Stub(http.ClientStubConfig.empty()), http.Call.Loopback, ... } {
+    let w: durable.stream.HttpDurableWriter = durable.stream.HttpDurableWriter.new(
+        "http://127.0.0.1:8080".clone(), durable.stream.WriterConfig.new("actors/io".clone()))
+    let _ = durable.stream.HttpDurableWriter.write(mut w, "{\"n\":1}".clone())?
+    let closed: durable.stream.DurableWriteOutcome = durable.stream.HttpDurableWriter.close(mut w)?
+    let r: durable.stream.HttpDurableReader = durable.stream.HttpDurableReader.new(
+        "http://127.0.0.1:8080".clone(), durable.stream.ReaderConfig.new("actors/io".clone()))
+    let batch: durable.stream.DurableReadOutcome = durable.stream.HttpDurableReader.read(mut r)?
+}
+```
+
 ## HTTP server
+
+Actor-scoped stream paths are accepted by both server layers: a request for
+`/actors/{type}/{id}/streams/{path}` maps to stream path
+`actors/{type}/{id}/{path}`. The server does not check that the actor exists or
+authorize per actor. `durable.host.HostExchange` serves these stream routes
+alongside actor and agent routes on one exchange; see the
+[Host services guide](host-services.md).
 
 There are two server layers plus a worker handler:
 

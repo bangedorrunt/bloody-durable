@@ -1,6 +1,6 @@
 {
   "contract_version": "1",
-  "local_version": "0.2.0",
+  "local_version": "0.3.0",
   "updated_at": "2026-12-28",
   "sources": [
     {
@@ -69,10 +69,10 @@
       "id": "actor.durable-steps",
       "upstream": "golem",
       "local_package": "durable.actors",
-      "local_symbols": ["ActorCtx.host_call", "ActorCtx.durable_step", "ActorCtx.has_host_result"],
-      "status": "adapted",
+      "local_symbols": ["ActorCtx.host_call", "ActorCtx.durable_step", "ActorCtx.has_host_result", "ActorSystem.recover"],
+      "status": "full",
       "tests": ["durable/actors/actors_tests.blood"],
-      "notes": "Host calls and steps replay from the oplog at suspension boundaries; a crash mid-step before a suspension is not persisted incrementally."
+      "notes": "Each completed host_call or durable_step is a save point: the runtime persists the active invocation, suspends it and resumes by replay until the handler returns. An effect in flight when a crash happens repeats on recovery."
     },
     {
       "id": "actor.snapshots",
@@ -96,10 +96,10 @@
       "id": "actor.fork",
       "upstream": "golem",
       "local_package": "durable.actors",
-      "local_symbols": ["ActorSystem.fork", "ActorFork"],
-      "status": "adapted",
+      "local_symbols": ["ActorSystem.fork", "ActorFork", "CallOptions.phantom_id"],
+      "status": "full",
       "tests": ["durable/actors/actors_tests.blood"],
-      "notes": "Copy fork is implemented; hosted phantom routing is replaced by an explicit new actor id."
+      "notes": "Fork copies the record into a new actor id and marks it as a phantom. Calls with CallOptions.phantom_id route to that fork record."
     },
     {
       "id": "actor.retries",
@@ -114,10 +114,10 @@
       "id": "actor.promises-webhooks",
       "upstream": "golem",
       "local_package": "durable.actors",
-      "local_symbols": ["ActorCtx.new_promise", "ActorCtx.await_promise", "ActorCtx.await_promise_until", "ActorSystem.complete_promise"],
-      "status": "adapted",
-      "tests": ["durable/actors/actors_tests.blood"],
-      "notes": "Promise records, deterministic webhook URLs, completion and deadlines; the HTTP listener is left to the host server seam."
+      "local_symbols": ["ActorCtx.new_promise", "ActorCtx.await_promise", "ActorCtx.await_promise_until", "ActorSystem.complete_promise", "HostExchange"],
+      "status": "full",
+      "tests": ["durable/actors/actors_tests.blood", "durable/host/host_tests.blood"],
+      "notes": "Promise records, deterministic webhook URLs, completion and deadlines. HostExchange serves POST /webhooks/{name}/{promise_id} to complete the promise and resume the waiting actor."
     },
     {
       "id": "actor.schedules",
@@ -150,10 +150,10 @@
       "id": "streams.reader-writer",
       "upstream": "golem",
       "local_package": "durable.stream",
-      "local_symbols": ["DurableReader", "DurableWriter", "WriterConfig", "ReaderConfig"],
-      "status": "adapted",
+      "local_symbols": ["DurableReader", "DurableWriter", "HttpDurableReader", "HttpDurableWriter", "WriterConfig", "ReaderConfig"],
+      "status": "full",
       "tests": ["durable/stream/durable_io_tests.blood"],
-      "notes": "Engine-backed reader/writer with batching, 1 MiB record and 4096 message limits, producer epoch bump and sequence gap repair; no Golem host HTTP sidecar."
+      "notes": "Engine-backed and HTTP-backed reader/writer with batching, 1 MiB record and 4096 message limits, producer epoch bump and sequence gap repair."
     },
     {
       "id": "streams.subscriptions",
@@ -195,28 +195,28 @@
       "id": "streams.actor-http-endpoints",
       "upstream": "golem",
       "local_package": "durable.stream",
-      "local_symbols": [],
-      "status": "not_hosted",
-      "tests": [],
-      "notes": "Actor-scoped stream HTTP endpoints are not hosted; use DurableReader/DurableWriter over the stream engine or wire your own routes."
+      "local_symbols": ["actor_stream_path", "DurableStreamsExchange", "HostExchange"],
+      "status": "adapted",
+      "tests": ["durable/stream/server_tests.blood", "durable/host/host_tests.blood"],
+      "notes": "Actor-scoped paths /actors/{type}/{id}/streams/... map to stream path actors/{type}/{id}/... on the stream server and HostExchange. The server does not check that the actor exists or authorize per actor."
     },
     {
       "id": "hosted.actor-http-api",
       "upstream": "golem",
-      "local_package": "durable.actors",
-      "local_symbols": [],
-      "status": "not_hosted",
-      "tests": [],
-      "notes": "The library has no hosted gateway; bind request handling to your HTTP server and call the actor runtime."
+      "local_package": "durable.host",
+      "local_symbols": ["ActorHost", "ActorHost.New", "HostExchange", "HostHandler"],
+      "status": "adapted",
+      "tests": ["durable/host/host_tests.blood"],
+      "notes": "HostExchange serves POST /actors/{type}/{id}/call/{method}, GET /actors/{type}/{id}, /history and /promises, GET/POST /webhooks/{name}/{promise_id}, and agent routes with optional bearer-token auth. JWT issuance, per-actor policies, OpenAPI and a control plane are not included."
     },
     {
       "id": "hosted.agent-runtime",
       "upstream": "golem",
-      "local_package": "durable.workflow",
-      "local_symbols": [],
-      "status": "not_hosted",
-      "tests": [],
-      "notes": "No host process, agent code generator or deployment control plane is included."
+      "local_package": "durable.host",
+      "local_symbols": ["AgentDef", "AgentTurn", "AgentRun", "HostExchange"],
+      "status": "adapted",
+      "tests": ["durable/host/host_tests.blood"],
+      "notes": "HostExchange serves POST /agents/{agent_id}/runs/{run_id}/turns/{turn} and GET /agents/{agent_id}/runs/{run_id}. Turns call an OpenAI-compatible chat completions endpoint and record each reply as a journaled Engine effect; replay returns the recorded reply and rejects changed input. No sandbox, code generator, tool loop or deployment control plane is included."
     }
   ]
 }

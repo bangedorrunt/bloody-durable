@@ -5,7 +5,7 @@ the right package for a new feature.
 
 ## Prerequisites
 
-- Blood 0.0.21 on `PATH` (the repository is developed with `$HOME/.blood/bin`).
+- Blood 0.0.25 on `PATH` (the workspace pins `toolchain: "0.0.25"`; `blood toolchain install 0.0.25` and `blood toolchain use 0.0.25`).
 - A checkout of `bangedorrunt/bloody-durable`.
 - No Rust toolchain, C compiler, or FFI setup is required.
 
@@ -20,15 +20,24 @@ blood run examples
 
 `blood run examples` runs the stream, execution, workflow, actor, and xstate
 demos, plus a loopback HTTP client/server round trip. The repository currently
-has 475 tests across the six packages.
+has 483 tests across the seven packages.
 
 To run the Durable Streams HTTP server:
 
 ```sh
-blood build examples_server -o ./durable-server
+blood build examples_server.main -o ./durable-server
 ./durable-server
 # in another shell:
 curl -N 'http://127.0.0.1:8080/demo?offset=now&live=sse'
+```
+
+To run the durable host server (actors, webhooks, agent turns, and streams):
+
+```sh
+blood build examples_host.main -o ./durable-host
+./durable-host
+# in another shell:
+curl -X POST http://127.0.0.1:8081/actors/Counter/demo/call/add -d 3
 ```
 
 ## Choose a package
@@ -39,6 +48,7 @@ curl -N 'http://127.0.0.1:8080/demo?offset=now&live=sse'
 | A background job that must survive retries, crashes, leases, parks, or cron ticks | `durable.execution` | [Durable execution guide](durable-execution.md) |
 | A multi-step business process with named steps, sleeps, signals, sagas, and history | `durable.workflow` | [Durable workflows guide](durable-workflows.md) |
 | Addressable durable actors with Rivet call verbs, snapshots, promises, and retries | `durable.actors` | [Durable actors guide](durable-actors.md) |
+| Hosted actor HTTP routes, webhooks, bearer auth, or journaled agent turns | `durable.host` | [Host services guide](host-services.md) |
 | Finite modes, guards, parallel states, timers, or deterministic statechart actors | `xstate` | [XState guide](xstate.md) |
 | Upstream tracking across Golem, Rivet Actors, Durable Streams, and XState | `parity` | [Parity contract](../../parity/README.md) |
 
@@ -49,6 +59,9 @@ The packages compose naturally:
 - `durable.workflow` is a workflow-shaped API over `durable.execution`.
 - `durable.actors` is the Golem-shaped actor layer; pair it with
   `durable.stream` for reader/writer I/O.
+- `durable.host` serves actor routes, webhooks, agent turns, and streams on one
+  `HostExchange`; it depends on `durable.actors`, `durable.execution`, and
+  `durable.stream`.
 - `xstate` models statechart-shaped flows and can be driven by any of the
   above; it does not depend on the durable packages.
 - `parity` records the sync contract and has no runtime dependency on the
@@ -61,6 +74,7 @@ The packages compose naturally:
 | Rivet Actors docs and guides | [Rivet mapping](rivet-mapping.md) |
 | Blood for Golem / Golem 1.6 actors | [Golem mapping](golem-mapping.md) |
 | Durable Streams docs or protocol | [Durable streams guide](durable-streams.md) |
+| Actor HTTP API, webhooks, or agent turns | [Host services guide](host-services.md) |
 | XState statecharts and actors | [XState guide](xstate.md) |
 | Parity status, surface list, and gaps | [Upstream docs parity](upstream-parity.md) |
 
@@ -175,6 +189,7 @@ Dep { name: "durable.stream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Sche
 Dep { name: "durable.execution", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "durable.workflow", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "durable.actors", caps: [.Fs] }
+Dep { name: "durable.host", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "xstate" }
 Dep { name: "parity" }
 ```
@@ -208,9 +223,10 @@ complete `Package` example with grants. After editing `package.blood`, run
 - All engines take `now_ms` explicitly; they do not read the wall clock.
 - In-memory engines and journals are available for tests; file-backed engines
   persist under a directory you choose.
-- `durable.stream` and `durable.execution` declare `.Clock`, `.Fs`, `.Net`,
-  `.Process`, `.Random`, and `.Scheduler` capabilities. `xstate` is pure and
-  needs no capabilities.
+- `durable.stream`, `durable.execution`, `durable.workflow`, and `durable.host`
+  declare `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random`, and `.Scheduler`
+  capabilities. `durable.actors` needs only `.Fs`. `xstate` is pure and needs
+  no capabilities.
 - HTTP server/client code needs the `http` capabilities and grants shown in
   the root README. The examples use `http.Call.Loopback` for socket-free tests.
 

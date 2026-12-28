@@ -39,7 +39,17 @@ pub fn ActorCtx.has_host_result(ctx: ActorCtx, name: str) -> bool {
 
 /// Run a host call with deterministic replay. Completed calls are recorded in
 /// the actor oplog and returned from the log without calling `f` again.
+fn pause_for_step(mut ctx: ActorCtx) {
+    ctx.suspended = true
+    ctx.wait_kind = "step"
+    ctx.wait_until_ms = .None
+    ctx.wait_promise_id = .None
+}
+
 pub fn ActorCtx.host_call(mut ctx: ActorCtx, name: str, input: str, f: fn(str) -> Result<str, ActorError>) -> Result<str, ActorError> {
+    if ctx.suspended {
+        return .Err(ActorError.suspend())
+    }
     let hash: str = input_hash(input.clone())
     match next_expected(ctx) {
         .Some(rec) => {
@@ -88,7 +98,8 @@ pub fn ActorCtx.host_call(mut ctx: ActorCtx, name: str, input: str, f: fn(str) -
             }
             ctx.pending.push(entry)
             ctx.side_effects = ctx.side_effects + 1u64
-            result
+            pause_for_step(mut ctx)
+            .Err(ActorError.suspend())
         },
     }
 }
@@ -96,6 +107,9 @@ pub fn ActorCtx.host_call(mut ctx: ActorCtx, name: str, input: str, f: fn(str) -
 /// Run one named durable step. The step records a result instead of a raw
 /// escape; a changed name, effect or input returns `bad_value`.
 pub fn ActorCtx.durable_step(mut ctx: ActorCtx, name: str, effect: str, input: str, f: fn(str) -> Result<str, ActorError>) -> Result<str, ActorError> {
+    if ctx.suspended {
+        return .Err(ActorError.suspend())
+    }
     let hash: str = input_hash(input.clone())
     match next_expected(ctx) {
         .Some(rec) => {
@@ -144,7 +158,8 @@ pub fn ActorCtx.durable_step(mut ctx: ActorCtx, name: str, effect: str, input: s
             }
             ctx.pending.push(entry)
             ctx.side_effects = ctx.side_effects + 1u64
-            result
+            pause_for_step(mut ctx)
+            .Err(ActorError.suspend())
         },
     }
 }

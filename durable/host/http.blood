@@ -1,0 +1,230 @@
+namespace durable.host
+
+const ACTOR_CALL_ROUTE: u32 = 101u32
+const ACTOR_VIEW_ROUTE: u32 = 102u32
+const ACTOR_HISTORY_ROUTE: u32 = 103u32
+const WEBHOOK_POST_ROUTE: u32 = 104u32
+const WEBHOOK_GET_ROUTE: u32 = 105u32
+const AGENT_TURN_ROUTE: u32 = 106u32
+const AGENT_RUN_ROUTE: u32 = 107u32
+const ACTOR_PROMISES_ROUTE: u32 = 108u32
+
+fn host_now_ms() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.time.wall_ns()
+    if ns <= 0i64 {
+        0u64
+    } else {
+        (ns / 1000000i64).to_u64()
+    }
+}
+
+fn host_json_error(status: u16, code: str, message: str) -> http.Response {
+    http.Response.error_json(status, code, message).with_header("Cache-Control", "no-store")
+}
+
+fn host_param(req: http.Request, idx: u64) -> str {
+    match req.param(idx) {
+        .Some(v) => v,
+        .None => "",
+    }
+}
+
+fn host_auth_error(req: http.Request) -> Option<http.Response> needs { durable.host.ActorHost } {
+    if ActorHost.authorized(req.bearer()) {
+        .None
+    } else {
+        .Some(host_json_error(401u16, "unauthorized", "Authorization: Bearer token is required").with_header("WWW-Authenticate", "Bearer"))
+    }
+}
+
+fn handle_actor_call(mut req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let actor_type: str = host_param(req, 0u64)
+    let actor_id: str = host_param(req, 1u64)
+    let method: str = host_param(req, 2u64)
+    if actor_type.len() == 0u64 || actor_id.len() == 0u64 || method.len() == 0u64 {
+        return host_json_error(400u16, "invalid_path", "actor type, id and method are required")
+    }
+    let input: str = std.text.from_utf8_lossy(req.body_bytes())
+    let opts: durable.actors.CallOptions = match req.header("Idempotency-Key") {
+        .Some(k) => durable.actors.CallOptions.with_key(k),
+        .None => durable.actors.CallOptions.default(),
+    }
+    match ActorHost.call(actor_type, actor_id, method, input, opts, now_ms) {
+        .Ok(r) => {
+            let status: u16 = if r.ok {
+                200u16
+            } else if r.queued || r.status == "waiting" || r.status == "queued" || r.status == "scheduled" {
+                202u16
+            } else if r.error_code == "read_only_side_effect" || r.error_code == "blocked" {
+                409u16
+            } else {
+                422u16
+            }
+            http.Response.json(status, r).with_header("Cache-Control", "no-store")
+        },
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_actor_view(req: http.Request) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let actor_type: str = host_param(req, 0u64)
+    let actor_id: str = host_param(req, 1u64)
+    match ActorHost.view(actor_type, actor_id) {
+        .Ok(v) => http.Response.json(200u16, v).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_actor_history(req: http.Request) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let actor_type: str = host_param(req, 0u64)
+    let actor_id: str = host_param(req, 1u64)
+    match ActorHost.history(actor_type, actor_id) {
+        .Ok(h) => http.Response.json(200u16, h).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_actor_promises(req: http.Request) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let actor_type: str = host_param(req, 0u64)
+    let actor_id: str = host_param(req, 1u64)
+    http.Response.json(200u16, ActorHost.promises(actor_type, actor_id)).with_header("Cache-Control", "no-store")
+}
+
+fn handle_webhook_post(req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    let promise_id: str = host_param(req, 1u64)
+    let body: str = std.text.from_utf8_lossy(req.body_bytes())
+    match ActorHost.deliver_promise(promise_id, body, now_ms) {
+        .Ok(results) => http.Response.json(200u16, WebhookDelivery { completed: true, results }).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_webhook_get(req: http.Request) -> http.Response needs { durable.host.ActorHost } {
+    let promise_id: str = host_param(req, 1u64)
+    match ActorHost.promise(promise_id) {
+        .Some(rec) => http.Response.json(200u16, rec).with_header("Cache-Control", "no-store"),
+        .None => host_json_error(404u16, "not_found", "promise not found"),
+    }
+}
+
+fn handle_agent_turn(req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let agent_id: str = host_param(req, 0u64)
+    let run_id: str = host_param(req, 1u64)
+    let turn_text: str = host_param(req, 2u64)
+    let parsed: Option<u64> = try { Option.Some<u64>(std.num.parse_u64(turn_text)?) } catch {
+        std.Malformed { .. } => Option.None<u64>,
+        std.Overflow { .. } => Option.None<u64>,
+    }
+    let turn: u64 = match parsed {
+        .Some(n) => n,
+        .None => return host_json_error(400u16, "invalid_turn", "turn must be a non-negative integer"),
+    }
+    let input: str = std.text.from_utf8_lossy(req.body_bytes())
+    match ActorHost.agent_turn(agent_id, run_id, turn, input, now_ms) {
+        .Ok(t) => http.Response.json(200u16, t).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_agent_run(req: http.Request) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let agent_id: str = host_param(req, 0u64)
+    let run_id: str = host_param(req, 1u64)
+    match ActorHost.agent_run(agent_id, run_id) {
+        .Ok(r) => http.Response.json(200u16, r).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+/// Combined host exchange: actor, webhook and agent routes share one server
+/// with the Durable Streams routes. Stream routes keep the Worker body plan,
+/// so a worker pool can offload long-poll and SSE while host routes run inline.
+pub layer HostExchange: http.Exchange needs { ActorHost, durable.stream.DurableStreamsShared, std.sys.Clock, std.sys.Fs, http.Client } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/actors/{actor_type}/{actor_id}/call/{method}", ACTOR_CALL_ROUTE)?
+        b.add(http.Method.Get, "/actors/{actor_type}/{actor_id}", ACTOR_VIEW_ROUTE)?
+        b.add(http.Method.Get, "/actors/{actor_type}/{actor_id}/history", ACTOR_HISTORY_ROUTE)?
+        b.add(http.Method.Get, "/actors/{actor_type}/{actor_id}/promises", ACTOR_PROMISES_ROUTE)?
+        b.add(http.Method.Post, "/webhooks/{webhook_name}/{promise_id}", WEBHOOK_POST_ROUTE)?
+        b.add(http.Method.Get, "/webhooks/{webhook_name}/{promise_id}", WEBHOOK_GET_ROUTE)?
+        b.add(http.Method.Post, "/agents/{agent_id}/runs/{run_id}/turns/{turn}", AGENT_TURN_ROUTE)?
+        b.add(http.Method.Get, "/agents/{agent_id}/runs/{run_id}", AGENT_RUN_ROUTE)?
+        b.add_with_plan(http.Method.Put, "/*path", 1u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/*path", 2u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Get, "/*path", 3u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Head, "/*path", 4u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Delete, "/*path", 5u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Options, "/*path", 6u32, http.BodyPlan.Worker {})?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) {
+            return http.Outcome.Reply(durable.stream.with_common_headers(res))
+        }
+        let rid: u32 = req.route_id()
+        if rid < 100u32 {
+            let state: std.sync.Shared<std.sync.Mutex<durable.stream.ServerState>> = durable.stream.DurableStreamsShared.server_state()
+            let live: std.sync.Shared<std.sync.Mutex<Map<str, durable.stream.SseLive>>> = durable.stream.DurableStreamsShared.live_state()
+            defer {
+                std.sync.Shared.release_mutex(move live)
+                std.sync.Shared.release_mutex(move state)
+            }
+            return durable.stream.exchange_handle(meta, mut req, state, live, host_now_ms())
+        }
+        let now_ms: u64 = host_now_ms()
+        let resp: http.Response = if rid == ACTOR_CALL_ROUTE {
+            handle_actor_call(mut req, now_ms)
+        } else if rid == ACTOR_VIEW_ROUTE {
+            handle_actor_view(req)
+        } else if rid == ACTOR_HISTORY_ROUTE {
+            handle_actor_history(req)
+        } else if rid == ACTOR_PROMISES_ROUTE {
+            handle_actor_promises(req)
+        } else if rid == WEBHOOK_POST_ROUTE {
+            handle_webhook_post(req, now_ms)
+        } else if rid == WEBHOOK_GET_ROUTE {
+            handle_webhook_get(req)
+        } else if rid == AGENT_TURN_ROUTE {
+            handle_agent_turn(req, now_ms)
+        } else if rid == AGENT_RUN_ROUTE {
+            handle_agent_run(req)
+        } else {
+            host_json_error(404u16, "not_found", "unknown route")
+        }
+        http.Outcome.Reply(durable.stream.with_common_headers(resp))
+    }
+
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let state: std.sync.Shared<std.sync.Mutex<durable.stream.ServerState>> = durable.stream.DurableStreamsShared.server_state()
+        let live: std.sync.Shared<std.sync.Mutex<Map<str, durable.stream.SseLive>>> = durable.stream.DurableStreamsShared.live_state()
+        durable.stream.exchange_pull_with(move state, move live, flight, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let live: std.sync.Shared<std.sync.Mutex<Map<str, durable.stream.SseLive>>> = durable.stream.DurableStreamsShared.live_state()
+        durable.stream.exchange_close(meta, move live)
+    }
+}

@@ -1,9 +1,9 @@
 # bloody-durable documentation
 
 `bloody-durable` is a set of pure-Blood packages for durable streams, durable
-execution, workflow orchestration, durable actors, and statecharts. The
-packages are built on Blood 0.0.21 and the first-party `http` package; there
-is no Rust, C, FFI, or embedded JavaScript runtime.
+execution, workflow orchestration, durable actors, host services, and
+statecharts. The packages are built on Blood 0.0.25 and the first-party `http`
+package; there is no Rust, C, FFI, or embedded JavaScript runtime.
 
 ## Start here
 
@@ -14,6 +14,7 @@ is no Rust, C, FFI, or embedded JavaScript runtime.
 | Run durable jobs with retries, leases, parks, signals, cron, and recovery | [Durable execution guide](guides/durable-execution.md) |
 | Write multi-step workflows with replay, sleeps, signals, and sagas | [Durable workflows guide](guides/durable-workflows.md) |
 | Build Golem-shaped durable actors with Rivet verbs | [Durable actors guide](guides/durable-actors.md) |
+| Serve actor HTTP routes, webhooks, and journaled agent turns | [Host services guide](guides/host-services.md) |
 | Model state machines and deterministic actors in Blood | [XState guide](guides/xstate.md) |
 | Translate Rivet docs and guides to these packages | [Rivet mapping](guides/rivet-mapping.md) |
 | Translate Golem docs and guides to these packages | [Golem mapping](guides/golem-mapping.md) |
@@ -29,14 +30,14 @@ The four upstream projects map to local docs as follows:
 | Upstream | Guide | Main local packages |
 | --- | --- | --- |
 | [Rivet Actors](https://rivet.dev/docs/actors/) and [Rivet guides](https://rivet.dev/guides/) | [Rivet mapping](guides/rivet-mapping.md) | `durable.actors`, `durable.workflow`, `durable.execution`, `durable.stream` |
-| [Blood for Golem](https://golemcloud.github.io/blood-golem/) | [Golem mapping](guides/golem-mapping.md) | `durable.actors`, `durable.stream`, `durable.workflow`, `durable.execution` |
+| [Blood for Golem](https://golemcloud.github.io/blood-golem/) | [Golem mapping](guides/golem-mapping.md) | `durable.actors`, `durable.host`, `durable.stream`, `durable.workflow`, `durable.execution` |
 | [Durable Streams](https://durablestreams.com/quickstart) and [protocol](https://github.com/durable-streams/durable-streams/blob/main/PROTOCOL.md) | [Durable streams guide](guides/durable-streams.md) | `durable.stream` |
 | [XState](https://stately.ai/docs/xstate) | [XState guide](guides/xstate.md) | `xstate` |
 
 Each guide states what maps to a local API, what differs, and what belongs to
 a host server or hosted service. [Upstream docs parity](guides/upstream-parity.md)
-lists all 21 tracked surfaces from `parity/contract.json`: 12 `full`, 6
-`adapted`, 3 `not_hosted`, and 0 `missing`.
+lists all 21 tracked surfaces from `parity/contract.json`: 16 `full`, 5
+`adapted`, 0 `not_hosted`, and 0 `missing`.
 
 ## Package references
 
@@ -50,8 +51,11 @@ lists all 21 tracked surfaces from `parity/contract.json`: 12 `full`, 6
   registry, `WfCtx`, replay, version/input pinning, saga rollback, history,
   and joins.
 - [`durable.actors`](../durable/actors/README.md) — Golem-shaped durable
-  actors with Rivet call verbs, FIFO queues, replay, snapshots, promises,
-  schedules, retries and forks.
+  actors with Rivet call verbs, FIFO queues, replay, step save points,
+  snapshots, promises, schedules, retries, forks and phantom ids.
+- [`durable.host`](../durable/host/README.md) — HTTP host for actors,
+  webhooks, journaled OpenAI-compatible agent turns, bearer auth, and shared
+  Durable Streams routes.
 - [`xstate`](../xstate/README.md) — Blood-native XState v6 core: statechart
   engine, JSON machines, deterministic actor system, Mermaid export, and
   differential conformance tests.
@@ -94,6 +98,7 @@ blood test durable.stream
 blood test durable.execution
 blood test durable.workflow
 blood test durable.actors
+blood test durable.host
 blood test parity
 blood test xstate
 blood bench -k bench_

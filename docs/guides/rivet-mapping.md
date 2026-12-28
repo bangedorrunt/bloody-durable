@@ -6,12 +6,13 @@ replayable workflows, schedules, realtime streams, and human-in-the-loop
 signals. The pinned source and contract status live in
 [`parity/contract.json`](../../parity/contract.json).
 
-This repository is a library, not a hosted platform. It has no control plane,
-dashboard, JavaScript runtime, per-actor SQLite database, or network actor
-mesh. Engines are deterministic, time is passed in as `now_ms`, and storage is
-in memory or file-backed. The contract tracks one Rivet surface,
-`execution.leases-parks`, as `full`; the other topics below are adapted
-library features with the limits stated here.
+This repository is not a hosted platform. It has no control plane, dashboard,
+JavaScript runtime, per-actor SQLite database, or network actor mesh.
+`durable.host` adds an in-process actor HTTP API, webhook listener and
+journaled agent turns. Engines are deterministic, time is passed in as
+`now_ms`, and storage is in memory or file-backed. The contract tracks one
+Rivet surface, `execution.leases-parks`, as `full`; the other topics below
+are adapted library features with the limits stated here.
 
 ## Rivet docs page map
 
@@ -25,12 +26,12 @@ library features with the limits stated here.
 | Schedule | `ActorSystem.schedule_call`, `cancel_schedule`, `tick`; cron via `durable.execution` | [Durable actors guide](durable-actors.md#schedules) and [Recipes: cron](recipes.md#scheduled-cron-jobs) | Explicit `now_ms` drives calls. No timezone-aware actor cron binding. |
 | Workflows | `WorkflowDef`, `WfCtx`, `run_workflow`, `run_registered`, `run_workflow_saga` | [Durable workflows guide](durable-workflows.md) | One worker pass per `run_workflow` call. A scheduler drives sleeps and wakes. |
 | Lifecycle | `ActorSystem.register`, `create`, `delete`, `view`, `revert`, blocked actors | [Durable actors guide](durable-actors.md#read-and-inspect) | No `onWake`, `onSleep`, `onDestroy`, or connection hooks. Register before calls; read or delete actors explicitly. |
-| Fork | `ActorSystem.fork` to an explicit new id | [Durable actors guide](durable-actors.md#snapshots-updates-and-forks) | Copy fork only. Hosted phantom routing is `not_hosted`. |
+| Fork | `ActorSystem.fork` and `CallOptions.phantom_id` | [Durable actors guide](durable-actors.md#snapshots-updates-and-forks) | Copy fork to a new id; `phantom_id` routes calls to the fork record. |
 | Testing | `blood test`, examples, `durable/actors/verify_tests.blood`, `durable/stream/verify_tests.blood` | [Testing and verification](testing-and-verification.md) | Blood tests and model/property checks, not the `rivetkit` test harness. |
-| Request handlers, HTTP server, requests | Host `http` server; `durable.stream.DurableStreamsApp` or `DurableStreamsExchange` for stream routes | [Durable streams guide](durable-streams.md#http-server) | Actor HTTP endpoints and gateways are not generated. Bind routes to actor calls or workflow functions yourself. |
-| Authentication, JWT, permissions, CORS | Embedding HTTP server and subscription bearer tokens/JWKS | [Durable streams guide](durable-streams.md#subscriptions-and-webhooks) | Stream-level auth, JWT issuance, custom CORS policy, and multi-tenant policies are host concerns; the stream server sends the protocol CORS and security headers. Subscription claim/callback tokens and webhook signatures are included. |
+| Request handlers, HTTP server, requests | `durable.host.HostExchange`, `durable.stream.DurableStreamsApp` or `DurableStreamsExchange` | [Host services guide](host-services.md), [Durable streams guide](durable-streams.md#http-server) | `HostExchange` serves actor call, view, history, promise, webhook and agent routes. OpenAPI generation and custom routers are not included. |
+| Authentication, JWT, permissions, CORS | `HostExchange` optional bearer token; embedding server and subscription bearer tokens/JWKS | [Host services guide](host-services.md), [Durable streams guide](durable-streams.md#subscriptions-and-webhooks) | `ActorHost.New` accepts one bearer token for `/actors/*`, `/actors/*/promises`, `/agents/*`; JWT issuance, per-actor permissions, custom CORS policy and multi-tenant policies are host concerns. Subscription claim/callback tokens and webhook signatures are included. |
 | SQLite, Drizzle, profiling | Host database behind journaled effects; actor state and file-backed streams | [Durable execution guide](durable-execution.md#journal-and-recovery) | No SQLite database per actor. Put SQL work behind `ctx.step` or `host_call` for replay safety. |
-| Durable agents, agent SDKs, secure code execution, MCP | Plain Blood handlers plus `durable.workflow`, `durable.stream`, and `xstate` | [Recipes](recipes.md) and [Upstream docs parity](upstream-parity.md) | No hosted agent runtime, model gateway, sandbox, or MCP service. |
+| Durable agents, agent SDKs, secure code execution, MCP | `durable.host` agent turns plus `durable.workflow`, `durable.stream`, and `xstate` | [Host services guide](host-services.md) | `HostExchange` journals OpenAI-compatible chat turns with replay and divergence checks. No model gateway, agent sandbox, code generator, tool loop, or MCP service. |
 | Deploy, workers, pools, limits, observability | Build a Blood binary; choose memory or file storage; use event and history queries | [Getting started](getting-started.md) and [Durable execution guide](durable-execution.md) | No cloud control plane, dashboard, or autoscaling pool. |
 | Registry and configuration | Register definitions in code with `ActorDef`, `WorkflowDef`, and `setup` | [Durable actors guide](durable-actors.md) and [Durable workflows guide](durable-workflows.md) | No external registry config file or hosted routing. |
 
@@ -41,7 +42,7 @@ the same kind of app in Blood.
 
 | Rivet guide group | Guides in this group | Local starting point |
 | --- | --- | --- |
-| Agents | durable AI agents, personal agent, subagents, multi-agent system, agent workflows, AI workflows | [Durable workflows guide](durable-workflows.md), [XState guide](xstate.md), [Recipes](recipes.md). Put model HTTP calls in journaled steps; no built-in LLM or tool SDK. |
+| Agents | durable AI agents, personal agent, subagents, multi-agent system, agent workflows, AI workflows | [Host services guide](host-services.md), [Durable workflows guide](durable-workflows.md), [XState guide](xstate.md). `durable.host` journals chat turns against an OpenAI-compatible endpoint; no tool loop or multi-agent mesh. |
 | Agent coordination | agent-to-agent, agent schedules, branch conversations | `durable.actors` calls and queues, workflow signals, `durable.stream` streams. There is no network actor mesh or hosted RPC. |
 | Workflows and background jobs | workflows, cron jobs, webhook delivery | [Durable workflows guide](durable-workflows.md), [Durable execution guide](durable-execution.md), [Recipes: cron](recipes.md#scheduled-cron-jobs) |
 | Realtime and multiplayer | chat room, collaborative text editor, games and multiplayer apps | [Durable streams guide](durable-streams.md#sse) with JSON mode, SSE, subscriptions, and `xstate` for local state. No WebSocket transport or presence service. |

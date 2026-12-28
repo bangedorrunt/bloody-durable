@@ -430,3 +430,339 @@ pub fn DurableReader.read_all(mut engine: Engine, mut r: DurableReader, now_ms: 
     }
     .Ok(batches)
 }
+
+pub struct HttpDurableWriter {
+    pub client: Client,
+    pub config: WriterConfig,
+    pub epoch: u64,
+    pub next_seq: u64,
+    pub pending: Vec<str>,
+    pub pending_bytes: u64,
+    pub closed: bool,
+    pub retries_used: u64,
+    pub epoch_bumps: u64,
+}
+
+/// HTTP-backed writer over the Durable Streams protocol with the same
+/// batching, producer epoch and sequence-gap rules as `DurableWriter`.
+pub fn HttpDurableWriter.new(base_url: str, config: WriterConfig) -> HttpDurableWriter {
+    let batch: u64 = if config.batch_size == 0u64 || config.batch_size > MAX_RECORDS_PER_BATCH {
+        MAX_RECORDS_PER_BATCH
+    } else {
+        config.batch_size
+    }
+    HttpDurableWriter {
+        client: Client.new(base_url),
+        config: WriterConfig { batch_size: batch, ..config.clone() },
+        epoch: 0u64,
+        next_seq: 0u64,
+        pending: [],
+        pending_bytes: 0u64,
+        closed: false,
+        retries_used: 0u64,
+        epoch_bumps: 0u64,
+    }
+}
+
+fn http_ensure_stream(c: Client, cfg: WriterConfig) -> Result<(), StreamError> needs { http.Call } {
+    let _ = Client.create(c, cfg.path.clone(), CreateOptions { content_type: .Some(cfg.content_type.clone()), ..CreateOptions.empty() })?;
+    .Ok(())
+}
+
+fn http_writer_flush_once(c: Client, mut w: HttpDurableWriter, body: Vec<u8>, count: u64) -> Result<DurableWriteOutcome, StreamError> needs { http.Call } {
+    http_ensure_stream(c.clone(), w.config.clone())?
+    let max_tries: u64 = std.u64.saturating_add(w.config.max_retries, 1u64)
+    let tries: u64 = 0u64
+    while tries < max_tries {
+        let opts: AppendOptions = AppendOptions {
+            content_type: .Some(w.config.content_type.clone()),
+            producer_id: .Some(w.config.producer_id.clone()),
+            producer_epoch: .Some(w.epoch),
+            producer_seq: .Some(w.next_seq),
+            ..AppendOptions.empty()
+        }
+        match Client.append(c.clone(), w.config.path.clone(), body.clone(), opts) {
+            .Ok(out) => {
+                if out.status == 409u16 {
+                    match out.expected_seq {
+                        .Some(exp) => {
+                            w.next_seq = exp
+                            w.retries_used = w.retries_used + 1u64
+                            tries = tries + 1u64
+                            continue
+                        },
+                        .None => {
+                            return .Ok(DurableWriteOutcome {
+                                status: out.status,
+                                next_offset: out.next_offset,
+                                records: count,
+                                attempts: tries + 1u64,
+                                epoch: w.epoch,
+                                seq: w.next_seq,
+                                duplicate: out.duplicate,
+                            })
+                        },
+                    }
+                }
+                if out.status == 403u16 {
+                    match out.producer_epoch {
+                        .Some(cur) => {
+                            w.epoch = cur + 1u64
+                            w.next_seq = 0u64
+                            w.epoch_bumps = w.epoch_bumps + 1u64
+                            w.retries_used = w.retries_used + 1u64
+                            tries = tries + 1u64
+                            continue
+                        },
+                        .None => {
+                            return .Ok(DurableWriteOutcome {
+                                status: out.status,
+                                next_offset: out.next_offset,
+                                records: count,
+                                attempts: tries + 1u64,
+                                epoch: w.epoch,
+                                seq: w.next_seq,
+                                duplicate: out.duplicate,
+                            })
+                        },
+                    }
+                }
+                let used_seq: u64 = w.next_seq
+                if out.status == 200u16 || out.status == 204u16 {
+                    w.next_seq = w.next_seq + 1u64
+                }
+                return .Ok(DurableWriteOutcome {
+                    status: out.status,
+                    next_offset: out.next_offset,
+                    records: count,
+                    attempts: tries + 1u64,
+                    epoch: w.epoch,
+                    seq: used_seq,
+                    duplicate: out.duplicate,
+                })
+            },
+            .Err(err) => {
+                if (err.status >= 500u16 || err.code == "transport") && tries + 1u64 < max_tries {
+                    w.retries_used = w.retries_used + 1u64
+                    tries = tries + 1u64
+                    continue
+                }
+                return .Err(err)
+            },
+        }
+    }
+    .Err(StreamError { code: "retry_exhausted", message: "durable writer exhausted its retry budget", status: 503u16 })
+}
+
+pub fn HttpDurableWriter.flush(mut w: HttpDurableWriter) -> Result<DurableWriteOutcome, StreamError> needs { http.Call } {
+    if w.closed {
+        return .Err(err_conflict("writer_closed", "durable writer is closed"))
+    }
+    if w.pending.len() == 0u64 {
+        let head: Result<StreamMeta, StreamError> = Client.head(w.client.clone(), w.config.path.clone())
+        let next_offset: str = match head {
+            .Ok(meta) => meta.tail,
+            .Err(_) => format_offset(0u64),
+        }
+        return .Ok(DurableWriteOutcome {
+            status: 204u16,
+            next_offset,
+            records: 0u64,
+            attempts: 0u64,
+            epoch: w.epoch,
+            seq: w.next_seq,
+            duplicate: false,
+        })
+    }
+    let batch: Vec<str> = w.pending.clone()
+    let body: Vec<u8> = encode_batch(batch.clone())
+    let count: u64 = batch.len()
+    let client: Client = w.client.clone()
+    let outcome: DurableWriteOutcome = http_writer_flush_once(client, mut w, body, count)?
+    if outcome.status == 200u16 || outcome.status == 204u16 {
+        w.pending = []
+        w.pending_bytes = 0u64
+    }
+    .Ok(outcome)
+}
+
+pub fn HttpDurableWriter.write(mut w: HttpDurableWriter, json_value: str) -> Result<Option<DurableWriteOutcome>, StreamError> needs { http.Call } {
+    if w.closed {
+        return .Err(err_conflict("writer_closed", "durable writer is closed"))
+    }
+    if json_value.len() > MAX_RECORD_BYTES {
+        return .Err(StreamError { code: "record_too_large", message: "record exceeds the 1 MiB limit", status: 413u16 })
+    }
+    if content_mode(w.config.content_type.clone()) is .Json {
+        let _ = parse_json_value(std.bytes.of_str(json_value.clone()))?
+    }
+    if w.pending.len() >= w.config.batch_size || std.u64.saturating_add(w.pending_bytes, json_value.len()) > MAX_RECORD_BYTES * 8u64 {
+        let _ = HttpDurableWriter.flush(mut w)?
+    }
+    w.pending.push(json_value.clone())
+    w.pending_bytes = w.pending_bytes + json_value.len()
+    if w.pending.len() >= w.config.batch_size {
+        return match HttpDurableWriter.flush(mut w) {
+            .Ok(out) => .Ok(.Some(out)),
+            .Err(err) => .Err(err),
+        }
+    }
+    .Ok(.None)
+}
+
+pub fn HttpDurableWriter.close(mut w: HttpDurableWriter) -> Result<DurableWriteOutcome, StreamError> needs { http.Call } {
+    if w.closed {
+        let head: Result<StreamMeta, StreamError> = Client.head(w.client.clone(), w.config.path.clone())
+        let next_offset: str = match head {
+            .Ok(meta) => meta.tail,
+            .Err(_) => format_offset(0u64),
+        }
+        return .Ok(DurableWriteOutcome { status: 204u16, next_offset, records: 0u64, attempts: 0u64, epoch: w.epoch, seq: w.next_seq, duplicate: true })
+    }
+    if w.pending.len() > 0u64 {
+        let _ = HttpDurableWriter.flush(mut w)?
+    }
+    let max_tries: u64 = std.u64.saturating_add(w.config.max_retries, 1u64)
+    let tries: u64 = 0u64
+    while tries < max_tries {
+        let opts: AppendOptions = AppendOptions {
+            content_type: .Some(w.config.content_type.clone()),
+            producer_id: .Some(w.config.producer_id.clone()),
+            producer_epoch: .Some(w.epoch),
+            producer_seq: .Some(w.next_seq),
+            closed: true,
+            ..AppendOptions.empty()
+        }
+        match Client.append(w.client.clone(), w.config.path.clone(), [], opts) {
+            .Ok(out) => {
+                if out.status == 409u16 {
+                    match out.expected_seq {
+                        .Some(exp) => {
+                            w.next_seq = exp
+                            tries = tries + 1u64
+                            continue
+                        },
+                        .None => {
+                            return .Ok(DurableWriteOutcome { status: out.status, next_offset: out.next_offset, records: 0u64, attempts: tries + 1u64, epoch: w.epoch, seq: w.next_seq, duplicate: out.duplicate })
+                        },
+                    }
+                }
+                if out.status == 403u16 {
+                    match out.producer_epoch {
+                        .Some(cur) => {
+                            w.epoch = cur + 1u64
+                            w.next_seq = 0u64
+                            w.epoch_bumps = w.epoch_bumps + 1u64
+                            tries = tries + 1u64
+                            continue
+                        },
+                        .None => {
+                            return .Ok(DurableWriteOutcome { status: out.status, next_offset: out.next_offset, records: 0u64, attempts: tries + 1u64, epoch: w.epoch, seq: w.next_seq, duplicate: out.duplicate })
+                        },
+                    }
+                }
+                let used: u64 = w.next_seq
+                w.closed = true
+                w.next_seq = w.next_seq + 1u64
+                return .Ok(DurableWriteOutcome { status: out.status, next_offset: out.next_offset, records: 0u64, attempts: tries + 1u64, epoch: w.epoch, seq: used, duplicate: out.duplicate })
+            },
+            .Err(err) => {
+                if (err.status >= 500u16 || err.code == "transport") && tries + 1u64 < max_tries {
+                    tries = tries + 1u64
+                    continue
+                }
+                return .Err(err)
+            },
+        }
+    }
+    .Err(StreamError { code: "retry_exhausted", message: "durable writer close exhausted its retry budget", status: 503u16 })
+}
+
+pub struct HttpDurableReader {
+    pub client: Client,
+    pub config: ReaderConfig,
+    pub offset: Option<str>,
+    pub done: bool,
+    pub batches_read: u64,
+}
+
+pub fn HttpDurableReader.new(base_url: str, config: ReaderConfig) -> HttpDurableReader {
+    let cap: u64 = if config.max_records == 0u64 || config.max_records > MAX_READ_MESSAGES {
+        MAX_READ_MESSAGES
+    } else {
+        config.max_records
+    }
+    HttpDurableReader {
+        client: Client.new(base_url),
+        config: ReaderConfig { max_records: cap, ..config.clone() },
+        offset: .None,
+        done: false,
+        batches_read: 0u64,
+    }
+}
+
+pub fn HttpDurableReader.read(mut r: HttpDurableReader) -> Result<DurableReadOutcome, StreamError> needs { http.Call } {
+    if r.done {
+        let tail: str = r.offset.clone() ?? format_offset(0u64)
+        return .Ok(DurableReadOutcome { entries: [], next_offset: tail, up_to_date: true, closed: true, done: true, batch_index: r.batches_read })
+    }
+    let opts: ReadOptions = ReadOptions.catch_up(r.offset.clone())
+    let outcome: ReadOutcome = Client.read(r.client.clone(), r.config.path.clone(), opts)?
+    let mut_entries: Vec<str> = decode_json_entries(outcome.body.clone())
+    let mut_next: str = outcome.next_offset.clone()
+    if mut_entries.len() > r.config.max_records {
+        let start_pos: Option<u64> = match r.offset.clone() {
+            .None => .Some(0u64),
+            .Some(off) => {
+                if off == OFFSET_BEGIN {
+                    .Some(0u64)
+                } else {
+                    parse_offset(off)
+                }
+            },
+        }
+        match start_pos {
+            .Some(start) => {
+                let sliced: Vec<str> = []
+                for i in 0..r.config.max_records {
+                    sliced.push(mut_entries[i].clone())
+                }
+                mut_entries = sliced
+                mut_next = format_offset(start + r.config.max_records)
+            },
+            .None => { },
+        }
+    }
+    let batch_index: u64 = r.batches_read
+    r.offset = .Some(mut_next.clone())
+    r.batches_read = r.batches_read + 1u64
+    let at_end: bool = mut_next == outcome.next_offset
+    let is_closed: bool = outcome.closed && outcome.up_to_date && at_end
+    if is_closed {
+        r.done = true
+    }
+    .Ok(DurableReadOutcome {
+        entries: mut_entries,
+        next_offset: mut_next,
+        up_to_date: outcome.up_to_date && at_end,
+        closed: outcome.closed && at_end,
+        done: is_closed,
+        batch_index,
+    })
+}
+
+pub fn HttpDurableReader.read_all(mut r: HttpDurableReader, max_batches: u64) -> Result<Vec<DurableReadOutcome>, StreamError> needs { http.Call } {
+    let batches: Vec<DurableReadOutcome> = []
+    let limit: u64 = if max_batches == 0u64 { 1u64 } else { max_batches }
+    let n: u64 = 0u64
+    while n < limit && !r.done {
+        let b: DurableReadOutcome = HttpDurableReader.read(mut r)?
+        let empty_wait: bool = b.entries.len() == 0u64 && !b.closed
+        batches.push(b.clone())
+        n = n + 1u64
+        if empty_wait {
+            break
+        }
+    }
+    .Ok(batches)
+}

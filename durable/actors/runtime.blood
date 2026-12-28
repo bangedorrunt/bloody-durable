@@ -473,27 +473,50 @@ fn finish_active(mut sys: ActorSystem, key: str, ctx: ActorCtx, result: Result<s
     .Ok(completed_result(mut_rec, call_out, false))
 }
 
-fn run_active(mut sys: ActorSystem, actor_type: str, actor_id: str, now_ms: u64, handler: fn(mut ActorCtx) -> Result<str, ActorError>) -> Result<ActorCallResult, ActorError> needs { std.sys.Fs } {
+fn step_pause_pending(sys: ActorSystem, actor_type: str, actor_id: str) -> bool {
+    match get_record(sys, actor_type, actor_id) {
+        .Some(rec) => !rec.blocked && match rec.active {
+            .Some(a) => a.wait_kind == "step",
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+fn run_active(mut sys: ActorSystem, actor_type: str, actor_id: str, now_ms: u64, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<ActorCallResult, ActorError> needs { std.sys.Fs } {
     let def: ActorDef = match find_def(sys, actor_type.clone()) {
         .Some(d) => d,
         .None => return .Err(ActorError.not_found("actor type not registered: ${actor_type}")),
     }
-    let rec: ActorRecord = match get_record(sys, actor_type.clone(), actor_id.clone()) {
-        .Some(r) => r,
-        .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+    let guard: u64 = 0u64
+    loop {
+        guard = guard + 1u64
+        if guard > MAX_OPLOG_ENTRIES {
+            return .Err(ActorError.internal("actor exceeded the step resume limit"))
+        }
+        let rec: ActorRecord = match get_record(sys, actor_type.clone(), actor_id.clone()) {
+            .Some(r) => r,
+            .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+        }
+        let active: ActiveCall = match rec.active {
+            .Some(a) => a,
+            .None => return .Err(ActorError.internal("no active invocation to run")),
+        }
+        let mut_ctx: ActorCtx = build_ctx(rec.clone(), active.clone(), sys.clone())
+        mut_ctx.now_ms = now_ms
+        let each_result: Result<str, ActorError> = handler(mut mut_ctx)
+        let rep: ActorCallResult = finish_active(mut sys, actor_key(actor_type.clone(), actor_id.clone()), mut_ctx, each_result, def.clone(), now_ms)?
+        if !step_pause_pending(sys, actor_type.clone(), actor_id.clone()) {
+            return .Ok(rep)
+        }
     }
-    let active: ActiveCall = match rec.active {
-        .Some(a) => a,
-        .None => return .Err(ActorError.internal("no active invocation to run")),
-    }
-    let mut_ctx: ActorCtx = build_ctx(rec.clone(), active.clone(), sys.clone())
-    mut_ctx.now_ms = now_ms
-    let each_result: Result<str, ActorError> = handler(mut mut_ctx)
-    finish_active(mut sys, actor_key(actor_type, actor_id), mut_ctx, each_result, def, now_ms)
 }
 
 fn active_ready(active: ActiveCall, rec: ActorRecord, now_ms: u64) -> bool {
     if active.wait_kind == "none" {
+        return true
+    }
+    if active.wait_kind == "step" {
         return true
     }
     if active.wait_kind == "timer" {
@@ -522,7 +545,7 @@ fn active_ready(active: ActiveCall, rec: ActorRecord, now_ms: u64) -> bool {
     }
 }
 
-pub fn ActorSystem.drain(mut sys: ActorSystem, actor_type: str, actor_id: str, now_ms: u64, handler: fn(mut ActorCtx) -> Result<str, ActorError>) -> Result<Vec<ActorCallResult>, ActorError> needs { std.sys.Fs } {
+pub fn ActorSystem.drain(mut sys: ActorSystem, actor_type: str, actor_id: str, now_ms: u64, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<Vec<ActorCallResult>, ActorError> needs { std.sys.Fs } {
     ActorSystem.load(mut sys)?
     let results: Vec<ActorCallResult> = []
     if find_def(sys, actor_type.clone()) is .None {
@@ -576,11 +599,20 @@ pub fn ActorSystem.drain(mut sys: ActorSystem, actor_type: str, actor_id: str, n
 
 /// Core Rivet-style `call` verb. An idle actor runs at once; a busy actor queues
 /// the call. The same idempotency key returns the recorded first result.
-pub fn ActorSystem.call(mut sys: ActorSystem, actor_type: str, actor_id: str, method: str, input: str, now_ms: u64, opts: CallOptions, handler: fn(mut ActorCtx) -> Result<str, ActorError>) -> Result<ActorCallResult, ActorError> needs { std.sys.Fs } {
+pub fn ActorSystem.call(mut sys: ActorSystem, actor_type: str, actor_id: str, method: str, input: str, now_ms: u64, opts: CallOptions, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<ActorCallResult, ActorError> needs { std.sys.Fs } {
     ActorSystem.load(mut sys)?
     let def: ActorDef = match find_def(sys, actor_type.clone()) {
         .Some(d) => d.clone(),
         .None => return .Err(ActorError.not_found("actor type not registered: ${actor_type}")),
+    }
+    let actor_id: str = match opts.phantom_id.clone() {
+        .Some(pid) => {
+            if get_record(sys, actor_type.clone(), pid.clone()) is .None {
+                return .Err(ActorError.not_found("phantom actor not found: ${pid}"))
+            }
+            pid
+        },
+        .None => actor_id.clone(),
     }
     let key: str = actor_key(actor_type.clone(), actor_id.clone())
     let rec_opt: Option<ActorRecord> = sys.actors.lookup_str(key.clone())
@@ -716,12 +748,12 @@ pub fn ActorSystem.call(mut sys: ActorSystem, actor_type: str, actor_id: str, me
 }
 
 /// Rivet-shaped alias for `call`.
-pub fn ActorSystem.action(mut sys: ActorSystem, actor_type: str, actor_id: str, method: str, input: str, now_ms: u64, opts: CallOptions, handler: fn(mut ActorCtx) -> Result<str, ActorError>) -> Result<ActorCallResult, ActorError> needs { std.sys.Fs } {
+pub fn ActorSystem.action(mut sys: ActorSystem, actor_type: str, actor_id: str, method: str, input: str, now_ms: u64, opts: CallOptions, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<ActorCallResult, ActorError> needs { std.sys.Fs } {
     ActorSystem.call(mut sys, actor_type, actor_id, method, input, now_ms, opts, handler)
 }
 
 /// Fire-and-forget trigger: returns call metadata immediately.
-pub fn ActorSystem.send(mut sys: ActorSystem, actor_type: str, actor_id: str, method: str, input: str, now_ms: u64, handler: fn(mut ActorCtx) -> Result<str, ActorError>) -> Result<CallInfo, ActorError> needs { std.sys.Fs } {
+pub fn ActorSystem.send(mut sys: ActorSystem, actor_type: str, actor_id: str, method: str, input: str, now_ms: u64, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<CallInfo, ActorError> needs { std.sys.Fs } {
     let opts: CallOptions = CallOptions.trigger()
     let res: ActorCallResult = ActorSystem.call(mut sys, actor_type.clone(), actor_id.clone(), method.clone(), input, now_ms, opts, handler)?
     .Ok(CallInfo { actor_type: actor_type.clone(), actor_id: actor_id.clone(), method: method.clone(), key: res.key, invoked_at_ms: now_ms })
@@ -1004,7 +1036,7 @@ fn due_actors(mut sys: ActorSystem, now_ms: u64) -> Vec<(str, str)> {
 }
 
 /// Drive waiting timers/promises, queued calls and due schedules.
-pub fn ActorSystem.tick(mut sys: ActorSystem, now_ms: u64, handler: fn(mut ActorCtx) -> Result<str, ActorError>) -> Result<Vec<ActorCallResult>, ActorError> needs { std.sys.Fs } {
+pub fn ActorSystem.tick(mut sys: ActorSystem, now_ms: u64, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<Vec<ActorCallResult>, ActorError> needs { std.sys.Fs } {
     ActorSystem.load(mut sys)?
     let results: Vec<ActorCallResult> = []
     let actors: Vec<(str, str)> = due_actors(mut sys, now_ms)
@@ -1047,13 +1079,13 @@ pub fn ActorSystem.tick(mut sys: ActorSystem, now_ms: u64, handler: fn(mut Actor
 
 /// Resume waiting actors whose timer or promise is ready, including promises
 /// completed before a restart.
-pub fn ActorSystem.resume(mut sys: ActorSystem, actor_type: str, actor_id: str, now_ms: u64, handler: fn(mut ActorCtx) -> Result<str, ActorError>) -> Result<Vec<ActorCallResult>, ActorError> needs { std.sys.Fs } {
+pub fn ActorSystem.resume(mut sys: ActorSystem, actor_type: str, actor_id: str, now_ms: u64, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<Vec<ActorCallResult>, ActorError> needs { std.sys.Fs } {
     ActorSystem.drain(mut sys, actor_type, actor_id, now_ms, handler)
 }
 
 /// Recover running invocations after a crash. Recorded host calls and steps
 /// replay from the oplog.
-pub fn ActorSystem.recover(mut sys: ActorSystem, now_ms: u64, handler: fn(mut ActorCtx) -> Result<str, ActorError>) -> Result<Vec<ActorCallResult>, ActorError> needs { std.sys.Fs } {
+pub fn ActorSystem.recover(mut sys: ActorSystem, now_ms: u64, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<Vec<ActorCallResult>, ActorError> needs { std.sys.Fs } {
     ActorSystem.load(mut sys)?
     let results: Vec<ActorCallResult> = []
     let actors: Vec<(str, str)> = due_actors(mut sys, now_ms)
@@ -1150,7 +1182,7 @@ pub fn ActorSystem.update_actor(mut sys: ActorSystem, actor_type: str, actor_id:
 /// Update an actor by replaying its completed calls under `handler` from the
 /// registered initial state. Restores the original record if replay suspends
 /// or fails.
-pub fn ActorSystem.update_actor_replay(mut sys: ActorSystem, actor_type: str, actor_id: str, new_version: str, now_ms: u64, handler: fn(mut ActorCtx) -> Result<str, ActorError>) -> Result<ActorView, ActorError> needs { std.sys.Fs } {
+pub fn ActorSystem.update_actor_replay(mut sys: ActorSystem, actor_type: str, actor_id: str, new_version: str, now_ms: u64, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<ActorView, ActorError> needs { std.sys.Fs } {
     ActorSystem.load(mut sys)?
     let def: ActorDef = match find_def(sys, actor_type.clone()) {
         .Some(d) => d,

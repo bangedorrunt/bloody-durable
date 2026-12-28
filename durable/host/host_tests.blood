@@ -1,0 +1,234 @@
+namespace durable.host
+
+const TEST_SEED: [u8; 32] = [7u8; 32]
+
+fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s.clone())? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+fn host_counter_handler(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+    if ctx.method == "add" {
+        let cur: u64 = parse_u64_or(ctx.state.clone(), 0u64)
+        let by: u64 = parse_u64_or(ctx.input.clone(), 0u64)
+        ctx.set_state("${cur + by}")
+        return .Ok(ctx.state.clone())
+    }
+    if ctx.method == "get" {
+        return .Ok(ctx.state.clone())
+    }
+    .Ok(ctx.state.clone())
+}
+
+fn host_promise_handler(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+    let hook: durable.actors.WebhookHandle = ctx.new_promise("payment")?
+    let value: str = ctx.await_promise(hook.id.clone())?
+    ctx.set_state(value.clone())
+    .Ok(value)
+}
+
+fn host_counter_def() -> durable.actors.ActorDef {
+    durable.actors.ActorDef { actor_type: "Counter", initial_state: "0", ..durable.actors.ActorDef.default() }
+}
+
+layer HostCounterHandler: HostHandler {
+    fn handle(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+        host_counter_handler(mut ctx)
+    }
+}
+
+layer HostPromiseHandler: HostHandler {
+    fn handle(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+        host_promise_handler(mut ctx)
+    }
+}
+
+fn host_agent_def() -> AgentDef {
+    AgentDef {
+        name: "echo",
+        model_url: "http://model.local/v1/chat",
+        model: "test-model",
+        system_prompt: "Be brief.",
+        max_turns: 2u64,
+        api_key: .None,
+    }
+}
+
+fn model_stub_config() -> http.ClientStubConfig {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    let reply: str = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hello from model\"}}]}"
+    let route: http.StubRoute = http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/v1/chat" }, 200u16, headers, std.bytes.of_str(reply))
+    http.ClientStubConfig.empty().with_route(route)
+}
+
+test "host actor API calls, views, history and errors" {
+    provide {
+        HostCounterHandler,
+        ActorHost.New("", "http://local", [], .None),
+        HostExchange,
+        durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        ActorHost.register(host_counter_def())?
+        let add1: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Counter/a1/call/add").body_text("5"))
+        assert add1.status == 200u16
+        assert std.text.contains(add1.body_text()?, "\"output\":\"5\"")
+        let add2: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Counter/a1/call/add").body_text("7"))
+        assert add2.status == 200u16
+        assert std.text.contains(add2.body_text()?, "\"output\":\"12\"")
+        let view: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1"))
+        assert view.status == 200u16
+        assert std.text.contains(view.body_text()?, "\"state\":\"12\"")
+        let missing: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/nope"))
+        assert missing.status == 404u16
+        assert std.text.contains(missing.body_text()?, "not_found")
+        let no_def: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Unknown/x/call/add").body_text("1"))
+        assert no_def.status == 404u16
+        let idem1: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Counter/a2/call/add").body_text("3").header("Idempotency-Key", "k1"))
+        assert idem1.status == 200u16
+        assert std.text.contains(idem1.body_text()?, "\"output\":\"3\"")
+        let idem2: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Counter/a2/call/add").body_text("3").header("Idempotency-Key", "k1"))
+        assert idem2.status == 200u16
+        assert std.text.contains(idem2.body_text()?, "\"output\":\"3\"")
+        let view2: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a2"))
+        assert std.text.contains(view2.body_text()?, "\"state\":\"3\"")
+        let hist: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1/history"))
+        assert hist.status == 200u16
+        assert std.text.contains(hist.body_text()?, "\"calls\"")
+        let bad_turn: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/runs/r1/turns/x").body_text("hi"))
+        assert bad_turn.status == 400u16
+    }
+}
+
+test "host webhook delivery resumes a waiting actor" {
+    let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
+    provide {
+        HostPromiseHandler,
+        ActorHost.New("", "http://local", [], .None),
+        HostExchange,
+        durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+        http.Client.Stub(stub_cfg),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        let def: durable.actors.ActorDef = durable.actors.ActorDef { actor_type: "Payer", initial_state: "", ..durable.actors.ActorDef.default() }
+        ActorHost.register(def)?
+        let call: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Payer/p1/call/pay").body_text(""))
+        assert call.status == 202u16
+        let body: str = call.body_text()?
+        assert std.text.contains(body.clone(), "\"status\":\"waiting\"")
+        let unknown: http.TestRes = http.call_exchange(http.TestReq.post("/webhooks/payer/missing").body_text("{}"))
+        assert unknown.status == 404u16
+        let pending: http.TestRes = http.call_exchange(http.TestReq.get("/webhooks/payer/missing"))
+        assert pending.status == 404u16
+        let promises_res: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Payer/p1/promises"))
+        assert promises_res.status == 200u16
+        let promises: Vec<durable.actors.PromiseRecord> = promises_res.json<Vec<durable.actors.PromiseRecord>>()?
+        assert promises.len() == 1u64
+        let promise_id: str = promises[0].id.clone()
+        assert promises[0].url.clone() == "http://local/webhooks/payer/${promise_id}"
+        let delivered: http.TestRes = http.call_exchange(http.TestReq.post("/webhooks/payer/${promise_id}").body_text("paid"))
+        assert delivered.status == 200u16
+        assert std.text.contains(delivered.body_text()?, "\"completed\":true")
+        let after: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Payer/p1"))
+        assert after.status == 200u16
+        assert std.text.contains(after.body_text()?, "\"state\":\"paid\"")
+        let status: http.TestRes = http.call_exchange(http.TestReq.get("/webhooks/payer/${promise_id}"))
+        assert status.status == 200u16
+        assert std.text.contains(status.body_text()?, "\"completed\":true")
+    }
+}
+
+test "host bearer auth guards actor and agent routes but not webhooks" {
+    provide {
+        HostCounterHandler,
+        ActorHost.New("", "http://local", [host_agent_def()], .Some("secret")),
+        HostExchange,
+        durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+        http.Client.Stub(model_stub_config()),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        ActorHost.register(host_counter_def())?
+        let denied: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1"))
+        assert denied.status == 401u16
+        let wrong: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1").bearer("bad"))
+        assert wrong.status == 401u16
+        let allowed: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Counter/a1/call/add").bearer("secret").body_text("2"))
+        assert allowed.status == 200u16
+        let agent_denied: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/runs/r1/turns/0").body_text("hi"))
+        assert agent_denied.status == 401u16
+        let agent_ok: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/runs/r1/turns/0").bearer("secret").body_text("hi"))
+        assert agent_ok.status == 200u16
+        let hook: http.TestRes = http.call_exchange(http.TestReq.post("/webhooks/payer/missing").body_text("{}"))
+        assert hook.status == 404u16
+    }
+}
+
+test "host agent turns journal replies and replay recorded turns" {
+    provide {
+        HostCounterHandler,
+        ActorHost.New("", "http://local", [host_agent_def()], .None),
+        HostExchange,
+        durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+        http.Client.Stub(model_stub_config()),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        ActorHost.register(host_counter_def())?
+        let t0: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/runs/r1/turns/0").body_text("hi"))
+        assert t0.status == 200u16
+        let t0_body: str = t0.body_text()?
+        assert std.text.contains(t0_body.clone(), "\"reply\":\"hello from model\"")
+        assert std.text.contains(t0_body.clone(), "\"replayed\":false")
+        let t0_again: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/runs/r1/turns/0").body_text("hi"))
+        assert t0_again.status == 200u16
+        let t0_again_body: str = t0_again.body_text()?
+        assert std.text.contains(t0_again_body.clone(), "\"replayed\":true")
+        assert http.ClientStubCtrl.requests().len() == 1u64
+        let t1: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/runs/r1/turns/1").body_text("again"))
+        assert t1.status == 200u16
+        assert http.ClientStubCtrl.requests().len() == 2u64
+        let diverge: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/runs/r1/turns/1").body_text("changed"))
+        assert diverge.status == 409u16
+        assert std.text.contains(diverge.body_text()?, "history_diverged")
+        let gap: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/runs/r1/turns/0").body_text("other"))
+        assert gap.status == 409u16
+        let limit: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/runs/r1/turns/2").body_text("third"))
+        assert limit.status == 409u16
+        assert std.text.contains(limit.body_text()?, "turn_limit")
+        let run: http.TestRes = http.call_exchange(http.TestReq.get("/agents/echo/runs/r1"))
+        assert run.status == 200u16
+        let run_body: str = run.body_text()?
+        assert std.text.contains(run_body.clone(), "\"reply\":\"hello from model\"")
+        let missing: http.TestRes = http.call_exchange(http.TestReq.post("/agents/nobody/runs/r1/turns/0").body_text("hi"))
+        assert missing.status == 404u16
+    }
+}
+
+test "host exchange routes actor-scoped durable streams alongside host routes" {
+    provide {
+        HostCounterHandler,
+        ActorHost.New("", "http://local", [], .None),
+        HostExchange,
+        durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        ActorHost.register(host_counter_def())?
+        let created: http.TestRes = http.call_exchange(http.TestReq.put("/actors/Counter/a1/streams/events").header("Content-Type", "text/plain"))
+        assert created.status == 201u16
+        let appended: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Counter/a1/streams/events").header("Content-Type", "text/plain").body_text("hello"))
+        assert appended.status == 204u16
+        let read: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1/streams/events"))
+        assert read.status == 200u16
+        assert read.body_text()? == "hello"
+        let view: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1"))
+        assert view.status == 404u16
+    }
+}

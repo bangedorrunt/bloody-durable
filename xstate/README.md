@@ -99,7 +99,7 @@ The suite includes unit tests for the engine, JSON round-tripping, actor behavio
 ## Benchmarks
 
 `blood bench -k bench_` from the repository root (benchmarks live in the
-[`benchmarks`](../benchmarks) package; Blood 0.0.21, `-O3`, Apple arm64; median
+[`benchmarks`](../benchmarks) package; Blood 0.0.25, `-O3`, Apple arm64; median
 ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |

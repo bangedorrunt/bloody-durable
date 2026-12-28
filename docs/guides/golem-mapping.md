@@ -3,14 +3,16 @@
 [Blood for Golem](https://golemcloud.github.io/blood-golem/) documents the
 `golem` SDK for Golem 1.6 actors written in Blood. This repository provides
 library packages with the same actor shapes: `durable.actors` for durable
-actors, `durable.stream` for streams and stream I/O, `durable.workflow` for
-sagas and replayable workflows, and `durable.execution` for leases, parks,
-cron, and journals.
+actors, `durable.host` for the in-process actor HTTP API, webhooks and
+journaled agent turns, `durable.stream` for streams and stream I/O,
+`durable.workflow` for sagas and replayable workflows, and `durable.execution`
+for leases, parks, cron, and journals.
 
 This repository does not ship the `golem` SDK, a Golem server, `golem-blood`,
-`golem.yaml`, deploy commands, or host services. The tables below map each
-upstream book section to a local task and mark the features that need a host
-seam or are outside the library. The pinned source and status live in
+`golem.yaml`, deploy commands, a control plane, JWT issuance, per-actor
+policies, or an agent sandbox. The tables below map each upstream book section
+to a local task and mark the features that need a host seam or are outside the
+library. The pinned source and status live in
 [`parity/contract.json`](../../parity/contract.json).
 
 ## Upstream page map
@@ -20,21 +22,21 @@ seam or are outside the library. The pinned source and status live in
 | Start: install, first app, project layout, testing, troubleshooting, ten terms, deploy and update | [Getting started](getting-started.md), [Testing and verification](testing-and-verification.md) | Use a Blood workspace. Build a binary. There is no `golem-blood` project generator or deploy command. |
 | Actors: define, values | [Durable actors guide](durable-actors.md) | `ActorDef` registers a type. A plain Blood handler replaces the service and layer pair. `Refined` checks input bounds. |
 | Actors: state and updates | [Durable actors guide](durable-actors.md#snapshots-updates-and-forks) | State is a string. Use count or interval snapshots, `snapshot_now`, `restore_snapshot`, `update_actor`, `update_actor_replay`, and `revert`. |
-| Actors: instances | [Durable actors guide](durable-actors.md#snapshots-updates-and-forks) | Use `ActorDef.ephemeral` for fresh state per call. `ActorSystem.fork` copies to a new id. Hosted phantom routing is not included. |
+| Actors: instances | [Durable actors guide](durable-actors.md#snapshots-updates-and-forks) | Use `ActorDef.ephemeral` for fresh state per call. `ActorSystem.fork` copies to a new id and marks it as a phantom; pass `CallOptions.phantom_id` to route calls to the fork. |
 | Actors: calling | [Durable actors guide](durable-actors.md#call-verbs) | Use `call`, `action`, `send`, and `cancel_call`. Actors run one call at a time; later calls wait in a FIFO queue. |
 | Actors: scheduling | [Durable actors guide](durable-actors.md#schedules) and [Durable execution guide](durable-execution.md#cron) | `schedule_call` handles one-shot and fixed-interval calls. For cron expressions, plan ticks with `durable.execution` and call the actor. |
 | Actors: configuration, reflection | [Durable actors guide](durable-actors.md#read-and-inspect) | Set `ActorDef` fields in code. Read state with `view`, `list`, `history`, and `pending_call`. There is no Golem configuration, secret, or reflection host API. |
-| Reliability: durability | [Durable actors guide](durable-actors.md#replay-and-durable-steps) | `host_call` and `durable_step` record results in the oplog. Records persist at suspension boundaries. A crash before a suspension reruns the handler from the invocation start. |
+| Reliability: durability | [Durable actors guide](durable-actors.md#replay-and-durable-steps) | `host_call` and `durable_step` record results in the oplog. Each completed step is a save point: the runtime suspends, persists and replays until the handler returns. An effect in flight when a crash happens repeats on recovery; use idempotency keys for remote effects. |
 | Reliability: retries | [Durable actors guide](durable-actors.md#retries) | `RetryPolicy`, `RetryWhen`, `RetryRule`, `ActorCtx.retry_with`, and `retry_about` follow Golem-shaped schedules and rules. |
 | Reliability: sagas | [Durable workflows guide](durable-workflows.md#saga-rollback) | `rollback_checkpoint`, `compensate`, and `run_workflow_saga` compensate in LIFO order. |
-| Reliability: waiting for people | [Durable actors guide](durable-actors.md#waits-and-promises) and [Recipes](recipes.md#human-in-the-loop-approval) | `new_promise`, `await_promise`, `complete_promise`, and `deliver_webhook`; workflows use `wait_for` and `signal_workflow`. The host owns the HTTP webhook route. |
-| Streams: durable streams | [Durable streams guide](durable-streams.md) and [`DurableReader` / `DurableWriter`](durable-streams.md#durable-reader-and-writer) | Batched JSON reads and writes with the 1 MiB record and 4096 message limits, producer epoch bump, and sequence-gap repair. No Golem HTTP sidecar. |
-| Streams: actor streams | [Durable streams guide](durable-streams.md#http-server) | `streams.actor-http-endpoints` is `not_hosted`. Use the stream engine or reader/writer and add your own routes. |
-| Web: endpoints, parameters, auth and CORS, routers | [Durable streams guide](durable-streams.md#http-server) | Endpoint generation, OpenAPI, auth, custom CORS policy, and routers are `not_hosted`. The stream layer sends the protocol CORS and security headers. Serve streams with `DurableStreamsApp` or `DurableStreamsShared.New` plus `DurableStreamsExchange`; bind actor calls to your own `http` routes. |
+| Reliability: waiting for people | [Durable actors guide](durable-actors.md#waits-and-promises) and [Recipes](recipes.md#human-in-the-loop-approval) | `new_promise`, `await_promise`, `complete_promise`, and `deliver_webhook`; workflows use `wait_for` and `signal_workflow`. `HostExchange` serves `POST /webhooks/{name}/{promise_id}` and resumes the waiting actor. |
+| Streams: durable streams | [Durable streams guide](durable-streams.md) and [`DurableReader` / `DurableWriter`](durable-streams.md#durable-reader-and-writer) | Batched JSON reads and writes over the engine or HTTP with the 1 MiB record and 4096 message limits, producer epoch bump, and sequence-gap repair. |
+| Streams: actor streams | [Durable streams guide](durable-streams.md#http-server) | `actor_stream_path` and `HostExchange` map `/actors/{type}/{id}/streams/...` to stream path `actors/{type}/{id}/...`. Actor existence and per-actor auth are not checked. |
+| Web: endpoints, parameters, auth and CORS, routers | [Durable streams guide](durable-streams.md#http-server), [Host services guide](host-services.md) | `HostExchange` serves actor call, view, history, promise and webhook routes with optional bearer-token auth. OpenAPI generation, custom CORS policy, JWT issuance, and per-actor policies are not included. The stream layer sends the protocol CORS and security headers. |
 | Web: HTTP client | [Durable streams guide](durable-streams.md#http-client) | Use Blood's `http` package or `durable.stream.Client`. |
 | Web: webhooks | [Durable streams guide](durable-streams.md#subscriptions-and-webhooks) | Use `webhook` or `pull-wake` subscriptions with signed callbacks, retries, and JWKS. For actor promises, call `ActorSystem.deliver_webhook`. |
 | Web: WebSockets | [Durable streams guide](durable-streams.md#sse) | No WebSocket layer. Use SSE, long-poll, or the host HTTP layer. |
-| Web: LLM | Plain Blood HTTP calls inside handlers or journaled steps | No `golem-ai` library. Call the provider API through `http`. Use a host call or durable step for replay safety. |
+| Web: LLM | [Host services guide](host-services.md) | `durable.host` `AgentDef`, `AgentTurn`, and `HostExchange` call an OpenAI-compatible chat completions endpoint and journal each turn. No sandbox, code generator, tool loop, or `golem-ai` library. |
 | Data: databases, Postgres, MySQL, Ignite | Host database behind journaled effects | No SQL or database layer in these packages. Keep actor state as JSON or use streams; put database work behind `host_call` or `ctx.step`. |
 | Host: files, storage, history, logging and tracing | [Durable actors guide](durable-actors.md#read-and-inspect), [Durable execution guide](durable-execution.md#journal-and-recovery) | Use `std.sys.Fs` and file-backed engines. Read `ActorSystem.history`, `Engine.events_for`, `Engine.effects_for`, and `workflow_history`. Permission cards and quotas are not included. |
 | Functions: define, call, middleware | Plain Blood functions and handlers | No decorators or middleware pipeline. Call functions directly or dispatch by a name string. |
@@ -51,22 +53,22 @@ The contract tracks these Golem surfaces:
 | `actor.call-verbs` | `full` | `ActorSystem.call`, `action`, `send`, `cancel_call` |
 | `actor.idempotency` | `full` | `CallOptions.with_key`, `ActorSystem.call` |
 | `actor.read-only-cache` | `full` | `CallOptions.read_only`, `READ_ONLY_SIDE_EFFECT`, `ActorSystem.revert` |
-| `actor.durable-steps` | `adapted` | `ActorCtx.host_call`, `durable_step`, `has_host_result` |
+| `actor.durable-steps` | `full` | `ActorCtx.host_call`, `durable_step`, `has_host_result`, `ActorSystem.recover` |
 | `actor.snapshots` | `full` | `ActorDef.snapshot_every`, `snapshot_every_ms`, `snapshot_now`, `restore_snapshot` |
 | `actor.update-revert` | `full` | `update_actor`, `update_actor_replay`, `revert` |
-| `actor.fork` | `adapted` | `ActorSystem.fork`, `ActorFork` |
+| `actor.fork` | `full` | `ActorSystem.fork`, `ActorFork`, `CallOptions.phantom_id` |
 | `actor.retries` | `full` | `RetryPolicy`, `RetryWhen`, `RetryRule`, `retry_with`, `retry_about` |
-| `actor.promises-webhooks` | `adapted` | `new_promise`, `await_promise`, `await_promise_until`, `complete_promise`, `deliver_webhook` |
+| `actor.promises-webhooks` | `full` | `new_promise`, `await_promise`, `await_promise_until`, `complete_promise`, `deliver_webhook`, `HostExchange` |
 | `actor.schedules` | `full` | `schedule_call`, `cancel_schedule`, `tick` |
 | `actor.sagas` | `full` | `WfCtx.rollback_checkpoint`, `compensate`, `run_workflow_saga` |
-| `streams.reader-writer` | `adapted` | `DurableReader`, `DurableWriter`, `WriterConfig`, `ReaderConfig` |
-| `streams.actor-http-endpoints` | `not_hosted` | No local symbols; use stream I/O plus your routes |
-| `hosted.actor-http-api` | `not_hosted` | No local symbols; bind your HTTP server to `ActorSystem` |
-| `hosted.agent-runtime` | `not_hosted` | No local symbols; run workflows in your own process |
+| `streams.reader-writer` | `full` | `DurableReader`, `DurableWriter`, `HttpDurableReader`, `HttpDurableWriter`, `WriterConfig`, `ReaderConfig` |
+| `streams.actor-http-endpoints` | `adapted` | `actor_stream_path`, `DurableStreamsExchange`, `HostExchange` |
+| `hosted.actor-http-api` | `adapted` | `ActorHost`, `ActorHost.New`, `HostExchange`, `HostHandler` |
+| `hosted.agent-runtime` | `adapted` | `AgentDef`, `AgentTurn`, `AgentRun`, `HostExchange` |
 
 `full` means the library covers the surface. `adapted` means the behavior has
-a documented local difference. `not_hosted` means the feature belongs to a
-hosted service. The contract has no `missing` Golem surface.
+a documented local difference. The contract has no `not_hosted` or `missing`
+Golem surface.
 
 ## Actor quick start
 
@@ -137,9 +139,10 @@ parks until `complete_promise` or `deliver_webhook` supplies a body; add a
 deadline with `await_promise_until`.
 
 Resume with `ActorSystem.resume`, `drain`, `tick`, or `recover`. A promise URL
-is a deterministic string such as `http://host/webhooks/counter/p_...`. The
-package has no HTTP server. Your host serves that route and calls
-`ActorSystem.deliver_webhook`.
+is a deterministic string such as `http://host/webhooks/counter/p_...`.
+`durable.host.HostExchange` serves that route and calls
+`ActorSystem.deliver_webhook`, then resumes the waiting actor. The actor
+package itself has no HTTP server.
 
 ## Retries
 

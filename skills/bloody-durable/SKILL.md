@@ -1,13 +1,13 @@
 ---
 name: bloody-durable
-description: Guides work in the bloody-durable Blood repository and its durable stream, durable execution, durable workflow, and XState packages. Use when a task involves durable streams, durable jobs, workflow replay, sagas, cron, SSE, webhooks, statecharts, or choosing between the Blood packages.
+description: Guides work in the bloody-durable Blood repository and its durable stream, execution, workflow, actor, host, and XState packages. Use when a task involves durable streams, durable jobs, workflow replay, sagas, cron, SSE, webhooks, actors, host HTTP routes, agent turns, statecharts, or choosing between the Blood packages.
 ---
 
 # bloody-durable
 
 ## Overview
 
-`bloody-durable` is a pure-Blood workspace with four packages:
+`bloody-durable` is a pure-Blood workspace with seven packages:
 
 - `durable.stream` — append-only streams, HTTP/SSE server layers, typed
   client, subscriptions, and webhooks.
@@ -15,11 +15,19 @@ description: Guides work in the bloody-durable Blood repository and its durable 
   signals, cron, journal, recovery, and journaled effects.
 - `durable.workflow` — workflow definitions, registry, `WfCtx`, replay,
   version/input pinning, saga rollback, history, and joins.
+- `durable.actors` — Golem-shaped durable actors with Rivet call verbs,
+  FIFO queues, replay, step save points, snapshots, promises, schedules,
+  retries, forks, and phantom ids.
+- `durable.host` — HTTP host for actor routes, webhooks, bearer auth,
+  journaled agent turns, and shared Durable Streams routes.
 - `xstate` — Blood-native XState v6 core: JSON machines, pure transitions,
   deterministic actors, timers, rejections, and Mermaid.
+- `parity` — versioned upstream sync contract for Golem, Rivet Actors,
+  Durable Streams, and XState.
 
-The packages are deterministic libraries. Time is passed in as `now_ms`;
-there is no hosted control plane, JavaScript runtime, or FFI.
+The package engines are deterministic libraries. Time is passed in as `now_ms`;
+`durable.host` uses `std.sys.Clock.Live` only in its HTTP layer. There is no
+hosted control plane, JavaScript runtime, or FFI.
 
 ## When to use
 
@@ -51,6 +59,8 @@ adding dependencies or capabilities.
 | Append-only log, journal, SSE, webhooks, subscriptions | `durable.stream` | [`docs/guides/durable-streams.md`](../../docs/guides/durable-streams.md) |
 | Durable job with leases, retries, parks, signals, cron, recovery | `durable.execution` | [`docs/guides/durable-execution.md`](../../docs/guides/durable-execution.md) |
 | Named multi-step workflow with replay, sleeps, signals, saga, history | `durable.workflow` | [`docs/guides/durable-workflows.md`](../../docs/guides/durable-workflows.md) |
+| Addressable actor with call verbs, state, snapshots, promises, retries | `durable.actors` | [`docs/guides/durable-actors.md`](../../docs/guides/durable-actors.md) |
+| Actor HTTP API, webhooks, bearer auth, journaled agent turns | `durable.host` | [`docs/guides/host-services.md`](../../docs/guides/host-services.md) |
 | State machine, guards, parallel/history states, deterministic actors | `xstate` | [`docs/guides/xstate.md`](../../docs/guides/xstate.md) |
 
 If the task is a workflow that also exposes live progress, combine
@@ -62,14 +72,16 @@ effects, keep the model in `xstate` and put effects in
 
 - Package skill: [`durable-stream`](../durable-stream/SKILL.md),
   [`durable-execution`](../durable-execution/SKILL.md),
-  [`durable-workflow`](../durable-workflow/SKILL.md), or
+  [`durable-workflow`](../durable-workflow/SKILL.md),
+  [`durable-host`](../durable-host/SKILL.md), or
   [`xstate`](../xstate/SKILL.md).
 - Recipes: [`docs/guides/recipes.md`](../../docs/guides/recipes.md).
 - Rivet translation: [`docs/guides/rivet-mapping.md`](../../docs/guides/rivet-mapping.md).
 
 ### 4. Implement with repository conventions
 
-- Use pure Blood 0.0.21 syntax and existing package patterns.
+- Use pure Blood 0.0.25 syntax and existing package patterns. The workspace
+  pins `toolchain: "0.0.25"` and `package.lock` tracks the v0.0.25 packages.
 - Pass `now_ms` explicitly; never read the wall clock inside an engine.
 - Keep `verify` test-only (`verify_tests.blood`); do not add it as a runtime
   dependency.
@@ -77,7 +89,9 @@ effects, keep the model in `xstate` and put effects in
   `Engine.new_file(root)` for persistence.
 - Use `http.Call.Loopback` with `DurableStreamsApp`, or with
   `DurableStreamsShared.New` plus `DurableStreamsExchange`, for socket-free
-  HTTP tests.
+  HTTP tests. For host tests, use `http.call_exchange` with `ActorHost.New`,
+  `HostExchange`, `DurableStreamsShared.New`, `http.Client.Stub`,
+  `std.sys.Clock.Test`, and `std.sys.MemFs`.
 - Preserve existing public API names and error codes unless the task is an
   intentional API change.
 
@@ -114,3 +128,5 @@ For a focused change, run the package suite first (`blood test xstate`,
 | Adding `verify` as a runtime dependency | Keep it in `verify_tests.blood` as a test dependency |
 | Treating `xstate` as a JavaScript runtime | Use JSON machines and the Blood expression AST |
 | Using `DurableStreamsApp` for long-lived live SSE | Use `DurableStreamsShared.New`, `DurableStreamsWorker`, a `http.WorkerPool`, and `DurableStreamsExchange` with `http.serve_exchange` |
+| Passing function pointers as layer params | Use a `HostHandler` layer and plain closure types; Blood 0.0.25 rejects function-pointer layer parameters that call services |
+| Calling `ActorHost` from a model handler directly | Provide a `HostHandler` layer; `ActorHost.New` installs the actor system and the exchange routes calls through your layer |

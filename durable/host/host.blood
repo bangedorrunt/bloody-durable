@@ -1,0 +1,348 @@
+namespace durable.host
+
+@derive(std.Json)
+struct ChatMessage {
+    role: str,
+    content: str,
+}
+
+@derive(std.Json)
+struct ChatRequest {
+    model: str,
+    messages: Vec<ChatMessage>,
+}
+
+struct HostState {
+    actors: durable.actors.ActorSystem,
+    agents: Vec<AgentDef>,
+    agent_engine: durable.execution.Engine,
+    auth_token: Option<str>,
+}
+
+/// Actor handler service. Implement a layer that dispatches every actor type
+/// and method this host serves.
+pub service HostHandler {
+    fn handle(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError>;
+}
+
+/// In-process host for durable actors, promises and journaled agents. The host
+/// keeps the actor system and agent journal across HTTP requests and calls the
+/// provided [[HostHandler]] for every actor invocation.
+pub service ActorHost {
+    fn authorized(token: Option<str>) -> bool;
+    fn register(def: durable.actors.ActorDef) -> Result<(), HostError>;
+    fn call(actor_type: str, actor_id: str, method: str, input: str, opts: durable.actors.CallOptions, now_ms: u64) -> Result<durable.actors.ActorCallResult, HostError>;
+    fn view(actor_type: str, actor_id: str) -> Result<durable.actors.ActorView, HostError>;
+    fn history(actor_type: str, actor_id: str) -> Result<durable.actors.ActorHistory, HostError>;
+    fn promises(actor_type: str, actor_id: str) -> Vec<durable.actors.PromiseRecord>;
+    fn deliver_promise(promise_id: str, body: str, now_ms: u64) -> Result<Vec<durable.actors.ActorCallResult>, HostError>;
+    fn promise(promise_id: str) -> Option<durable.actors.PromiseRecord>;
+    fn agent_turn(agent_id: str, run_id: str, turn: u64, input: str, now_ms: u64) -> Result<AgentTurn, HostError>;
+    fn agent_run(agent_id: str, run_id: str) -> Result<AgentRun, HostError>;
+}
+
+fn actor_call_impl(mut st: HostState, actor_type: str, actor_id: str, method: str, input: str, opts: durable.actors.CallOptions, now_ms: u64) -> Result<durable.actors.ActorCallResult, HostError> needs { std.sys.Fs, HostHandler } {
+    match durable.actors.ActorSystem.call(mut st.actors, actor_type, actor_id, method, input, now_ms, opts, { mut ctx: durable.actors.ActorCtx => HostHandler.handle(mut ctx) }) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(host_error_from_actor(e)),
+    }
+}
+
+fn actor_view_impl(st: HostState, actor_type: str, actor_id: str) -> Result<durable.actors.ActorView, HostError> {
+    match durable.actors.ActorSystem.view(st.actors, actor_type, actor_id) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err(host_error_from_actor(e)),
+    }
+}
+
+fn actor_history_impl(st: HostState, actor_type: str, actor_id: str) -> Result<durable.actors.ActorHistory, HostError> {
+    match durable.actors.ActorSystem.history(st.actors, actor_type, actor_id) {
+        .Ok(h) => .Ok(h),
+        .Err(e) => .Err(host_error_from_actor(e)),
+    }
+}
+
+fn actor_promises_impl(st: HostState, actor_type: str, actor_id: str) -> Vec<durable.actors.PromiseRecord> {
+    durable.actors.ActorSystem.promises_for(st.actors, actor_type, actor_id)
+}
+
+fn register_impl(mut st: HostState, def: durable.actors.ActorDef) -> Result<(), HostError> needs { std.sys.Fs } {
+    match durable.actors.ActorSystem.register(mut st.actors, def) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(host_error_from_actor(e)),
+    }
+}
+
+fn deliver_promise_impl(mut st: HostState, promise_id: str, body: str, now_ms: u64) -> Result<Vec<durable.actors.ActorCallResult>, HostError> needs { std.sys.Fs, HostHandler } {
+    match durable.actors.ActorSystem.deliver_webhook(mut st.actors, promise_id.clone(), body, now_ms) {
+        .Ok(done) => {
+            if !done {
+                .Err(HostError.not_found("promise not found: ${promise_id}"))
+            } else {
+                match durable.actors.ActorSystem.tick(mut st.actors, now_ms, { mut ctx: durable.actors.ActorCtx => HostHandler.handle(mut ctx) }) {
+                    .Ok(reps) => .Ok(reps),
+                    .Err(e) => .Err(host_error_from_actor(e)),
+                }
+            }
+        },
+        .Err(e) => .Err(host_error_from_actor(e)),
+    }
+}
+
+fn find_agent(agents: Vec<AgentDef>, name: str) -> Option<AgentDef> {
+    for i in 0..agents.len() {
+        if agents[i].name == name {
+            return .Some(agents[i].clone())
+        }
+    }
+    .None
+}
+
+fn decode_turn_record(text: str) -> Option<AgentTurnRecord> {
+    try { Option.Some<AgentTurnRecord>(std.json.decode<AgentTurnRecord>(text)?) } catch {
+        std.json.Bad { .. } => Option.None<AgentTurnRecord>,
+    }
+}
+
+fn extract_chat_reply(move text: str) -> str {
+    let parsed: Option<std.json.Value> = try { Option.Some<std.json.Value>(std.json.Value.parse(text.clone())?) } catch {
+        std.json.Bad { .. } => Option.None<std.json.Value>,
+    }
+    match parsed {
+        .Some(v) => match v.get_view("choices") {
+            .Some(ch) => match ch {
+                .List { items } => {
+                    if items.len() == 0u64 {
+                        return text
+                    }
+                    match items[0].get_view("message") {
+                        .Some(m) => match m.get_view("content") {
+                            .Some(c) => match c {
+                                .Str { value } => value.clone(),
+                                _ => text,
+                            },
+                            .None => text,
+                        },
+                        .None => text,
+                    }
+                },
+                _ => text,
+            },
+            .None => text,
+        },
+        .None => text,
+    }
+}
+
+fn model_request(agent: AgentDef, body: str) -> Result<http.ClientRequest, HostError> {
+    let base: http.ClientRequest = http.ClientRequest.post(agent.model_url.clone())
+    let typed: http.ClientRequest = base.with_header("Content-Type", "application/json") ?? http.ClientRequest.post(agent.model_url.clone())
+    let with_body: http.ClientRequest = typed.with_json_body(body)
+    match agent.api_key.clone() {
+        .None => .Ok(with_body),
+        .Some(key) => {
+            let signed: Option<http.ClientRequest> = try { Option.Some<http.ClientRequest>(with_body.with_bearer(key)?) } catch {
+                http.InvalidHeader.EmptyName => Option.None<http.ClientRequest>,
+                http.InvalidHeader.BadNameByte { .. } => Option.None<http.ClientRequest>,
+                http.InvalidHeader.BadValueByte { .. } => Option.None<http.ClientRequest>,
+                http.InvalidHeader.EmptyBearerToken => Option.None<http.ClientRequest>,
+            }
+            match signed {
+                .Some(r) => .Ok(r),
+                .None => .Err(HostError.upstream("model_config", "api_key is not a valid bearer token")),
+            }
+        },
+    }
+}
+
+fn model_call(agent: AgentDef, move messages: Vec<ChatMessage>) -> Result<str, HostError> needs { http.Client } {
+    let body: str = std.json.encode(ChatRequest { model: agent.model.clone(), messages })
+    let req: http.ClientRequest = model_request(agent, body)?
+    let resp_opt: Option<http.ClientResponse> = try { Option.Some<http.ClientResponse>(http.Client.execute(req)?) } catch {
+        http.ClientError.Request { .. } | http.ClientError.Response { .. } => Option.None<http.ClientResponse>,
+    }
+    let resp: http.ClientResponse = match resp_opt {
+        .Some(r) => r,
+        .None => return .Err(HostError.upstream("model_transport", "model request failed")),
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return .Err(HostError.upstream("model_error", "model returned HTTP ${resp.status}"))
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body)
+    if text.len() == 0u64 {
+        return .Err(HostError.upstream("model_empty", "model returned no content"))
+    }
+    .Ok(extract_chat_reply(move text))
+}
+
+fn agent_turn_impl(mut st: HostState, agent_id: str, run_id: str, turn: u64, input: str, now_ms: u64) -> Result<AgentTurn, HostError> needs { std.sys.Fs, http.Client } {
+    let agent: AgentDef = match find_agent(st.agents.clone(), agent_id.clone()) {
+        .Some(a) => a,
+        .None => return .Err(HostError.not_found("agent not found: ${agent_id}")),
+    }
+    if agent.max_turns > 0u64 && turn >= agent.max_turns {
+        return .Err(HostError.conflict("turn_limit", "turn ${turn} is past max_turns ${agent.max_turns}"))
+    }
+    match durable.execution.Engine.load(mut st.agent_engine) {
+        .Ok(_) => { },
+        .Err(e) => return .Err(HostError.internal(e.message)),
+    }
+    let run_key: str = "${agent.name}/${run_id}"
+    let step: str = "turn:${turn}"
+    let hash: str = durable.execution.input_hash(input.clone())
+    match durable.execution.Engine.get_effect(st.agent_engine, run_key.clone(), step.clone()) {
+        .Some(rec) => {
+            if rec.input_hash != hash {
+                return .Err(HostError.conflict("history_diverged", "turn ${turn} input differs from the recorded turn"))
+            }
+            if rec.status != "completed" {
+                return .Err(HostError.upstream("model_error", rec.error.clone()))
+            }
+            let record: AgentTurnRecord = match decode_turn_record(rec.output.clone()) {
+                .Some(r) => r,
+                .None => AgentTurnRecord { turn, input: input.clone(), reply: rec.output.clone(), status: "completed", error: "", recorded_at_ms: rec.recorded_at_ms },
+            }
+            .Ok(AgentTurn { agent: agent.name.clone(), run_id: run_id.clone(), turn, input: input.clone(), reply: record.reply.clone(), status: "completed", replayed: true })
+        },
+        .None => {
+            let messages: Vec<ChatMessage> = []
+            if agent.system_prompt.len() > 0u64 {
+                messages.push(ChatMessage { role: "system", content: agent.system_prompt.clone() })
+            }
+            for i in 0..turn {
+                let prev_step: str = "turn:${i}"
+                match durable.execution.Engine.get_effect(st.agent_engine, run_key.clone(), prev_step) {
+                    .Some(prev_rec) => {
+                        if prev_rec.status != "completed" {
+                            return .Err(HostError.conflict("run_gap", "previous turn ${i} did not complete"))
+                        }
+                        let prev: AgentTurnRecord = match decode_turn_record(prev_rec.output.clone()) {
+                            .Some(r) => r,
+                            .None => return .Err(HostError.internal("recorded turn ${i} is corrupt")),
+                        }
+                        messages.push(ChatMessage { role: "user", content: prev.input.clone() })
+                        messages.push(ChatMessage { role: "assistant", content: prev.reply.clone() })
+                    },
+                    .None => return .Err(HostError.conflict("run_gap", "run is missing turn ${i}")),
+                }
+            }
+            messages.push(ChatMessage { role: "user", content: input.clone() })
+            let reply: str = model_call(agent.clone(), move messages)?
+            let record: AgentTurnRecord = AgentTurnRecord { turn, input: input.clone(), reply: reply.clone(), status: "completed", error: "", recorded_at_ms: now_ms }
+            let rec: durable.execution.EffectRecord = durable.execution.EffectRecord {
+                key: durable.execution.effect_key(run_key.clone(), step.clone()),
+                run_key: run_key.clone(),
+                step: step.clone(),
+                input_hash: hash,
+                status: "completed",
+                output: std.json.encode(record),
+                error: "",
+                attempts: 1u64,
+                recorded_at_ms: now_ms,
+            }
+            match durable.execution.Engine.record_effect(mut st.agent_engine, rec, now_ms) {
+                .Ok(_) => { },
+                .Err(e) => return .Err(HostError.internal(e.message)),
+            }
+            .Ok(AgentTurn { agent: agent.name, run_id: run_id.clone(), turn, input: input.clone(), reply, status: "completed", replayed: false })
+        },
+    }
+}
+
+fn agent_run_impl(mut st: HostState, agent_id: str, run_id: str) -> Result<AgentRun, HostError> needs { std.sys.Fs } {
+    let agent: AgentDef = match find_agent(st.agents.clone(), agent_id.clone()) {
+        .Some(a) => a,
+        .None => return .Err(HostError.not_found("agent not found: ${agent_id}")),
+    }
+    match durable.execution.Engine.load(mut st.agent_engine) {
+        .Ok(_) => { },
+        .Err(e) => return .Err(HostError.internal(e.message)),
+    }
+    let run_key: str = "${agent.name}/${run_id}"
+    let effects: Vec<durable.execution.EffectRecord> = durable.execution.Engine.effects_for(st.agent_engine, run_key)
+    let turns: Vec<AgentTurnRecord> = []
+    for i in 0..effects.len() {
+        match decode_turn_record(effects[i].output.clone()) {
+            .Some(rec) => turns.push(rec),
+            .None => { },
+        }
+    }
+    .Ok(AgentRun { agent: agent.name, run_id: run_id.clone(), turns })
+}
+
+fn host_state_new(root: str, base_url: str, move agents: Vec<AgentDef>, move auth_token: Option<str>) -> std.sync.Mutex<HostState> {
+    let memory: bool = root.len() == 0u64
+    let base_sys: durable.actors.ActorSystem = if memory {
+        durable.actors.ActorSystem.new_memory()
+    } else {
+        durable.actors.ActorSystem.new_file(root.clone())
+    }
+    let sys: durable.actors.ActorSystem = durable.actors.ActorSystem.set_base_url(base_sys, base_url.clone())
+    let engine: durable.execution.Engine = if memory {
+        durable.execution.Engine.new_memory()
+    } else {
+        durable.execution.Engine.new_file("${root}/agents")
+    }
+    std.sync.Mutex.new(HostState {
+        actors: sys,
+        agents: agents,
+        agent_engine: engine,
+        auth_token: auth_token,
+    })
+}
+
+/// Host layer. `root` empty keeps actor state and agent journals in memory;
+/// otherwise actors persist under `<root>/actors.json` and agent turns under
+/// `<root>/agents`. `auth_token` set to `.Some(token)` requires a matching
+/// bearer token on actor and agent routes.
+pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<AgentDef>, move auth_token: Option<str>): ActorHost needs { HostHandler, std.sys.Fs, http.Client } {
+    let state: std.sync.Mutex<HostState> = host_state_new(root, base_url, move agents, move auth_token)
+
+    fn authorized(token: Option<str>) -> bool {
+        state.with { mut st: HostState =>
+            match st.auth_token.clone() {
+                .None => true,
+                .Some(expected) => match token {
+                    .Some(got) => got == expected,
+                    .None => false,
+                },
+            }
+        }
+    }
+
+    fn register(def: durable.actors.ActorDef) -> Result<(), HostError> {
+        state.with { mut st: HostState => register_impl(mut st, def) }
+    }
+
+    fn call(actor_type: str, actor_id: str, method: str, input: str, opts: durable.actors.CallOptions, now_ms: u64) -> Result<durable.actors.ActorCallResult, HostError> {
+        state.with { mut st: HostState => actor_call_impl(mut st, actor_type, actor_id, method, input, opts, now_ms) }
+    }
+
+    fn view(actor_type: str, actor_id: str) -> Result<durable.actors.ActorView, HostError> {
+        state.with { mut st: HostState => actor_view_impl(st.clone(), actor_type, actor_id) }
+    }
+
+    fn history(actor_type: str, actor_id: str) -> Result<durable.actors.ActorHistory, HostError> {
+        state.with { mut st: HostState => actor_history_impl(st.clone(), actor_type, actor_id) }
+    }
+
+    fn promises(actor_type: str, actor_id: str) -> Vec<durable.actors.PromiseRecord> {
+        state.with { mut st: HostState => actor_promises_impl(st.clone(), actor_type, actor_id) }
+    }
+
+    fn deliver_promise(promise_id: str, body: str, now_ms: u64) -> Result<Vec<durable.actors.ActorCallResult>, HostError> {
+        state.with { mut st: HostState => deliver_promise_impl(mut st, promise_id, body, now_ms) }
+    }
+
+    fn promise(promise_id: str) -> Option<durable.actors.PromiseRecord> {
+        state.with { mut st: HostState => durable.actors.ActorSystem.promise_status(st.actors.clone(), promise_id) }
+    }
+
+    fn agent_turn(agent_id: str, run_id: str, turn: u64, input: str, now_ms: u64) -> Result<AgentTurn, HostError> {
+        state.with { mut st: HostState => agent_turn_impl(mut st, agent_id, run_id, turn, input, now_ms) }
+    }
+
+    fn agent_run(agent_id: str, run_id: str) -> Result<AgentRun, HostError> {
+        state.with { mut st: HostState => agent_run_impl(mut st, agent_id, run_id) }
+    }
+}

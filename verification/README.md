@@ -1,8 +1,8 @@
 # Verification
 
 External checks that complement the package `pkg/verify` suites: Stately
-model checks, an XState trace conformance check, a live HTTP check, and live
-upstream comparison runs.
+model checks, an XState trace conformance check, live HTTP and host checks,
+and live upstream comparison runs.
 
 ## Model checks
 
@@ -53,7 +53,7 @@ against the model.
 Build the server and run it on a fresh in-memory state:
 
 ```sh
-blood build examples_server -o /tmp/bloody_server_test
+blood build examples_server.main -o /tmp/bloody_server_test
 /tmp/bloody_server_test &
 BASE=http://127.0.0.1:8080 bash verification/live-http.sh
 ```
@@ -76,6 +76,25 @@ kill %1
 BASE=http://127.0.0.1:8080 bash verification/live-http.sh
 ```
 
+## Live host check
+
+Build the host example and run it on a fresh in-memory state:
+
+```sh
+blood build examples_host.main -o /tmp/bloody_host_test
+/tmp/bloody_host_test &
+BASE=http://127.0.0.1:8081 bash verification/live-host.sh
+```
+
+`live-host.sh` makes 44 HTTP assertions with `curl` against the real host
+socket server. It covers actor calls, views, history, idempotency keys,
+missing actors, promise creation and webhook URLs, webhook completion and
+actor resume, unknown webhooks, actor-scoped stream create/append/read plus
+the underlying path, bad agent turns, and missing agents. Agent model calls
+need an OpenAI-compatible endpoint at the URL in `examples/host/main.blood`
+(`http://127.0.0.1:11434/v1/chat/completions`); the loopback tests cover the
+journaled agent path with a stub client.
+
 ## Live comparison
 
 These runs compare the repository with the official upstream tools. Results
@@ -86,7 +105,7 @@ below were observed on 2026-12-28.
 Start the Blood server on a fresh in-memory state:
 
 ```sh
-"$HOME/.blood/toolchains/v0.0.21/blood" build examples_server -o /tmp/bloody_server_test
+blood build examples_server.main -o /tmp/bloody_server_test
 /tmp/bloody_server_test &
 ```
 

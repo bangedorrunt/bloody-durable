@@ -11,11 +11,12 @@ Run the fast checks before sending a change.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check                 # typecheck and sync the workspace
-blood test                  # all 475 tests
+blood test                  # all 483 tests
 blood test durable.stream   # package-specific
 blood test durable.execution
 blood test durable.workflow
 blood test durable.actors
+blood test durable.host
 blood test parity
 blood test xstate
 blood lint                  # lint; warnings fail the run, advice does not
@@ -31,14 +32,15 @@ if a package-specific run reports no tests.
 
 | Package | Tests | Files |
 | --- | ---: | --- |
-| `durable.stream` | 62 | `engine_tests.blood` (24), `durable_io_tests.blood` (4), `server_tests.blood` (9), `verify_tests.blood` (11), `regression_tests.blood` (14) |
+| `durable.stream` | 64 | `engine_tests.blood` (24), `durable_io_tests.blood` (5), `server_tests.blood` (10), `verify_tests.blood` (11), `regression_tests.blood` (14) |
 | `durable.execution` | 73 | `engine_tests.blood` (22), `runtime_tests.blood` (12), `cron_tests.blood` (7), `state_tests.blood` (9), `verify_tests.blood` (12), `regression_tests.blood` (11) |
 | `durable.workflow` | 20 | `workflow_tests.blood` (14), `verify_tests.blood` (5), `regression_tests.blood` (1) |
-| `durable.actors` | 26 | `actors_tests.blood` (17), `verify_tests.blood` (9) |
+| `durable.actors` | 27 | `actors_tests.blood` (18), `verify_tests.blood` (9) |
+| `durable.host` | 5 | `host_tests.blood` (5) |
 | `xstate` | 290 | `machine_tests.blood`, `engine_tests.blood`, `json_tests.blood`, `actor_tests.blood`, `parity_tests.blood`, `verify_tests.blood`, `conformance_tests.blood` |
 | `parity` | 4 | `contract_tests.blood` |
 
-The total is 475 tests. `verify_tests.blood` files are test-only; `verify` is
+The total is 483 tests. `verify_tests.blood` files are test-only; `verify` is
 declared as a test dependency, so library consumers do not need it at runtime.
 
 ## `pkg/verify` models and mutation gates
@@ -74,13 +76,16 @@ random event traces.
 ## External Stately models and live HTTP checks
 
 `verification/` holds the external Stately model-checker inputs, a real Blood
-XState trace, and the live HTTP script:
+XState trace, the live HTTP script, and the live host script:
 
 ```sh
 sh verification/check.sh
-blood build examples_server -o /tmp/bloody_server_test
+blood build examples_server.main -o /tmp/bloody_server_test
 /tmp/bloody_server_test &                  # listen on 127.0.0.1:8080
 bash verification/live-http.sh
+blood build examples_host.main -o /tmp/bloody_host_test
+/tmp/bloody_host_test &                    # listen on 127.0.0.1:8081
+BASE=http://127.0.0.1:8081 bash verification/live-host.sh
 ```
 
 `verification/actors` checks actor lifecycle, queue, cache, and blocked
@@ -88,7 +93,9 @@ invariants. `verification/xstate` checks the breaker machine and conforms the
 7-step recovery trace produced by the Blood engine. `live-http.sh` exercises
 114 real HTTP checks: streams, conditional reads, JSON mode, producers,
 sequencing, forks, delete, close, limits, errors, long-poll, binary SSE, live
-SSE, subscriptions, claims, acks, and JWKS. See
+SSE, subscriptions, claims, acks, and JWKS. `live-host.sh` runs 44 checks
+against the host server: actor calls, views, history, idempotency, promises,
+webhooks, resume, actor-scoped streams, and error routes. See
 [`verification/README.md`](../../verification/README.md).
 
 ## Live comparison
@@ -139,8 +146,12 @@ the captured expectations with a clear explanation in the change.
 - For workflow tests, cover replay (the effect is not called again), sleep and
   signal wakeups, version/input pinning, and saga compensation order.
 - For actor tests, cover replay, FIFO queueing, waits, promises, snapshots,
-  cache invalidation, schedules, forks, idempotency, retry policies, schema
-  validation and file recovery.
+  cache invalidation, schedules, forks, phantom ids, step save points,
+  idempotency, retry policies, schema validation and file recovery.
+- For host tests, use `http.call_exchange` with `ActorHost.New`,
+  `HostExchange`, `DurableStreamsShared.New`, `http.Client.Stub`,
+  `std.sys.Clock.Test`, and `std.sys.MemFs`. Cover actor calls, views,
+  history, idempotency, auth, webhooks, agent turn replay and stream routes.
 - For xstate tests, cover JSON round-tripping, guards/actions, actor timers,
   rejections, and Mermaid output.
 - For parity tests, cover parsing, validation, fingerprint stability, drift
@@ -149,7 +160,7 @@ the captured expectations with a clear explanation in the change.
 ## Benchmarks
 
 `blood bench -k bench_` runs 29 benchmarks from the `benchmarks` workspace
-package (Blood 0.0.21, `-O3`, Apple arm64). Highlights are in the root
+package (Blood 0.0.25, `-O3`, Apple arm64). Highlights are in the root
 [README](../../README.md#benchmarks); full tables with p95 and peak RSS are in
 each package README.
 
@@ -158,7 +169,7 @@ each package README.
 - [ ] `blood check` passes.
 - [ ] `blood test` passes (or the affected package-specific suite passes).
 - [ ] `blood lint` exits 0.
-- [ ] `blood run examples` still runs all five demos.
+- [ ] `blood run examples` still runs all five demos and the server examples build.
 - [ ] New public APIs are documented in the package README and the matching
       guide under `docs/guides/`.
 - [ ] Relative Markdown links in docs and skills resolve.
