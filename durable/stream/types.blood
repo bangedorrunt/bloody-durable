@@ -41,6 +41,10 @@ pub fn err_io(message: str) -> StreamError {
     StreamError { code: "io_error", message: message.clone(), status: 500 }
 }
 
+pub fn err_too_large(code: str, message: str) -> StreamError {
+    StreamError { code: code.clone(), message: message.clone(), status: 413u16 }
+}
+
 /// How a stream's payload is framed. `Json` streams preserve message boundaries
 /// and flatten one array level on append (protocol section 9.1).
 @derive(std.Eq, std.Show, Copy)

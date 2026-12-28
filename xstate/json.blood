@@ -1002,6 +1002,15 @@ priv fn config_from_value(v: std.json.Value) -> MachineConfig fails { MachineErr
         }
     }
     let choice: Vec<ChoiceBranch> = if jget(v, "choice") is .Some(c) { parse_choice(c) } else { [] }
+    let named_actions: Vec<NamedAction> = []
+    if jget(v, "actions") is .Some(av) {
+        if jis_object(av) {
+            for k in jkeys(av) {
+                let def: std.json.Value = jget(av, k) ?? .Null
+                named_actions.push(NamedAction { name: k.clone(), actions: parse_actions(def) })
+            }
+        }
+    }
     MachineConfig {
         id,
         version,
@@ -1022,6 +1031,7 @@ priv fn config_from_value(v: std.json.Value) -> MachineConfig fails { MachineErr
         max_iterations,
         guards,
         delays,
+        actions: named_actions,
     }
 }
 
@@ -1529,6 +1539,17 @@ pub fn machineToJSON(m: Machine) -> str {
             gv.push(g.name, guard_to_value(g.guard))
         }
         o.push("guards", gv.finish())
+    }
+    if c.actions.len() > 0 {
+        let av = std.json.object()
+        for na in c.actions {
+            if na.actions.len() == 1u64 {
+                av.push(na.name, action_to_value(na.actions.get_cloned(0) ?? Action.Exec { name: "", args: Expr.Literal { value: .Null } }))
+            } else {
+                av.push(na.name, actions_to_value(na.actions))
+            }
+        }
+        o.push("actions", av.finish())
     }
     if c.delays.len() > 0 {
         let dv = std.json.object()

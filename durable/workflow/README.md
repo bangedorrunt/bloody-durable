@@ -7,8 +7,11 @@ state, version/input pinning, LIFO saga rollback, history and joins.
 
 No Rust, C, or FFI.
 
-Full guide: [`docs/guides/durable-workflows.md`](../docs/guides/durable-workflows.md).
-Agent skill: [`skills/durable-workflow/SKILL.md`](../skills/durable-workflow/SKILL.md).
+Full guide: [`docs/guides/durable-workflows.md`](../../docs/guides/durable-workflows.md).
+Upstream guides: [Rivet mapping](../../docs/guides/rivet-mapping.md),
+[Golem mapping](../../docs/guides/golem-mapping.md), and
+[upstream docs parity](../../docs/guides/upstream-parity.md).
+Agent skill: [`skills/durable-workflow/SKILL.md`](../../skills/durable-workflow/SKILL.md).
 
 ## What it does
 
@@ -97,7 +100,7 @@ let res: durable.workflow.WorkflowResult = durable.workflow.run_workflow_saga(
 ```
 
 A complete runnable demo is in
-[`examples/workflow_demo.blood`](../examples/workflow_demo.blood).
+[`examples/workflow_demo.blood`](../../examples/workflow_demo.blood).
 
 ## Verification
 
@@ -126,7 +129,7 @@ A complete runnable demo is in
 ## Benchmarks
 
 `blood bench -k bench_` from the repository root (benchmarks live in the
-[`benchmarks`](../benchmarks) package; Blood 0.0.21, `-O3`, Apple arm64; median
+[`benchmarks`](../../benchmarks) package; Blood 0.0.21, `-O3`, Apple arm64; median
 ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |

@@ -1,0 +1,22 @@
+{
+  "id": "breaker",
+  "initial": "closed",
+  "context": { "failures": 0 },
+  "states": {
+    "closed": {
+      "on": {
+        "fail": { "guard": "lt2", "actions": ["inc"] },
+        "trip": { "guard": "ge2", "target": "open" }
+      }
+    },
+    "open": {
+      "on": { "cooldown": { "target": "halfOpen" } }
+    },
+    "halfOpen": {
+      "on": {
+        "probeOk": { "target": "closed", "actions": ["reset"] },
+        "probeFail": { "target": "open" }
+      }
+    }
+  }
+}

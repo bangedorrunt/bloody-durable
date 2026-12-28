@@ -1,13 +1,16 @@
 # durable.stream
 
 A pure-Blood implementation of the Durable Streams protocol: a deterministic,
-file-backed stream engine, the HTTP wire protocol, an `http.App` server layer,
-a typed HTTP client, and the `__ds` subscription/wakeup control plane.
+file-backed stream engine, the HTTP wire protocol, `http.App` and
+`http.Exchange` server layers, a typed HTTP client, and the `__ds`
+subscription/wakeup control plane.
 
 No Rust, C, or FFI. Built on Blood 0.0.21 and the first-party `http` package.
 
-Full guide: [`docs/guides/durable-streams.md`](../docs/guides/durable-streams.md).
-Agent skill: [`skills/durable-stream/SKILL.md`](../skills/durable-stream/SKILL.md).
+Full guide: [`docs/guides/durable-streams.md`](../../docs/guides/durable-streams.md).
+Upstream guide: [Golem mapping](../../docs/guides/golem-mapping.md).
+Parity overview: [upstream docs parity](../../docs/guides/upstream-parity.md).
+Agent skill: [`skills/durable-stream/SKILL.md`](../../skills/durable-stream/SKILL.md).
 
 ## What it does
 
@@ -30,6 +33,10 @@ Agent skill: [`skills/durable-stream/SKILL.md`](../skills/durable-stream/SKILL.m
 - **Subscriptions (`__ds`)**: glob-matched stream sets, pull-wake claim/ack/
   release with generation fencing and lease expiry, webhook delivery with
   Ed25519-signed callbacks, auto-ack, retry with backoff, and JWKS.
+- **Limits and batching**: 1 MiB record/body limit and 4096 JSON message
+  batch limit; `DurableWriter` batches entries, repairs producer sequence
+  gaps, bumps stale epochs and retries transient I/O; `DurableReader` pages
+  JSON entries and tracks closure.
 - **Storage**: in-memory or file-backed (`<root>/streams/<id>/...`), atomic
   metadata writes, append-only record log, copy-on-fork, reopen recovery.
 
@@ -44,11 +51,14 @@ Agent skill: [`skills/durable-stream/SKILL.md`](../skills/durable-stream/SKILL.m
 | `engine.blood` | Protocol engine: create/fork/append/close/read/delete/SSE |
 | `subscriptions.blood` | Subscription config, glob matching, claim/ack/release, webhooks, JWKS |
 | `protocol.blood` | HTTP request parsing and response encoding |
-| `server.blood` | `DurableStreamsApp` `http.App` layer, `DurableStreamsExchange` live-SSE `http.Exchange` layer, and `__ds` routes |
+| `server.blood` | `DurableStreamsShared` state, `DurableStreamsApp` `http.App` layer, `DurableStreamsExchange` live-SSE `http.Exchange` layer, `DurableStreamsWorker`, and `__ds` routes |
 | `client.blood` | Typed HTTP client over `http.Call` |
+| `durable_io.blood` | Golem-shaped `DurableReader` and `DurableWriter` with limits, batching and retries |
 | `engine_tests.blood` | Engine behavior tests (24) |
+| `durable_io_tests.blood` | Reader/writer, sequence repair, epoch bump and limit tests (4) |
 | `server_tests.blood` | Loopback HTTP server/client and exchange tests (9) |
-| `verify_tests.blood` | `pkg/verify` models, mutation gates, property tests (10) |
+| `verify_tests.blood` | `pkg/verify` models, mutation gates, property tests (11) |
+| `regression_tests.blood` | Protocol, server, auth, retry, and fork regressions (14) |
 
 ## Quick start
 
@@ -68,31 +78,56 @@ let r: durable.stream.ReadOutcome = durable.stream.Engine.read(mut e, "events/a"
 
 ```blood
 pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
-    fails { std.sys.IoError, http.RouteConflict } {
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
     let seed: [u8; 32] = [7u8; 32]
+    std.sys.Stdio.eprintln("durable.stream server listening on http://127.0.0.1:8080")
     provide {
         std.sys.Host,
         std.tasks.Tasks = std.tasks.PoolTasks,
         http.DnsLookup,
-        durable.stream.DurableStreamsExchange("", seed, "http://127.0.0.1:8080"),
+        durable.stream.DurableStreamsShared.New("", seed, "http://127.0.0.1:8080"),
+        durable.stream.DurableStreamsWorker,
         http.Client.Live,
         http.Ticker.None,
         http.SseHub.None,
-        http.WorkerLane.None,
         http.PipeLane.None,
     } {
-        http.serve_exchange(8080u16, http.ServeOptions { tick_ms: .Some(5u64), drain_ms: 5000u64 })?
+        let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 32u64 },
+            workers: 4u64,
+            max_response_bytes: 0u64,
+        })?
+        defer pool.release()
+        scope {
+            let t_pool = fork { pool.run() }
+            defer {
+                pool.close()
+                let _ = std.tasks.Task.join_ok<()>(move t_pool)
+            }
+            provide {
+                durable.stream.DurableStreamsExchange,
+                http.WorkerLane.FromPool(pool),
+            } {
+                http.serve_exchange(8080u16, http.ServeOptions { tick_ms: .Some(5u64), drain_ms: 5000u64 })?
+            }
+        }
     }
 }
 ```
 
-`DurableStreamsExchange` serves live SSE (`GET ?live=sse`) as a streaming
-`http.Exchange` pull response; `serve_exchange` with a small `tick_ms` polls
-open SSE connections for new data and reconnect deadlines. `DurableStreamsApp`
-is the buffered `http.App` alternative (SSE sends the current batch plus
-control and closes). `root` empty selects an in-memory engine; pass a
-directory to persist streams and subscriptions. A complete runnable server is
-in [`examples/server/main.blood`](../examples/server/main.blood).
+`DurableStreamsShared.New(root, seed, base_url)` holds the engine,
+subscription state, and live SSE map. `DurableStreamsExchange` needs that
+layer and serves live SSE (`GET ?live=sse`) as a streaming `http.Exchange`
+pull response; `serve_exchange` with a small `tick_ms` polls open SSE
+connections for new data and reconnect deadlines. `DurableStreamsWorker`
+offloads every Exchange route to the `http.WorkerPool` through
+`http.WorkerLane.FromPool(pool)`, so long-poll requests do not block the
+reactor. `DurableStreamsApp` is the buffered `http.App` alternative (SSE sends
+the current batch plus control and closes). An empty `root` selects an
+in-memory engine; pass a directory to persist streams and subscriptions. The
+`base_url` argument sets the host prefix for absolute `Location` headers. A
+complete runnable server is in
+[`examples/server/main.blood`](../../examples/server/main.blood).
 
 ### HTTP client
 
@@ -112,12 +147,17 @@ Client methods need `http.Call`; in tests or examples provide
 | --- | --- |
 | Streams | `PUT /{path}` (create, fork, idempotent), `POST /{path}` (append, close, `Stream-Seq`, producer headers), `GET /{path}` (catch-up, long-poll, SSE), `HEAD /{path}`, `DELETE /{path}` |
 | Subscriptions | `PUT/GET/DELETE /__ds/subscriptions/{id}`, `POST /__ds/subscriptions/{id}/streams`, `DELETE /__ds/subscriptions/{id}/streams/{path}`, `POST /__ds/subscriptions/{id}/claim`, `POST /__ds/subscriptions/{id}/ack`, `POST /__ds/subscriptions/{id}/callback`, `POST /__ds/subscriptions/{id}/release`, `GET /__ds/jwks.json` |
-| Headers | `Stream-Next-Offset`, `Stream-Cursor`, `Stream-Up-To-Date`, `Stream-Closed`, `ETag`, `Location`, `Cache-Control: no-store`, producer headers, `Stream-Seq` |
-| Errors | JSON error bodies with stable codes (`not_found`, `gone`, `config_mismatch`, `closed`, `producer_gap`, `stale_epoch`, `invalid_offset`, `invalid_body`, ...) and HTTP statuses |
+| Headers | `Stream-Next-Offset`, `Stream-Cursor`, `Stream-Up-To-Date`, `Stream-Closed`, `ETag`, absolute `Location`, `Cache-Control` (`no-store`, `no-cache` for SSE, or `public, max-age=60, stale-while-revalidate=300` for reads with an ETag), producer headers, `Stream-Seq`, CORS and browser security headers |
+| Preflight | `OPTIONS /{path}` returns `204` with CORS headers |
+| Errors | JSON error bodies with stable codes (`not_found`, `gone`, `config_mismatch`, `seq_regression`, `invalid_offset`, `invalid_body`, `empty_array`, ...) plus status/headers for producer conflicts (403 stale epoch, 409 sequence gap) and closed streams (409 `Stream-Closed`) |
 
 ## Verification
 
-`blood test durable.stream` runs 56 tests:
+`blood test durable.stream` runs 62 tests. The official
+`@durable-streams/server-conformance-tests@0.3.7` suite passed 332 tests with
+6 skipped against this server and against the upstream
+`@durable-streams/server@0.3.9` reference server (both exit 0; the 6 skipped
+are opt-in subscription API checks):
 
 - **Engine tests (24)**: create idempotence/config mismatch, append/read,
   close, atomic append+close, JSON flattening and empty arrays, producer
@@ -128,12 +168,15 @@ Client methods need `http.Call`; in tests or examples provide
   and live SSE: connect at tail, append from another task and receive
   data+control, closure, reconnect deadline and resume from offset, forked
   stream inherited-then-fork delivery, and binary base64.
+- **Reader/writer tests (4)**: batching, flush-on-close, reader paging,
+  producer sequence gap repair, stale epoch bump, and oversized body, batch
+  and record rejection.
 - **Server tests (9)**: loopback create/append/read/head/close/delete, JSON
   mode and producers, fork and soft delete, SSE and long-poll timeout,
   pull-wake subscription claim/ack/release/fencing, signed webhook delivery
   with auto-ack, exchange live SSE data/control/closure/timeout, exchange
   base64 advertisement, and default SSE/long-poll timeouts (60 s / 25 s).
-- **Verify tests (10)**: two `pkg/verify` models with conformance SUTs over
+- **Verify tests (11)**: two `pkg/verify` models with conformance SUTs over
   the real `Engine` and `SubscriptionEngine`:
   - `StreamSpec` (create/append/close/delete/fork/producer protocol):
     exhaustive safety + conformance, plus 6 planted bugs caught by
@@ -146,8 +189,9 @@ Client methods need `http.Call`; in tests or examples provide
     `skip_generation_increment`, `skip_lease_expiry`).
   - Property tests: offset round-trip/sortability, JSON flattening
     boundaries, glob matching, cursor monotonicity, RFC3339 round-trip,
-    webhook signature tamper rejection.
-- **Regression tests (13)**: `header_true` ignores non-true values and 304
+    webhook signature tamper rejection, and durable writer/reader round-trip
+    across batch boundaries.
+- **Regression tests (14)**: `header_true` ignores non-true values and 304
   carries `Stream-Cursor`, timeout saturation and empty-worker rejection,
   `read_has_data` on empty JSON arrays, truncated-log recovery and uncommitted
   record drop, file-backed JSON batch append, webhook URL validation, bearer
@@ -159,7 +203,7 @@ Client methods need `http.Call`; in tests or examples provide
 ## Benchmarks
 
 `blood bench -k bench_` from the repository root (benchmarks live in the
-[`benchmarks`](../benchmarks) package; Blood 0.0.21, `-O3`, Apple arm64; median
+[`benchmarks`](../../benchmarks) package; Blood 0.0.21, `-O3`, Apple arm64; median
 ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |
@@ -198,12 +242,24 @@ grants shown in the root README when you consume it from a workspace.
 - The engine is deterministic: time is passed in as `now_ms`; no wall clock
   or randomness inside the engine.
 - Long-poll reads wait in 5 ms `Clock.sleep` steps until data arrives or the
-  timeout elapses (default 25 s).
+  timeout elapses (default 25 s). Use `DurableStreamsWorker` with a
+  `http.WorkerPool` so long-poll requests run off the reactor.
 - Live SSE (`DurableStreamsExchange`) keeps the connection open, polls on the
   `serve_exchange` tick, and closes at the reconnect deadline (default 60 s,
   configurable with `timeout` seconds or `timeout_ms`); clients reconnect from
-  the last `streamNextOffset`. The buffered `DurableStreamsApp` SSE path sends
-  the current batch plus control events and closes.
+  the last `streamNextOffset`. SSE frames use `data:<payload>` with no space,
+  and responses use `Cache-Control: no-cache`. The buffered
+  `DurableStreamsApp` SSE path sends the current batch plus control events and
+  closes.
+- Fork create applies initial `body` and `closed` after the inherited prefix
+  and inherits source TTL unless overridden. Legacy zero offset
+  `0000000000000000_0000000000000000` is accepted and treated as position 0.
+- Read responses with an ETag use `Cache-Control: public, max-age=60,
+  stale-while-revalidate=300`; `offset=now` reads have no ETag and use
+  `Cache-Control: no-store`. Create, append, head, delete, errors, and
+  timeout replies use `no-store`. Every response also carries CORS headers,
+  `X-Content-Type-Options: nosniff`, and
+  `Cross-Origin-Resource-Policy: cross-origin`.
 - Webhook delivery uses the provided `http.Client`; retries back off from 1 s
   to 60 s with jitter and continue until delivery succeeds or the subscription is deleted.
 - Webhook delivery runs synchronously while the server state lock is held; a

@@ -1,0 +1,62 @@
+namespace xstate
+
+test "root-level named action definitions expand and round-trip" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "named_actions",
+      "initial": "a",
+      "context": { "n": 0 },
+      "actions": {
+        "inc": { "type": "assign", "path": "n", "value": { "op": "add", "args": [ { "path": "context.n" }, { "literal": 1 } ] } },
+        "notify": { "type": "exec", "name": "ping", "args": { "object": { "n": { "path": "context.n" } } } }
+      },
+      "states": {
+        "a": { "on": { "go": { "actions": [ "inc", "notify" ] } } }
+      }
+    }
+    """)?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("go"))
+    assert out2.state.context_get("n") == std.json.Value.from_i64(1)
+    let mut_found: bool = false
+    for e in out2.effects {
+        match e {
+            .Exec { name, args } => {
+                if name == "ping" {
+                    mut_found = true
+                    assert args.get_view("n") is .Some(v) && v.as_u64() == .Some(1u64)
+                }
+            },
+            _ => (),
+        }
+    }
+    assert mut_found
+    let text: str = xstate.machineToJSON(m)
+    let m2: xstate.Machine = xstate.machineFromJSON(text)?
+    let out3 = m2.initial(.Null)
+    let st3: xstate.MachineState = out3.state.clone()
+    let out4 = m2.step(move st3, xstate.Event.new("go"))
+    assert out4.state.context_get("n") == std.json.Value.from_i64(1)
+}
+
+test "named action expansion guards against cycles and still emits exec" {
+    let m: xstate.Machine = xstate.machineFromJSON("""
+    {
+      "id": "named_cycle",
+      "initial": "a",
+      "actions": { "loop": "loop" },
+      "states": { "a": { "on": { "go": { "actions": [ "loop" ] } } } }
+    }
+    """)?
+    let out = m.initial(.Null)
+    let st: xstate.MachineState = out.state.clone()
+    let out2 = m.step(move st, xstate.Event.new("go"))
+    let mut_count: u64 = 0u64
+    for e in out2.effects {
+        if e is .Exec { name: "loop", .. } {
+            mut_count = mut_count + 1u64
+        }
+    }
+    assert mut_count == 1u64
+}

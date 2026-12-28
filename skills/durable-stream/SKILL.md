@@ -87,22 +87,51 @@ Resume from `ReadOutcome.next_offset` or `cursor`.
 - `DurableStreamsApp` is the buffered `http.App` layer, including `__ds`
   subscription routes. Its SSE path sends the current batch plus control
   events and closes.
-- `DurableStreamsExchange` is the streaming `http.Exchange` layer for live
-  SSE. Pair it with `http.serve_exchange` and a small `tick_ms`.
+- `DurableStreamsShared.New(root, seed, base_url)` holds the engine,
+  subscription state, and live SSE map. Provide it before
+  `DurableStreamsExchange` or `DurableStreamsWorker`. The `base_url` sets the
+  host prefix for absolute `Location` headers.
+- `DurableStreamsExchange` is the zero-argument streaming `http.Exchange` layer
+  for live SSE. Pair it with `http.serve_exchange` and a small `tick_ms`.
+- `DurableStreamsWorker` offloads every Exchange route to an
+  `http.WorkerPool` through `http.WorkerLane.FromPool(pool)`, which keeps
+  long-poll requests from blocking the reactor.
 
 ```blood
-provide {
-    std.sys.Host,
-    std.tasks.Tasks = std.tasks.PoolTasks,
-    http.DnsLookup,
-    durable.stream.DurableStreamsExchange("", seed, "http://127.0.0.1:8080"),
-    http.Client.Live,
-    http.Ticker.None,
-    http.SseHub.None,
-    http.WorkerLane.None,
-    http.PipeLane.None,
-} {
-    http.serve_exchange(8080u16, http.ServeOptions { tick_ms: .Some(5u64), drain_ms: 5000u64 })?
+pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let seed: [u8; 32] = [7u8; 32]
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        durable.stream.DurableStreamsShared.New("", seed, "http://127.0.0.1:8080"),
+        durable.stream.DurableStreamsWorker,
+        http.Client.Live,
+        http.Ticker.None,
+        http.SseHub.None,
+        http.PipeLane.None,
+    } {
+        let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 32u64 },
+            workers: 4u64,
+            max_response_bytes: 0u64,
+        })?
+        defer pool.release()
+        scope {
+            let t_pool = fork { pool.run() }
+            defer {
+                pool.close()
+                let _ = std.tasks.Task.join_ok<()>(move t_pool)
+            }
+            provide {
+                durable.stream.DurableStreamsExchange,
+                http.WorkerLane.FromPool(pool),
+            } {
+                http.serve_exchange(8080u16, http.ServeOptions { tick_ms: .Some(5u64), drain_ms: 5000u64 })?
+            }
+        }
+    }
 }
 ```
 
@@ -159,7 +188,7 @@ socket-free tests. Run `blood test durable.stream`.
 
 | Mistake | Fix |
 | --- | --- |
-| Using `DurableStreamsApp` for long-lived live SSE | Use `DurableStreamsExchange` with `http.serve_exchange` |
+| Using `DurableStreamsApp` for long-lived live SSE | Use `DurableStreamsShared.New` and `DurableStreamsExchange` with `DurableStreamsWorker`, a `http.WorkerPool`, and `http.serve_exchange` |
 | Reusing an old offset after a fork | Read from the fork's `next_offset`; inherited data comes first |
 | Expecting `head` to slide TTL | TTL slides on reads/writes, not `head` |
 | Claiming a wake twice | A second worker gets `ALREADY_CLAIMED`; ack or release first |

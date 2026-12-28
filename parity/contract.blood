@@ -1,0 +1,346 @@
+//! Versioned upstream sync contract: parse, validate, fingerprint and drift-check
+//! the mapping between Golem, Rivet Actors, Durable Streams and XState surfaces.
+
+namespace parity
+
+pub const CONTRACT_VERSION: str = "1"
+pub const ALLOWED_STATUSES: Vec<str> = ["full", "adapted", "not_hosted", "missing"]
+
+@derive(Eq, Show)
+pub struct ContractError {
+    pub code: str
+    pub message: str,
+}
+
+fn err(code: str, message: str) -> ContractError {
+    ContractError { code: code.clone(), message: message.clone() }
+}
+
+@derive(Eq, Show)
+pub struct SourcePin {
+    pub name: str,
+    pub url: str,
+    pub version: str,
+    pub checked_at: str,
+}
+
+@derive(Eq, Show)
+pub struct Surface {
+    pub id: str,
+    pub upstream: str,
+    pub local_package: str,
+    pub local_symbols: Vec<str>,
+    pub status: str,
+    pub tests: Vec<str>,
+    pub notes: str,
+}
+
+@derive(Eq, Show)
+pub struct SyncContract {
+    pub contract_version: str,
+    pub local_version: str,
+    pub updated_at: str,
+    pub sources: Vec<SourcePin>,
+    pub surfaces: Vec<Surface>,
+}
+
+@derive(Eq, Show)
+pub struct DriftItem {
+    pub source: str,
+    pub pinned: str,
+    pub current: str,
+    pub action: str,
+}
+
+@derive(Eq, Show, Copy)
+pub struct Coverage {
+    pub full: u64,
+    pub adapted: u64,
+    pub not_hosted: u64,
+    pub missing: u64,
+}
+
+fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    if jget(v, key) is .Some(x) {
+        if x is .Str { value } {
+            return value.clone()
+        }
+    }
+    ""
+}
+
+fn jstr_list(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if jget(v, key) is .Some(x) {
+        if x is .List { items } {
+            for i in 0..items.len() {
+                let item: std.json.Value = items.get(i).clone()
+                if item is .Str { value } {
+                    out.push(value.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct ParsedContract {
+    pub contract: SyncContract,
+}
+
+fn parse_source(v: std.json.Value) -> SourcePin {
+    SourcePin {
+        name: jstr(v, "name"),
+        url: jstr(v, "url"),
+        version: jstr(v, "version"),
+        checked_at: jstr(v, "checked_at"),
+    }
+}
+
+fn parse_surface(v: std.json.Value) -> Surface {
+    Surface {
+        id: jstr(v, "id"),
+        upstream: jstr(v, "upstream"),
+        local_package: jstr(v, "local_package"),
+        local_symbols: jstr_list(v, "local_symbols"),
+        status: jstr(v, "status"),
+        tests: jstr_list(v, "tests"),
+        notes: jstr(v, "notes"),
+    }
+}
+
+pub fn parse_contract(text: str) -> Result<SyncContract, ContractError> {
+    let parsed: Option<std.json.Value> = try { Option.Some<std.json.Value>(std.json.Value.parse(text.clone())?) } catch {
+        std.json.Bad { .. } => Option.None<std.json.Value>,
+    }
+    let root: std.json.Value = match parsed {
+        .Some(v) => v,
+        .None => return .Err(err("invalid_json", "contract is not valid JSON")),
+    }
+    if !(root is .Object { .. }) {
+        return .Err(err("invalid_root", "contract root must be an object"))
+    }
+    let sources: Vec<SourcePin> = []
+    match jget(root.clone(), "sources") {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    sources.push(parse_source(items.get(i).clone()))
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    let surfaces: Vec<Surface> = []
+    match jget(root.clone(), "surfaces") {
+        .Some(x) => match x {
+            .List { items } => {
+                for i in 0..items.len() {
+                    surfaces.push(parse_surface(items.get(i).clone()))
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    .Ok(SyncContract {
+        contract_version: jstr(root.clone(), "contract_version"),
+        local_version: jstr(root.clone(), "local_version"),
+        updated_at: jstr(root.clone(), "updated_at"),
+        sources,
+        surfaces,
+    })
+}
+
+pub fn status_allowed(status: str) -> bool {
+    ALLOWED_STATUSES.contains(status)
+}
+
+pub fn validate_contract(c: SyncContract) -> Result<(), ContractError> {
+    if c.contract_version == "" || !std.text.starts_with(c.contract_version.clone(), CONTRACT_VERSION.clone()) {
+        return .Err(err("bad_contract_version", "contract_version must start with 1"))
+    }
+    if c.local_version == "" {
+        return .Err(err("missing_local_version", "local_version must not be empty"))
+    }
+    if c.sources.len() == 0u64 {
+        return .Err(err("missing_sources", "contract must pin at least one source"))
+    }
+    let source_names: Vec<str> = []
+    for s in c.sources.clone() {
+        if s.name == "" || s.url == "" || s.version == "" {
+            return .Err(err("incomplete_source", "each source needs name, url and version"))
+        }
+        if source_names.contains(s.name.clone()) {
+            return .Err(err("duplicate_source", "duplicate source: ${s.name}"))
+        }
+        source_names.push(s.name.clone())
+    }
+    if c.surfaces.len() == 0u64 {
+        return .Err(err("missing_surfaces", "contract must list at least one surface"))
+    }
+    let ids: Vec<str> = []
+    for s in c.surfaces.clone() {
+        if s.id == "" {
+            return .Err(err("missing_surface_id", "each surface needs an id"))
+        }
+        if ids.contains(s.id.clone()) {
+            return .Err(err("duplicate_surface", "duplicate surface id: ${s.id}"))
+        }
+        ids.push(s.id.clone())
+        if !status_allowed(s.status.clone()) {
+            return .Err(err("bad_status", "unknown status `${s.status}` on ${s.id}"))
+        }
+        if !source_names.contains(s.upstream.clone()) {
+            return .Err(err("unknown_upstream", "unknown upstream `${s.upstream}` on ${s.id}"))
+        }
+        if s.local_package == "" {
+            return .Err(err("missing_package", "surface ${s.id} needs a local_package"))
+        }
+        if s.status != "not_hosted" && s.status != "missing" {
+            if s.tests.len() == 0u64 {
+                return .Err(err("missing_tests", "surface ${s.id} claims `${s.status}` without tests"))
+            }
+        }
+        if s.status == "not_hosted" || s.status == "missing" {
+            if s.notes == "" {
+                return .Err(err("missing_notes", "surface ${s.id} must explain `${s.status}` in notes"))
+            }
+        }
+    }
+    .Ok(())
+}
+
+fn sorted_surface_ids(c: SyncContract) -> Vec<str> {
+    let ids: Vec<str> = []
+    for s in c.surfaces {
+        ids.push(s.id.clone())
+    }
+    ids.sort()
+    ids
+}
+
+fn surface_by_id(c: SyncContract, id: str) -> Option<Surface> {
+    for s in c.surfaces {
+        if s.id == id {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+fn join_strings(items: Vec<str>) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(items[i].clone())
+    }
+    out
+}
+
+/// Fingerprint of the mapping itself, independent of JSON key order and surface order.
+pub fn contract_fingerprint(c: SyncContract) -> str {
+    let canonical: str = ""
+    canonical.push("v=")
+    canonical.push(c.contract_version.clone())
+    canonical.push(";local=")
+    canonical.push(c.local_version.clone())
+    let ids: Vec<str> = sorted_surface_ids(c.clone())
+    for id in ids {
+        let s: Option<Surface> = surface_by_id(c.clone(), id.clone())
+        match s {
+            .Some(sf) => {
+                canonical.push(";")
+                canonical.push(sf.id.clone())
+                canonical.push("|")
+                canonical.push(sf.upstream.clone())
+                canonical.push("|")
+                canonical.push(sf.local_package.clone())
+                canonical.push("|")
+                canonical.push(sf.status.clone())
+                canonical.push("|")
+                canonical.push(join_strings(sf.local_symbols.clone()))
+                canonical.push("|")
+                canonical.push(join_strings(sf.tests.clone()))
+            },
+            .None => {},
+        }
+    }
+    let hash: [u8; 32] = std.hash.blake3(std.bytes.of_str(canonical).view_of())
+    std.enc.hex_str(hash)
+}
+
+/// Compare pinned source versions with the versions detected upstream.
+pub fn check_drift(c: SyncContract, upstream_versions: Vec<(str, str)>) -> Vec<DriftItem> {
+    let drift: Vec<DriftItem> = []
+    let pinned_names: Vec<str> = []
+    for s in c.sources.clone() {
+        pinned_names.push(s.name.clone())
+        let current: Option<str> = .None
+        for pair in upstream_versions.clone() {
+            if pair.0 == s.name {
+                current = .Some(pair.1.clone())
+                break
+            }
+        }
+        match current {
+            .Some(v) => {
+                if v != s.version {
+                    drift.push(DriftItem {
+                        source: s.name.clone(),
+                        pinned: s.version.clone(),
+                        current: v,
+                        action: "review_and_bump_pin",
+                    })
+                }
+            },
+            .None => {},
+        }
+    }
+    for pair in upstream_versions {
+        if !pinned_names.contains(pair.0.clone()) {
+            drift.push(DriftItem {
+                source: pair.0.clone(),
+                pinned: "",
+                current: pair.1.clone(),
+                action: "pin_new_source",
+            })
+        }
+    }
+    drift
+}
+
+pub fn coverage(c: SyncContract) -> Coverage {
+    let out: Coverage = Coverage { full: 0u64, adapted: 0u64, not_hosted: 0u64, missing: 0u64 }
+    for s in c.surfaces {
+        if s.status == "full" {
+            out.full = out.full + 1u64
+        } else if s.status == "adapted" {
+            out.adapted = out.adapted + 1u64
+        } else if s.status == "not_hosted" {
+            out.not_hosted = out.not_hosted + 1u64
+        } else if s.status == "missing" {
+            out.missing = out.missing + 1u64
+        }
+    }
+    out
+}
+
+/// Surfaces that still need work before the contract can claim full parity.
+pub fn open_gaps(c: SyncContract) -> Vec<Surface> {
+    let gaps: Vec<Surface> = []
+    for s in c.surfaces {
+        if s.status == "adapted" || s.status == "missing" {
+            gaps.push(s.clone())
+        }
+    }
+    gaps
+}

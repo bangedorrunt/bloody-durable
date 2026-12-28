@@ -1,0 +1,90 @@
+{
+  "context": {
+    "failures": {
+      "min": 0,
+      "max": 2
+    }
+  },
+  "init": {
+    "failures": 0
+  },
+  "guards": {
+    "lt2": "failures < 2",
+    "ge2": "failures >= 2"
+  },
+  "actions": {
+    "inc": {
+      "failures": "min(failures + 1, 2)"
+    },
+    "reset": {
+      "failures": "0"
+    }
+  },
+  "citations": {
+    "lt2": "xstate/verify_tests.blood:278",
+    "ge2": "xstate/verify_tests.blood:284",
+    "inc": "xstate/verify_tests.blood:280",
+    "reset": "xstate/verify_tests.blood:296"
+  },
+  "rules": [
+    {
+      "id": "NoOpenBelowTwoFailures",
+      "kind": "never",
+      "when": "in('open') && failures < 2"
+    },
+    {
+      "id": "NoHalfOpenBelowTwoFailures",
+      "kind": "never",
+      "when": "in('halfOpen') && failures < 2"
+    },
+    {
+      "id": "NoClosedAboveTwoFailures",
+      "kind": "never",
+      "when": "in('closed') && failures > 2"
+    },
+    {
+      "id": "CanReachHalfOpen",
+      "kind": "reachable",
+      "then": "in('halfOpen')"
+    },
+    {
+      "id": "NoDeadlock",
+      "kind": "no-dead-ends",
+      "allowFinal": false
+    }
+  ],
+  "assumptions": [
+    "failures is capped at two, matching the production breaker guard.",
+    "The model checks the same machine shape used by the Blood property oracle and the differential XState v6 cases."
+  ],
+  "bounds": {
+    "maxStates": 50000
+  },
+  "events": {
+    "fail": {
+      "payloads": [
+        {}
+      ]
+    },
+    "trip": {
+      "payloads": [
+        {}
+      ]
+    },
+    "cooldown": {
+      "payloads": [
+        {}
+      ]
+    },
+    "probeFail": {
+      "payloads": [
+        {}
+      ]
+    },
+    "probeOk": {
+      "payloads": [
+        {}
+      ]
+    }
+  }
+}

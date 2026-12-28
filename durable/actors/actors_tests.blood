@@ -1,0 +1,434 @@
+namespace durable.actors
+
+fn test_counter_def() -> ActorDef {
+    ActorDef { actor_type: "Counter", initial_state: "0", ..ActorDef.default() }
+}
+
+fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s.clone())? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+fn counter_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "add" {
+        let cur: u64 = parse_u64_or(ctx.state.clone(), 0u64)
+        let by: u64 = parse_u64_or(ctx.input.clone(), 0u64)
+        ctx.set_state("${cur + by}")
+        return .Ok(ctx.state.clone())
+    }
+    if ctx.method == "fail_after_add" {
+        let cur: u64 = parse_u64_or(ctx.state.clone(), 0u64)
+        ctx.set_state("${cur + 1u64}")
+        return .Err(ActorError.refused("declined"))
+    }
+    if ctx.method == "side_effect_read" {
+        ctx.set_state("dirty")
+        return .Ok("dirty")
+    }
+    .Ok(ctx.state.clone())
+}
+
+fn host_echo(input: str) -> Result<str, ActorError> {
+    .Ok(input.clone())
+}
+
+fn host_forbidden(input: str) -> Result<str, ActorError> {
+    let _ = input
+    .Err(ActorError.internal("recorded host call ran again"))
+}
+
+fn sleepy_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    let first: str = if ctx.has_host_result("first") {
+        ctx.host_call("first", "a", host_forbidden)?
+    } else {
+        ctx.host_call("first", "a", host_echo)?
+    }
+    ctx.sleep(1000u64)?
+    let second: str = ctx.host_call("second", "b", host_echo)?
+    let replay_seen: bool = ctx.has_host_result("second")
+    ctx.set_state("${first}|${second}")
+    .Ok("${first}|${second}|${replay_seen}")
+}
+
+fn promise_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    let hook: WebhookHandle = ctx.new_promise("payment")?
+    let value: str = ctx.await_promise(hook.id.clone())?
+    ctx.set_state(value.clone())
+    .Ok(value)
+}
+
+fn deadline_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    let hook: WebhookHandle = ctx.new_promise("payment")?
+    match ctx.await_promise_until(hook.id.clone(), 5020u64)? {
+        .Some(v) => .Ok("paid:${v}"),
+        .None => .Ok("timeout"),
+    }
+}
+
+fn queue_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "wait" {
+        let hook: WebhookHandle = ctx.new_promise("gate")?
+        let v: str = ctx.await_promise(hook.id.clone())?
+        ctx.set_state("first:${v}")
+        return .Ok(ctx.state.clone())
+    }
+    let cur: u64 = parse_u64_or(ctx.state.clone(), 0u64)
+    ctx.set_state("${cur + 1u64}")
+    .Ok(ctx.state.clone())
+}
+
+fn schedule_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    let cur: u64 = parse_u64_or(ctx.state.clone(), 0u64)
+    ctx.set_state("${cur + 1u64}")
+    .Ok(ctx.state.clone())
+}
+
+fn read_only_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "side_effect_read" {
+        ctx.set_state("dirty")
+        return .Ok("dirty")
+    }
+    .Ok(ctx.state.clone())
+}
+
+fn retry_attempt(input: str, attempt: u64) -> Result<AttemptResult, ActorError> {
+    if attempt >= parse_u64_or(input.clone(), 3u64) {
+        .Ok(AttemptResult.ok("done:${attempt}"))
+    } else {
+        .Ok(AttemptResult.fail("busy"))
+    }
+}
+
+fn retry_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    let policy: RetryPolicy = Retry.exponential(100u64, 2000u64).max(5u64)
+    let out: RetryOutcome = ctx.retry_with("send", "3", policy, retry_attempt)?
+    match out {
+        .Succeeded { value, attempts } => .Ok("${value}:${attempts}"),
+        .GaveUp { error, attempts } => .Ok("gave:${error}:${attempts}"),
+        .BadPolicy { reason, attempts } => .Ok("bad:${reason}:${attempts}"),
+    }
+}
+
+test "actor calls update state and declared failures keep mutations" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, test_counter_def())?
+        let r1: ActorCallResult = ActorSystem.call(mut sys, "Counter", "c1", "add", "2", 0u64, CallOptions.default(), counter_handler)?
+        assert r1.ok && r1.output == "2" && r1.status == "completed"
+        let r2: ActorCallResult = ActorSystem.call(mut sys, "Counter", "c1", "add", "3", 1u64, CallOptions.default(), counter_handler)?
+        assert r2.ok && r2.output == "5"
+        let failed: ActorCallResult = ActorSystem.call(mut sys, "Counter", "c1", "fail_after_add", "", 2u64, CallOptions.default(), counter_handler)?
+        assert !failed.ok && failed.error_code == "refused"
+        let view: ActorView = ActorSystem.view(sys, "Counter", "c1")?
+        assert view.state == "6" && view.calls == 3u64 && !view.blocked
+        let hist: ActorHistory = ActorSystem.history(sys, "Counter", "c1")?
+        assert hist.completed.len() == 3u64
+    }
+}
+
+test "idempotency key returns the first result once" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, test_counter_def())?
+        let opts: CallOptions = CallOptions.with_key("add-once")
+        let a: ActorCallResult = ActorSystem.call(mut sys, "Counter", "c1", "add", "2", 0u64, opts.clone(), counter_handler)?
+        let b: ActorCallResult = ActorSystem.call(mut sys, "Counter", "c1", "add", "9", 1u64, opts, counter_handler)?
+        assert a.output == "2" && b.output == "2"
+        let view: ActorView = ActorSystem.view(sys, "Counter", "c1")?
+        assert view.state == "2" && view.calls == 1u64
+    }
+}
+
+test "read-only calls cache, invalidate and block on side effects" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, test_counter_def())?
+        let _ = ActorSystem.call(mut sys, "Counter", "c1", "add", "4", 0u64, CallOptions.default(), counter_handler)?
+        let ro: CallOptions = CallOptions.read_only(.None)
+        let a: ActorCallResult = ActorSystem.call(mut sys, "Counter", "c1", "get", "", 1u64, ro.clone(), counter_handler)?
+        let b: ActorCallResult = ActorSystem.call(mut sys, "Counter", "c1", "get", "", 2u64, ro.clone(), counter_handler)?
+        assert a.output == "4" && !a.cached && b.output == "4" && b.cached
+        let _ = ActorSystem.call(mut sys, "Counter", "c1", "add", "1", 3u64, CallOptions.default(), counter_handler)?
+        let c: ActorCallResult = ActorSystem.call(mut sys, "Counter", "c1", "get", "", 4u64, ro.clone(), counter_handler)?
+        assert c.output == "5" && !c.cached
+        let bad: ActorCallResult = ActorSystem.call(mut sys, "Counter", "c1", "side_effect_read", "", 5u64, ro, read_only_handler)?
+        assert !bad.ok && bad.error_code == READ_ONLY_SIDE_EFFECT
+        let blocked: ActorCallResult = ActorSystem.call(mut sys, "Counter", "c1", "get", "", 6u64, CallOptions.default(), counter_handler)?
+        assert blocked.error_code == ACTOR_BLOCKED
+        assert ActorSystem.revert(mut sys, "Counter", "c1", 7u64)?
+        let view: ActorView = ActorSystem.view(sys, "Counter", "c1")?
+        assert !view.blocked
+    }
+}
+
+test "durable replay skips completed host calls across a timer wait" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, ActorDef { actor_type: "Sleepy", initial_state: "", ..ActorDef.default() })?
+        let first: ActorCallResult = ActorSystem.call(mut sys, "Sleepy", "s1", "run", "", 0u64, CallOptions.default(), sleepy_handler)?
+        assert first.status == "waiting" && first.until_ms == .Some(1000u64)
+        let early: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 999u64, sleepy_handler)?
+        assert early.len() == 0u64
+        let reps: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 1000u64, sleepy_handler)?
+        assert reps.len() == 1u64 && reps[0].ok && reps[0].output == "a|b|false"
+        let view: ActorView = ActorSystem.view(sys, "Sleepy", "s1")?
+        assert view.state == "a|b" && view.status == "idle"
+    }
+}
+
+test "promise webhooks suspend and resume, and deadlines expire" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, ActorDef { actor_type: "Pay", initial_state: "", ..ActorDef.default() })?
+        let first: ActorCallResult = ActorSystem.call(mut sys, "Pay", "p1", "pay", "", 0u64, CallOptions.default(), promise_handler)?
+        assert first.status == "waiting"
+        let promises: Vec<PromiseRecord> = ActorSystem.promises_for(sys, "Pay", "p1")
+        assert promises.len() == 1u64 && !promises[0].completed
+        let status_ok: bool = match ActorSystem.promise_status(sys, promises[0].id.clone()) {
+            .Some(p) => p.id == promises[0].id,
+            .None => false,
+        }
+        assert status_ok
+        assert ActorSystem.complete_promise(mut sys, promises[0].id.clone(), "paid", 10u64)?
+        let reps: Vec<ActorCallResult> = ActorSystem.resume(mut sys, "Pay", "p1", 11u64, promise_handler)?
+        assert reps.len() == 1u64 && reps[0].ok && reps[0].output == "paid"
+        let view: ActorView = ActorSystem.view(sys, "Pay", "p1")?
+        assert view.state == "paid" && view.status == "idle"
+        let deadline: ActorCallResult = ActorSystem.call(mut sys, "Pay", "p2", "pay", "", 20u64, CallOptions.default(), deadline_handler)?
+        assert deadline.status == "waiting" && deadline.until_ms == .Some(5020u64)
+        let timed: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 5020u64, deadline_handler)?
+        assert timed.len() == 1u64 && timed[0].ok && timed[0].output == "timeout"
+    }
+}
+
+test "busy actors queue calls in FIFO order and cancel queued calls" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, test_counter_def())?
+        let wait: ActorCallResult = ActorSystem.call(mut sys, "Counter", "q1", "wait", "", 0u64, CallOptions.default(), queue_handler)?
+        assert wait.status == "waiting"
+        let queued: ActorCallResult = ActorSystem.call(mut sys, "Counter", "q1", "inc", "", 1u64, CallOptions.default(), queue_handler)?
+        assert queued.queued && queued.status == "queued"
+        let cancel_target: ActorCallResult = ActorSystem.call(mut sys, "Counter", "q1", "inc", "", 2u64, CallOptions.default(), queue_handler)?
+        assert ActorSystem.cancel_call(mut sys, "Counter", "q1", cancel_target.key.clone(), 3u64)?
+        let view: ActorView = ActorSystem.view(sys, "Counter", "q1")?
+        assert view.queue_len == 1u64
+        let promises: Vec<PromiseRecord> = ActorSystem.promises_for(sys, "Counter", "q1")
+        assert promises.len() == 1u64
+        assert ActorSystem.complete_promise(mut sys, promises[0].id.clone(), "go", 10u64)?
+        let reps: Vec<ActorCallResult> = ActorSystem.drain(mut sys, "Counter", "q1", 11u64, queue_handler)?
+        assert reps.len() == 2u64
+        assert reps[0].output == "first:go" && reps[1].ok && reps[1].output == "1"
+        let done: Option<ActorCallResult> = ActorSystem.pending_call(sys, "Counter", "q1", queued.key.clone())
+        assert done is .Some(r) && r.output == "1"
+    }
+}
+
+test "schedules fire once or repeat and can be cancelled" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, test_counter_def())?
+        let s: ScheduledCall = ActorSystem.schedule_call(mut sys, "Counter", "sc1", "inc", "", 2000u64, .None, .Some("one"), 0u64)?
+        assert s.key == "one" && !s.fired
+        let before: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 1999u64, schedule_handler)?
+        assert before.len() == 0u64
+        let at: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 2000u64, schedule_handler)?
+        assert at.len() == 1u64 && at[0].ok && at[0].output == "1"
+        let again: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 3000u64, schedule_handler)?
+        assert again.len() == 0u64
+        let rec: ScheduledCall = ActorSystem.schedule_call(mut sys, "Counter", "sc1", "inc", "", 4000u64, .Some(1000u64), .Some("repeat"), 0u64)?
+        let r1: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 4000u64, schedule_handler)?
+        let r2: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 4999u64, schedule_handler)?
+        let r3: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 5000u64, schedule_handler)?
+        assert r1.len() == 1u64 && r2.len() == 0u64 && r3.len() == 1u64
+        assert ActorSystem.cancel_schedule(mut sys, rec.key.clone())?
+        let r4: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 6000u64, schedule_handler)?
+        assert r4.len() == 0u64
+        let view: ActorView = ActorSystem.view(sys, "Counter", "sc1")?
+        assert view.state == "3"
+    }
+}
+
+test "snapshots, forks, updates and revert work" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, ActorDef { snapshot_every: 2u64, ..test_counter_def() })?
+        let _ = ActorSystem.call(mut sys, "Counter", "c1", "add", "5", 0u64, CallOptions.default(), counter_handler)?
+        let _ = ActorSystem.call(mut sys, "Counter", "c1", "add", "6", 1u64, CallOptions.default(), counter_handler)?
+        let view: ActorView = ActorSystem.view(sys, "Counter", "c1")?
+        assert view.snapshot_call == 2u64 && view.snapshot_at_ms == .Some(1u64)
+        let fork: ActorFork = ActorSystem.fork(mut sys, "Counter", "c1", "c2", 2u64)?
+        assert fork.actor_id == "c2" && fork.outcome is .Copy
+        let _ = ActorSystem.call(mut sys, "Counter", "c2", "add", "1", 3u64, CallOptions.default(), counter_handler)?
+        assert ActorSystem.state_of(sys, "Counter", "c1")? == "11"
+        assert ActorSystem.state_of(sys, "Counter", "c2")? == "12"
+        assert ActorSystem.snapshot_now(mut sys, "Counter", "c1", 4u64)? == "11"
+        ActorSystem.restore_snapshot(mut sys, "Counter", "c1", "99", 5u64)?
+        assert ActorSystem.state_of(sys, "Counter", "c1")? == "99"
+        ActorSystem.update_actor(mut sys, "Counter", "c1", "2", true, "100", 6u64)?
+        let updated: ActorView = ActorSystem.view(sys, "Counter", "c1")?
+        assert updated.state == "100" && updated.revision == "2"
+    }
+}
+
+test "retry policies, rules, schema and pure planners hold" {
+    provide { std.sys.MemFs } {
+        let expo: RetryPolicy = Retry.exponential(100u64, 2000u64).clamp(50u64, 500u64).max(3u64).only(RetryWhen.is("status-code", .Integer { value: 503i64 }))
+        let about: Vec<(str, WhenValue)> = [("status-code", .Integer { value: 503i64 })]
+        let d1: RetryDecision = retry_delay(expo.clone(), 1u64, 0u64, about.clone(), 0u64)
+        assert d1 is .Retry { delay_ms: 100u64, attempt: 1u64, next_attempt: 2u64 }
+        let d2: RetryDecision = retry_delay(expo.clone(), 2u64, 0u64, about.clone(), 0u64)
+        assert d2 is .Retry { delay_ms: 200u64, attempt: 2u64, next_attempt: 3u64 }
+        let d3: RetryDecision = retry_delay(expo.clone(), 3u64, 0u64, about.clone(), 0u64)
+        assert d3 is .Retry { delay_ms: 400u64, attempt: 3u64, next_attempt: 4u64 }
+        let d4: RetryDecision = retry_delay(expo.clone(), 4u64, 0u64, about.clone(), 0u64)
+        assert d4 is .GiveUp { reason: "max_retries", attempts: 4u64 }
+        let wrong: RetryDecision = retry_delay(expo, 1u64, 0u64, [("status-code", .Integer { value: 500i64 })], 0u64)
+        assert wrong is .GiveUp { reason: "condition_false", .. }
+        let fib: u64 = match retry_delay(Retry.fibonacci(1u64, 1u64).max(6u64), 5u64, 0u64, [], 0u64) {
+            .Retry { delay_ms, .. } => delay_ms,
+            _ => 0u64,
+        }
+        assert fib == 5u64
+        let rule: RetryRule = RetryRule.when(RetryRule.new("mail", Retry.every(1000u64).max(5u64), 20i64), RetryWhen.starts_with("uri-host", "mail"))
+        let defaults: Vec<RetryRule> = default_retry_rules()
+        defaults.push(rule)
+        let found: Option<RetryRule> = find_retry_rule(defaults, "POST", "https://mail.example.com/v1", [])
+        assert found is .Some(r) && r.name == "mail"
+        let schema: Refined = Refined.uint_range(1u64, 100u64)
+        assert Refined.validate(schema.clone(), std.json.Value.from_u64(1u64)) is .Ok(_)
+        assert Refined.validate(schema.clone(), std.json.Value.from_u64(101u64)) is .Err(_)
+        let choice: Refined = Refined.choice(["a", "b"])
+        assert Refined.validate(choice.clone(), .Str { value: "b" }) is .Ok(_)
+        assert Refined.validate(choice, .Str { value: "c" }) is .Err(_)
+        assert glob_match("mail.*", "mail.example.com")
+        assert !glob_match("mail.*", "smtp.example.com")
+    }
+}
+
+test "handler retry records delays and succeeds" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, ActorDef { actor_type: "Retrier", ..ActorDef.default() })?
+        let out: ActorCallResult = ActorSystem.call(mut sys, "Retrier", "r1", "send", "", 0u64, CallOptions.default(), retry_handler)?
+        assert out.ok && out.output == "done:3:3"
+    }
+}
+
+test "file-backed actors reload state, history and waiting invocations" {
+    provide { std.sys.MemFs } {
+        let root: str = "/data/actors-persist"
+        let sys: ActorSystem = ActorSystem.new_file(root.clone())
+        ActorSystem.register(mut sys, test_counter_def())?
+        let _ = ActorSystem.call(mut sys, "Counter", "c1", "add", "7", 0u64, CallOptions.default(), counter_handler)?
+        let reopened: ActorSystem = ActorSystem.new_file(root.clone())
+        ActorSystem.load(mut reopened)?
+        assert ActorSystem.state_of(reopened, "Counter", "c1")? == "7"
+        let hist: ActorHistory = ActorSystem.history(reopened, "Counter", "c1")?
+        assert hist.calls == 1u64 && hist.completed.len() == 1u64
+    }
+}
+
+test "send triggers actors and ephemeral actors reset state per call" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, test_counter_def())?
+        let one: ActorCallResult = ActorSystem.call(mut sys, "Counter", "t1", "add", "1", 0u64, CallOptions.trigger(), counter_handler)?
+        assert one.ok && one.status == "triggered"
+        let info: CallInfo = ActorSystem.send(mut sys, "Counter", "t1", "add", "2", 1u64, counter_handler)?
+        assert info.actor_type == "Counter" && info.actor_id == "t1" && info.key.len() > 0u64
+        assert ActorSystem.state_of(sys, "Counter", "t1")? == "3"
+        ActorSystem.register(mut sys, ActorDef { actor_type: "Temp", initial_state: "0", ephemeral: true, ..ActorDef.default() })?
+        let a: ActorCallResult = ActorSystem.call(mut sys, "Temp", "tmp", "add", "5", 2u64, CallOptions.default(), counter_handler)?
+        let b: ActorCallResult = ActorSystem.call(mut sys, "Temp", "tmp", "add", "3", 3u64, CallOptions.default(), counter_handler)?
+        assert a.output == "5" && b.output == "3"
+    }
+}
+
+test "time-based snapshot policy refreshes only after the interval" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, ActorDef { snapshot_every_ms: 100u64, ..test_counter_def() })?
+        let _ = ActorSystem.call(mut sys, "Counter", "c1", "add", "1", 1000u64, CallOptions.default(), counter_handler)?
+        let _ = ActorSystem.call(mut sys, "Counter", "c1", "add", "1", 1050u64, CallOptions.default(), counter_handler)?
+        let v1: ActorView = ActorSystem.view(sys, "Counter", "c1")?
+        assert v1.snapshot_at_ms == .Some(1000u64) && v1.snapshot_call == 1u64
+        let _ = ActorSystem.call(mut sys, "Counter", "c1", "add", "1", 1100u64, CallOptions.default(), counter_handler)?
+        let v2: ActorView = ActorSystem.view(sys, "Counter", "c1")?
+        assert v2.snapshot_at_ms == .Some(1100u64) && v2.snapshot_call == 3u64
+    }
+}
+
+test "update by replay rebuilds state from completed calls" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, test_counter_def())?
+        let _ = ActorSystem.call(mut sys, "Counter", "c1", "add", "2", 0u64, CallOptions.default(), counter_handler)?
+        let _ = ActorSystem.call(mut sys, "Counter", "c1", "add", "3", 1u64, CallOptions.default(), counter_handler)?
+        let v: ActorView = ActorSystem.update_actor_replay(mut sys, "Counter", "c1", "2", 10u64, counter_handler)?
+        assert v.revision == "2" && v.state == "5" && v.calls == 2u64
+        let h: ActorHistory = ActorSystem.history(sys, "Counter", "c1")?
+        assert h.completed.len() == 2u64 && h.revision == "2"
+    }
+}
+
+test "file-backed actors reload waiting promises and finish after reopen" {
+    provide { std.sys.MemFs } {
+        let root: str = "/data/actors-wait-reload"
+        let sys: ActorSystem = ActorSystem.new_file(root.clone())
+        ActorSystem.register(mut sys, ActorDef { actor_type: "Pay", initial_state: "", ..ActorDef.default() })?
+        let first: ActorCallResult = ActorSystem.call(mut sys, "Pay", "p1", "pay", "", 0u64, CallOptions.default(), promise_handler)?
+        assert first.status == "waiting"
+        let reopened: ActorSystem = ActorSystem.new_file(root.clone())
+        ActorSystem.load(mut reopened)?
+        let promises: Vec<PromiseRecord> = ActorSystem.promises_for(reopened, "Pay", "p1")
+        assert promises.len() == 1u64 && !promises[0].completed
+        assert ActorSystem.complete_promise(mut reopened, promises[0].id.clone(), "reloaded", 10u64)?
+        let reps: Vec<ActorCallResult> = ActorSystem.resume(mut reopened, "Pay", "p1", 11u64, promise_handler)?
+        assert reps.len() == 1u64 && reps[0].ok && reps[0].output == "reloaded"
+        assert ActorSystem.state_of(reopened, "Pay", "p1")? == "reloaded"
+    }
+}
+
+fn divergent_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    let v: str = if ctx.has_host_result("a") {
+        ctx.host_call("a", "changed", host_echo)?
+    } else {
+        ctx.host_call("a", "orig", host_echo)?
+    }
+    ctx.sleep(1000u64)?
+    .Ok(v)
+}
+
+fn retry_giveup_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    let policy: RetryPolicy = Retry.every(10u64).max(2u64)
+    let out: RetryOutcome = ctx.retry_with("always", "99", policy, retry_attempt)?
+    let trace_len: u64 = ctx.retry_trace.len()
+    match out {
+        .Succeeded { attempts, .. } => .Ok("ok:${attempts}"),
+        .GaveUp { error, attempts } => .Ok("gave:${error}:${attempts}:${trace_len}"),
+        .BadPolicy { reason, attempts } => .Ok("bad:${reason}:${attempts}"),
+    }
+}
+
+test "replay divergence fails the call with bad_value" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, ActorDef { actor_type: "Diverge", initial_state: "", ..ActorDef.default() })?
+        let first: ActorCallResult = ActorSystem.call(mut sys, "Diverge", "d1", "run", "", 0u64, CallOptions.default(), divergent_handler)?
+        assert first.status == "waiting"
+        let reps: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 1000u64, divergent_handler)?
+        assert reps.len() == 1u64 && !reps[0].ok && reps[0].error_code == BAD_VALUE_CODE
+    }
+}
+
+test "handler retry gives up at the policy budget and records the trace" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, ActorDef { actor_type: "GiveUp", ..ActorDef.default() })?
+        let out: ActorCallResult = ActorSystem.call(mut sys, "GiveUp", "g1", "run", "", 0u64, CallOptions.default(), retry_giveup_handler)?
+        assert out.ok && out.output == "gave:busy:3:3"
+    }
+}

@@ -1,0 +1,36 @@
+{
+  "id": "durable_actor_lifecycle",
+  "initial": "idle",
+  "context": {
+    "stateVal": 0,
+    "blockedAt": 0,
+    "q0": 0,
+    "q1": 0,
+    "cacheLive": false,
+    "cacheVal": 0
+  },
+  "states": {
+    "idle": {
+      "on": {
+        "CALL1": [{ "guard": "idleCall1", "actions": ["add1"] }],
+        "CALL2": [{ "guard": "idleCall2", "actions": ["add2"] }],
+        "SUSPEND": { "target": "waiting", "actions": ["clearCache"] },
+        "BLOCK": { "target": "blocked", "actions": ["rememberBlocked"] },
+        "READ": { "actions": ["refreshCache"] }
+      }
+    },
+    "waiting": {
+      "on": {
+        "CALL1": [{ "guard": "queueCall1", "actions": ["enqueue1"] }],
+        "CALL2": [{ "guard": "queueCall2", "actions": ["enqueue2"] }],
+        "CANCEL": [{ "guard": "canCancel", "actions": ["dequeueLast"] }],
+        "COMPLETE": [{ "guard": "canComplete", "target": "idle", "actions": ["drain", "clearCache"] }]
+      }
+    },
+    "blocked": {
+      "on": {
+        "REVERT": { "target": "idle", "actions": ["clearCache"] }
+      }
+    }
+  }
+}

@@ -1,0 +1,111 @@
+namespace durable.stream
+
+fn io_engine() -> Engine {
+    Engine.new_memory()
+}
+
+test "durable writer batches, flushes on close and reader pages" {
+    provide { std.sys.MemFs } {
+        let e: Engine = io_engine()
+        let cfg: WriterConfig = WriterConfig { path: "actors/io", batch_size: 2u64, producer_id: "io-w", ..WriterConfig.new("actors/io") }
+        let w: DurableWriter = DurableWriter.new(cfg)
+        let first: Option<DurableWriteOutcome> = DurableWriter.write(mut e, mut w, "1", 0u64)?
+        assert first is .None
+        let second: Option<DurableWriteOutcome> = DurableWriter.write(mut e, mut w, "2", 1u64)?
+        assert second is .Some(out) && out.records == 2u64 && out.status == 200u16
+        let third: Option<DurableWriteOutcome> = DurableWriter.write(mut e, mut w, "3", 2u64)?
+        assert third is .None
+        let closed: DurableWriteOutcome = DurableWriter.close(mut e, mut w, 3u64)?
+        assert closed.status == 204u16 && w.closed
+        let r: DurableReader = DurableReader.new(ReaderConfig { path: "actors/io", max_records: 2u64 })
+        let b1: DurableReadOutcome = DurableReader.read(mut e, mut r, 4u64)?
+        assert b1.entries.len() == 2u64
+        assert b1.entries[0] == "1"
+        assert b1.entries[1] == "2"
+        assert !b1.closed
+        assert !b1.done
+        let b2: DurableReadOutcome = DurableReader.read(mut e, mut r, 5u64)?
+        assert b2.entries.len() == 1u64 && b2.entries[0] == "3" && b2.closed && b2.done
+        let b3: DurableReadOutcome = DurableReader.read(mut e, mut r, 6u64)?
+        assert b3.entries.len() == 0u64 && b3.done
+        assert r.batches_read == 2u64
+    }
+}
+
+test "durable writer repairs a producer sequence gap" {
+    provide { std.sys.MemFs } {
+        let e: Engine = io_engine()
+        let opts: CreateOptions = CreateOptions { content_type: .Some("application/json"), ..CreateOptions.empty() }
+        let _ = Engine.create(mut e, "seq", opts, 0u64)?
+        let aopts: AppendOptions = AppendOptions { content_type: .Some("application/json"), producer_id: .Some("w1"), producer_epoch: .Some(0u64), producer_seq: .Some(0u64), ..AppendOptions.empty() }
+        let _ = Engine.append(mut e, "seq", std.bytes.of_str("0"), aopts, 1u64)?
+        let cfg: WriterConfig = WriterConfig { path: "seq", producer_id: "w1", ..WriterConfig.new("seq") }
+        let w: DurableWriter = DurableWriter.new(cfg)
+        w.next_seq = 5u64
+        let _ = DurableWriter.write(mut e, mut w, "1", 2u64)?
+        let out: DurableWriteOutcome = DurableWriter.flush(mut e, mut w, 3u64)?
+        assert out.status == 200u16 && out.records == 1u64 && out.seq == 1u64 && out.attempts == 2u64
+        assert w.retries_used == 1u64 && w.next_seq == 2u64
+        let r: DurableReader = DurableReader.new(ReaderConfig.new("seq"))
+        let all: Vec<DurableReadOutcome> = DurableReader.read_all(mut e, mut r, 4u64, 4u64)?
+        let _ = DurableWriter.close(mut e, mut w, 4u64)?
+        let r2: DurableReader = DurableReader.new(ReaderConfig.new("seq"))
+        let all2: Vec<DurableReadOutcome> = DurableReader.read_all(mut e, mut r2, 5u64, 4u64)?
+        assert all.len() == 2u64 && all2.len() == 1u64 && all2[0].entries.len() == 2u64 && all2[0].entries[1] == "1" && all2[0].done
+    }
+}
+
+test "durable writer bumps its epoch after fencing" {
+    provide { std.sys.MemFs } {
+        let e: Engine = io_engine()
+        let opts: CreateOptions = CreateOptions { content_type: .Some("application/json"), ..CreateOptions.empty() }
+        let _ = Engine.create(mut e, "epoch", opts, 0u64)?
+        let aopts: AppendOptions = AppendOptions { content_type: .Some("application/json"), producer_id: .Some("we"), producer_epoch: .Some(1u64), producer_seq: .Some(0u64), ..AppendOptions.empty() }
+        let _ = Engine.append(mut e, "epoch", std.bytes.of_str("7"), aopts, 1u64)?
+        let cfg: WriterConfig = WriterConfig { path: "epoch", producer_id: "we", ..WriterConfig.new("epoch") }
+        let w: DurableWriter = DurableWriter.new(cfg)
+        let _ = DurableWriter.write(mut e, mut w, "8", 2u64)?
+        let out: DurableWriteOutcome = DurableWriter.flush(mut e, mut w, 3u64)?
+        assert out.status == 200u16 && out.epoch == 2u64 && out.seq == 0u64 && out.attempts == 2u64
+        assert w.epoch_bumps == 1u64
+        let head: StreamMeta = Engine.head(mut e, "epoch", 4u64)?
+        assert head.tail == format_offset(2u64) && head.closed == false
+    }
+}
+
+test "stream append limits reject oversized bodies and batches" {
+    provide { std.sys.MemFs } {
+        let e: Engine = io_engine()
+        let opts: CreateOptions = CreateOptions { content_type: .Some("application/json"), ..CreateOptions.empty() }
+        let _ = Engine.create(mut e, "limits", opts, 0u64)?
+        let big: Vec<u8> = std.bytes.of_str("x")
+        for i in 1..MAX_APPEND_BYTES {
+            if i % 1000000u64 == 0u64 {
+                big.push('x')
+            }
+        }
+        while big.len() <= MAX_APPEND_BYTES {
+            big.push('x')
+        }
+        let err: Result<AppendOutcome, StreamError> = Engine.append(mut e, "limits", big, AppendOptions { content_type: .Some("application/json"), ..AppendOptions.empty() }, 1u64)
+        assert err is .Err(e1) && e1.status == 413u16 && e1.code == "body_too_large"
+        let batch: str = "["
+        for i in 0..4097u64 {
+            if i > 0u64 {
+                batch.push(",")
+            }
+            batch.push("1")
+        }
+        batch.push("]")
+        let err2: Result<AppendOutcome, StreamError> = Engine.append(mut e, "limits", std.bytes.of_str(batch), AppendOptions { content_type: .Some("application/json"), ..AppendOptions.empty() }, 2u64)
+        assert err2 is .Err(e2) && e2.status == 413u16 && e2.code == "batch_too_large"
+        let cfg: WriterConfig = WriterConfig { path: "limits", ..WriterConfig.new("limits") }
+        let w: DurableWriter = DurableWriter.new(cfg)
+        let huge: str = "x"
+        while huge.len() <= MAX_RECORD_BYTES {
+            huge.push("x")
+        }
+        let werr: Result<Option<DurableWriteOutcome>, StreamError> = DurableWriter.write(mut e, mut w, huge, 3u64)
+        assert werr is .Err(e3) && e3.status == 413u16 && e3.code == "record_too_large"
+    }
+}

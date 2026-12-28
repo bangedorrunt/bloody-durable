@@ -1,0 +1,8 @@
+{"format":"stately.trace.v1","name":"breaker recovery","source":"xstate/engine.blood:1052","init":{"failures":0}}
+{"event":{"type":"fail"},"expect":{"in":["closed"],"context":{"failures":1}},"at":"xstate/engine.blood:1052"}
+{"event":{"type":"fail"},"expect":{"in":["closed"],"context":{"failures":2}},"at":"xstate/engine.blood:1052"}
+{"event":{"type":"trip"},"expect":{"in":["open"],"context":{"failures":2}},"at":"xstate/engine.blood:1052"}
+{"event":{"type":"cooldown"},"expect":{"in":["halfOpen"],"context":{"failures":2}},"at":"xstate/engine.blood:1052"}
+{"event":{"type":"probeFail"},"expect":{"in":["open"],"context":{"failures":2}},"at":"xstate/engine.blood:1052"}
+{"event":{"type":"cooldown"},"expect":{"in":["halfOpen"],"context":{"failures":2}},"at":"xstate/engine.blood:1052"}
+{"event":{"type":"probeOk"},"expect":{"in":["closed"],"context":{"failures":0}},"at":"xstate/engine.blood:1052"}

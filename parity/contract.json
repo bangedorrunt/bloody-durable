@@ -1,0 +1,222 @@
+{
+  "contract_version": "1",
+  "local_version": "0.2.0",
+  "updated_at": "2026-12-28",
+  "sources": [
+    {
+      "name": "golem",
+      "url": "https://golemcloud.github.io/blood-golem/",
+      "version": "docs-2026-12-28",
+      "checked_at": "2026-12-28"
+    },
+    {
+      "name": "rivet-actors",
+      "url": "https://rivet.dev/docs/actors/",
+      "version": "docs-2026-12-28",
+      "checked_at": "2026-12-28"
+    },
+    {
+      "name": "durable-streams",
+      "url": "https://github.com/durable-streams/durable-streams",
+      "version": "protocol-2026-12-28",
+      "checked_at": "2026-12-28"
+    },
+    {
+      "name": "xstate",
+      "url": "https://stately.ai/docs/xstate",
+      "version": "6.0.0-beta.15",
+      "checked_at": "2026-12-28"
+    }
+  ],
+  "surfaces": [
+    {
+      "id": "actor.typed-service",
+      "upstream": "golem",
+      "local_package": "durable.actors",
+      "local_symbols": ["ActorDef", "CallOptions", "Refined.validate"],
+      "status": "full",
+      "tests": ["durable/actors/actors_tests.blood"],
+      "notes": "Typed actor definitions and refined input constraints."
+    },
+    {
+      "id": "actor.call-verbs",
+      "upstream": "golem",
+      "local_package": "durable.actors",
+      "local_symbols": ["ActorSystem.call", "ActorSystem.action", "ActorSystem.send", "ActorSystem.cancel_call"],
+      "status": "full",
+      "tests": ["durable/actors/actors_tests.blood"],
+      "notes": "Rivet-shaped call, action, send, trigger, queue and cancel over Golem single-call-per-actor FIFO."
+    },
+    {
+      "id": "actor.idempotency",
+      "upstream": "golem",
+      "local_package": "durable.actors",
+      "local_symbols": ["CallOptions.with_key", "ActorSystem.call"],
+      "status": "full",
+      "tests": ["durable/actors/actors_tests.blood"],
+      "notes": "Repeated idempotency keys return the stored first result."
+    },
+    {
+      "id": "actor.read-only-cache",
+      "upstream": "golem",
+      "local_package": "durable.actors",
+      "local_symbols": ["CallOptions.read_only", "READ_ONLY_SIDE_EFFECT", "ActorSystem.revert"],
+      "status": "full",
+      "tests": ["durable/actors/actors_tests.blood"],
+      "notes": "Read-only calls cache, honor TTL, invalidate on writes and block side effects."
+    },
+    {
+      "id": "actor.durable-steps",
+      "upstream": "golem",
+      "local_package": "durable.actors",
+      "local_symbols": ["ActorCtx.host_call", "ActorCtx.durable_step", "ActorCtx.has_host_result"],
+      "status": "adapted",
+      "tests": ["durable/actors/actors_tests.blood"],
+      "notes": "Host calls and steps replay from the oplog at suspension boundaries; a crash mid-step before a suspension is not persisted incrementally."
+    },
+    {
+      "id": "actor.snapshots",
+      "upstream": "golem",
+      "local_package": "durable.actors",
+      "local_symbols": ["ActorDef.snapshot_every", "ActorSystem.snapshot_now", "ActorSystem.restore_snapshot"],
+      "status": "full",
+      "tests": ["durable/actors/actors_tests.blood"],
+      "notes": "Count and time snapshot policies with explicit snapshot and restore."
+    },
+    {
+      "id": "actor.update-revert",
+      "upstream": "golem",
+      "local_package": "durable.actors",
+      "local_symbols": ["ActorSystem.update_actor", "ActorSystem.update_actor_replay", "ActorSystem.revert"],
+      "status": "full",
+      "tests": ["durable/actors/actors_tests.blood"],
+      "notes": "Versioned update by snapshot or by call replay, revert to last good state and record rollback on replay failure."
+    },
+    {
+      "id": "actor.fork",
+      "upstream": "golem",
+      "local_package": "durable.actors",
+      "local_symbols": ["ActorSystem.fork", "ActorFork"],
+      "status": "adapted",
+      "tests": ["durable/actors/actors_tests.blood"],
+      "notes": "Copy fork is implemented; hosted phantom routing is replaced by an explicit new actor id."
+    },
+    {
+      "id": "actor.retries",
+      "upstream": "golem",
+      "local_package": "durable.actors",
+      "local_symbols": ["RetryPolicy", "RetryWhen", "RetryRule", "ActorCtx.retry_with", "ActorCtx.retry_about"],
+      "status": "full",
+      "tests": ["durable/actors/actors_tests.blood"],
+      "notes": "Immediate, every, exponential and Fibonacci schedules with modifiers, conditions and rules."
+    },
+    {
+      "id": "actor.promises-webhooks",
+      "upstream": "golem",
+      "local_package": "durable.actors",
+      "local_symbols": ["ActorCtx.new_promise", "ActorCtx.await_promise", "ActorCtx.await_promise_until", "ActorSystem.complete_promise"],
+      "status": "adapted",
+      "tests": ["durable/actors/actors_tests.blood"],
+      "notes": "Promise records, deterministic webhook URLs, completion and deadlines; the HTTP listener is left to the host server seam."
+    },
+    {
+      "id": "actor.schedules",
+      "upstream": "golem",
+      "local_package": "durable.actors",
+      "local_symbols": ["ActorSystem.schedule_call", "ActorSystem.cancel_schedule", "ActorSystem.tick"],
+      "status": "full",
+      "tests": ["durable/actors/actors_tests.blood"],
+      "notes": "One-shot and recurring actor calls driven by explicit time."
+    },
+    {
+      "id": "actor.sagas",
+      "upstream": "golem",
+      "local_package": "durable.workflow",
+      "local_symbols": ["WfCtx.rollback_checkpoint", "WfCtx.compensate", "run_workflow_saga"],
+      "status": "full",
+      "tests": ["durable/workflow/workflow_tests.blood"],
+      "notes": "LIFO saga compensation lives in the durable workflow layer."
+    },
+    {
+      "id": "streams.protocol",
+      "upstream": "durable-streams",
+      "local_package": "durable.stream",
+      "local_symbols": ["Engine.create", "Engine.append", "Engine.read", "Engine.sse_live_step"],
+      "status": "full",
+      "tests": ["durable/stream/engine_tests.blood", "durable/stream/server_tests.blood", "durable/stream/regression_tests.blood"],
+      "notes": "Durable Streams protocol with producers, forks, TTL, JSON mode, SSE and HTTP. Official @durable-streams/server-conformance-tests@0.3.7: Blood server and @durable-streams/server@0.3.9 reference server both passed 332 tests with 6 opt-in subscription tests skipped."
+    },
+    {
+      "id": "streams.reader-writer",
+      "upstream": "golem",
+      "local_package": "durable.stream",
+      "local_symbols": ["DurableReader", "DurableWriter", "WriterConfig", "ReaderConfig"],
+      "status": "adapted",
+      "tests": ["durable/stream/durable_io_tests.blood"],
+      "notes": "Engine-backed reader/writer with batching, 1 MiB record and 4096 message limits, producer epoch bump and sequence gap repair; no Golem host HTTP sidecar."
+    },
+    {
+      "id": "streams.subscriptions",
+      "upstream": "durable-streams",
+      "local_package": "durable.stream",
+      "local_symbols": ["SubscriptionEngine", "DurableStreamsApp", "DurableStreamsExchange"],
+      "status": "full",
+      "tests": ["durable/stream/server_tests.blood", "durable/stream/regression_tests.blood"],
+      "notes": "Glob stream sets, pull-wake leases, webhook signatures and JWKS. Official conformance subscription checks are opt-in and were not enabled in the 332-passed/6-skipped run."
+    },
+    {
+      "id": "execution.leases-parks",
+      "upstream": "rivet-actors",
+      "local_package": "durable.execution",
+      "local_symbols": ["Engine.claim", "Engine.heartbeat", "Engine.park_until", "Engine.wake_checked", "execute_run"],
+      "status": "full",
+      "tests": ["durable/execution/engine_tests.blood", "durable/execution/runtime_tests.blood"],
+      "notes": "Rivet-shaped durable runs with leases, fences, parks, signals and cron."
+    },
+    {
+      "id": "xstate.core",
+      "upstream": "xstate",
+      "local_package": "xstate",
+      "local_symbols": ["Machine.initial", "Machine.step", "Machine.check", "machineFromJSON", "NamedAction"],
+      "status": "adapted",
+      "tests": ["xstate/conformance_tests.blood", "xstate/parity_tests.blood"],
+      "notes": "JSON AST expressions instead of JavaScript; root named actions expand; live xstate@6.0.0-beta.15 differential run passed 176/176 conformance cases; remaining gaps are listed in xstate/README.md."
+    },
+    {
+      "id": "xstate.actors",
+      "upstream": "xstate",
+      "local_package": "xstate",
+      "local_symbols": ["ActorSystem.spawn", "ActorSystem.send", "ActorSystem.advance", "ActorSystem.run"],
+      "status": "adapted",
+      "tests": ["xstate/actor_tests.blood"],
+      "notes": "Deterministic host-driven actors and virtual timers; no async actors or observables."
+    },
+    {
+      "id": "streams.actor-http-endpoints",
+      "upstream": "golem",
+      "local_package": "durable.stream",
+      "local_symbols": [],
+      "status": "not_hosted",
+      "tests": [],
+      "notes": "Actor-scoped stream HTTP endpoints are not hosted; use DurableReader/DurableWriter over the stream engine or wire your own routes."
+    },
+    {
+      "id": "hosted.actor-http-api",
+      "upstream": "golem",
+      "local_package": "durable.actors",
+      "local_symbols": [],
+      "status": "not_hosted",
+      "tests": [],
+      "notes": "The library has no hosted gateway; bind request handling to your HTTP server and call the actor runtime."
+    },
+    {
+      "id": "hosted.agent-runtime",
+      "upstream": "golem",
+      "local_package": "durable.workflow",
+      "local_symbols": [],
+      "status": "not_hosted",
+      "tests": [],
+      "notes": "No host process, agent code generator or deployment control plane is included."
+    }
+  ]
+}

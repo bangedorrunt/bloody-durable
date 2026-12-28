@@ -53,6 +53,16 @@ test "regression: header_true ignores non-true and 304 carries cursor" {
     assert resp.header("Stream-Next-Offset") == .Some(format_offset(5u64))
 }
 
+test "regression: fork header accepts root-relative path and rejects invalid sources" {
+    let req: http.Request = reg_request("PUT /fork HTTP/1.1\r\nHost: x\r\nStream-Forked-From: /live/source\r\nContent-Length: 0\r\n\r\n")?
+    assert parse_create_options(req)?.fork_from == .Some("live/source")
+    let req_rel: http.Request = reg_request("PUT /fork HTTP/1.1\r\nHost: x\r\nStream-Forked-From: live/source\r\nContent-Length: 0\r\n\r\n")?
+    assert parse_create_options(req_rel)?.fork_from == .Some("live/source")
+    let req_query: http.Request = reg_request("PUT /fork HTTP/1.1\r\nHost: x\r\nStream-Forked-From: /live/source?x=1\r\nContent-Length: 0\r\n\r\n")?
+    let bad: Result<CreateOptions, StreamError> = parse_create_options(req_query)
+    assert bad is .Err(err) && err.code == "invalid_fork_source" && err.status == 400u16
+}
+
 test "regression: timeout seconds saturate and claim rejects empty worker" {
     let req: http.Request = reg_request("GET /x?offset=now&live=long-poll&timeout=18446744073709551615 HTTP/1.1\r\nHost: x\r\n\r\n")?
     let opts: ReadOptions = parse_read_options(req)?
@@ -221,7 +231,7 @@ test "regression: webhook url validation rejects unsafe hosts" {
 }
 
 test "regression: http ack callback and release require bearer token" {
-    provide { DurableStreamsExchange("", TEST_SEED, "http://local"), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+    provide { DurableStreamsShared.New("", TEST_SEED, "http://local"), DurableStreamsExchange, http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } {
         let meta: http.RequestMeta = exchange_meta()
         let put_stream: http.Response = reg_exchange(meta, "PUT /events/a HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n")?
         assert put_stream.status == 201u16

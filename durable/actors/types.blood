@@ -1,0 +1,473 @@
+//! Durable actor types: service definitions, actor records, queued calls,
+//! promises, snapshots, call options and result views.
+
+namespace durable.actors
+
+pub const PROTOCOL_VERSION: str = "1"
+pub const SUSPEND_CODE: str = "__actor_suspend"
+pub const BAD_VALUE_CODE: str = "bad_value"
+pub const READ_ONLY_SIDE_EFFECT: str = "read_only_side_effect"
+pub const ACTOR_BLOCKED: str = "blocked"
+pub const MAX_OPLOG_ENTRIES: u64 = 1000000u64
+
+@derive(std.Eq, std.Show)
+pub struct ActorError {
+    pub code: str
+    pub message: str
+}
+
+pub fn ActorError.new(code: str, message: str) -> ActorError {
+    ActorError { code: code.clone(), message: message.clone() }
+}
+
+pub fn ActorError.not_found(message: str) -> ActorError {
+    ActorError { code: "not_found", message: message.clone() }
+}
+
+pub fn ActorError.denied(message: str) -> ActorError {
+    ActorError { code: "denied", message: message.clone() }
+}
+
+pub fn ActorError.refused(message: str) -> ActorError {
+    ActorError { code: "refused", message: message.clone() }
+}
+
+pub fn ActorError.conflict(message: str) -> ActorError {
+    ActorError { code: "conflict", message: message.clone() }
+}
+
+pub fn ActorError.bad_value(message: str) -> ActorError {
+    ActorError { code: BAD_VALUE_CODE.clone(), message: message.clone() }
+}
+
+pub fn ActorError.suspend() -> ActorError {
+    ActorError { code: SUSPEND_CODE.clone(), message: "actor invocation suspended" }
+}
+
+pub fn ActorError.cancelled() -> ActorError {
+    ActorError { code: "cancelled", message: "invocation cancelled" }
+}
+
+pub fn ActorError.internal(message: str) -> ActorError {
+    ActorError { code: "internal", message: message.clone() }
+}
+
+/// One durable actor type. `mount` and `webhook` shape HTTP paths; `snapshot_every`
+/// counts calls and `snapshot_every_ms` bounds snapshot age.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActorDef {
+    pub actor_type: str
+    pub version: str = "1"
+    pub initial_state: str = "{}"
+    pub ephemeral: bool = false
+    pub snapshot_every: u64 = 0
+    pub snapshot_every_ms: u64 = 0
+    pub custom_snapshot: bool = false
+    pub max_attempts: u64 = 3
+    pub mount: str = ""
+    pub webhook: str = ""
+}
+
+pub fn ActorDef.new(actor_type: str, initial_state: str) -> ActorDef {
+    ActorDef { actor_type: actor_type.clone(), initial_state: initial_state.clone(), ..ActorDef.default() }
+}
+
+pub fn ActorDef.default() -> ActorDef {
+    ActorDef {
+        actor_type: "",
+        version: "1",
+        initial_state: "{}",
+        ephemeral: false,
+        snapshot_every: 0u64,
+        snapshot_every_ms: 0u64,
+        custom_snapshot: false,
+        max_attempts: 3u64,
+        mount: "",
+        webhook: "",
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CallOptions {
+    pub idempotency_key: Option<str> = .None
+    pub trigger: bool = false
+    pub read_only: bool = false
+    pub read_only_ttl_ms: Option<u64> = .None
+    pub schedule_at_ms: Option<u64> = .None
+    pub phantom_id: Option<str> = .None
+    pub skip_cache: bool = false
+}
+
+pub fn CallOptions.default() -> CallOptions {
+    CallOptions {
+        idempotency_key: .None,
+        trigger: false,
+        read_only: false,
+        read_only_ttl_ms: .None,
+        schedule_at_ms: .None,
+        phantom_id: .None,
+        skip_cache: false,
+    }
+}
+
+pub fn CallOptions.with_key(key: str) -> CallOptions {
+    CallOptions { idempotency_key: .Some(key.clone()), ..CallOptions.default() }
+}
+
+pub fn CallOptions.read_only(ttl_ms: Option<u64>) -> CallOptions {
+    CallOptions { read_only: true, read_only_ttl_ms: ttl_ms, ..CallOptions.default() }
+}
+
+pub fn CallOptions.trigger() -> CallOptions {
+    CallOptions { trigger: true, ..CallOptions.default() }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CallInfo {
+    pub actor_type: str
+    pub actor_id: str
+    pub method: str
+    pub key: str
+    pub invoked_at_ms: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActorCallResult {
+    pub key: str
+    pub actor_type: str
+    pub actor_id: str
+    pub method: str
+    pub status: str
+    pub ok: bool
+    pub output: str
+    pub error_code: str
+    pub error_message: str
+    pub until_ms: Option<u64>
+    pub attempts: u64
+    pub cached: bool
+    pub queued: bool
+}
+
+pub fn ActorCallResult.empty(key: str, actor_type: str, actor_id: str, method: str) -> ActorCallResult {
+    ActorCallResult {
+        key: key.clone(),
+        actor_type: actor_type.clone(),
+        actor_id: actor_id.clone(),
+        method: method.clone(),
+        status: "queued",
+        ok: false,
+        output: "",
+        error_code: "",
+        error_message: "",
+        until_ms: .None,
+        attempts: 0u64,
+        cached: false,
+        queued: true,
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct OplogEntry {
+    pub seq: u64,
+    pub call_key: str,
+    pub kind: str,
+    pub name: str,
+    pub effect: str,
+    pub input_hash: str,
+    pub status: str,
+    pub output: str,
+    pub error_code: str,
+    pub error_message: str,
+    pub attempt: u64,
+    pub committed: bool,
+    pub at_ms: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PromiseRecord {
+    pub id: str
+    pub name: str,
+    pub call_key: str,
+    pub url: str,
+    pub completed: bool,
+    pub value: str,
+    pub created_at_ms: u64,
+    pub completed_at_ms: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct WebhookHandle {
+    pub id: str
+    pub name: str
+    pub url: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct QueuedCall {
+    pub key: str
+    pub actor_type: str
+    pub actor_id: str,
+    pub method: str,
+    pub input: str,
+    pub read_only: bool,
+    pub read_only_ttl_ms: Option<u64>,
+    pub trigger: bool,
+    pub enqueued_at_ms: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActiveCall {
+    pub call_key: str,
+    pub method: str,
+    pub input: str,
+    pub input_hash: str,
+    pub read_only: bool,
+    pub read_only_ttl_ms: Option<u64>,
+    pub base_state: str,
+    pub entries: Vec<OplogEntry>,
+    pub attempts: u64,
+    pub waiting_until_ms: Option<u64>,
+    pub waiting_promise: Option<str>,
+    pub wait_kind: str,
+    pub started_at_ms: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CompletedCall {
+    pub key: str,
+    @std.Json(default: true) pub method: str,
+    @std.Json(default: true) pub input: str,
+    @std.Json(default: true) pub input_hash: str,
+    pub ok: bool,
+    pub output: str,
+    pub error_code: str,
+    pub error_message: str,
+    pub completed_at_ms: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CacheEntry {
+    pub method: str,
+    pub input_hash: str,
+    pub output: str,
+    pub cached_at_ms: u64,
+    pub expires_at_ms: Option<u64>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActorRecord {
+    pub actor_type: str,
+    pub actor_id: str,
+    pub revision: str,
+    pub state: str,
+    pub calls: u64,
+    pub status: str,
+    pub blocked: bool,
+    pub last_error: str,
+    pub failed_state: Option<str>,
+    pub active: Option<ActiveCall>,
+    pub queue: Vec<QueuedCall>,
+    pub completed: Vec<CompletedCall>,
+    pub cache: Vec<CacheEntry>,
+    pub promises: Vec<PromiseRecord>,
+    pub oplog: Vec<OplogEntry>,
+    pub next_seq: u64,
+    pub snapshot_state: Option<str>,
+    pub snapshot_call: u64,
+    pub snapshot_at_ms: Option<u64>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub fork_parent: Option<str>,
+    pub fork_mode: str,
+    pub phantom_id: Option<str>,
+}
+
+pub fn ActorRecord.new(def: ActorDef, actor_id: str, now_ms: u64) -> ActorRecord {
+    ActorRecord {
+        actor_type: def.actor_type.clone(),
+        actor_id: actor_id.clone(),
+        revision: def.version.clone(),
+        state: def.initial_state.clone(),
+        calls: 0u64,
+        status: "idle",
+        blocked: false,
+        last_error: "",
+        failed_state: .None,
+        active: .None,
+        queue: [],
+        completed: [],
+        cache: [],
+        promises: [],
+        oplog: [],
+        next_seq: 0u64,
+        snapshot_state: .None,
+        snapshot_call: 0u64,
+        snapshot_at_ms: .None,
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        fork_parent: .None,
+        fork_mode: "",
+        phantom_id: .None,
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActorView {
+    pub actor_type: str,
+    pub actor_id: str,
+    pub revision: str,
+    pub state: str,
+    pub calls: u64,
+    pub status: str,
+    pub blocked: bool,
+    pub queue_len: u64,
+    pub active_key: Option<str>,
+    pub active_until_ms: Option<u64>,
+    pub snapshot_call: u64,
+    pub snapshot_at_ms: Option<u64>,
+    pub fork_parent: Option<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActorHistory {
+    pub actor_type: str,
+    pub actor_id: str,
+    pub revision: str,
+    pub calls: u64,
+    pub oplog: Vec<OplogEntry>,
+    pub completed: Vec<CompletedCall>,
+    pub snapshots: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ScheduledCall {
+    pub key: str,
+    pub actor_type: str,
+    pub actor_id: str,
+    pub method: str,
+    pub input: str,
+    pub at_ms: u64,
+    pub interval_ms: Option<u64>,
+    pub fired: bool,
+    pub cancelled: bool,
+    pub created_at_ms: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ScheduledResult {
+    pub key: str,
+    pub actor_type: str,
+    pub actor_id: str,
+    pub fired: bool,
+    pub cancelled: bool,
+    pub result: Option<ActorCallResult>,
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum ForkOutcome {
+    Original,
+    Copy,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActorFork {
+    pub outcome: ForkOutcome,
+    pub actor_type: str,
+    pub actor_id: str,
+    pub phantom_id: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RetryTraceEntry {
+    pub name: str,
+    pub attempt: u64,
+    pub delay_ms: u64,
+    pub outcome: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct AttemptResult {
+    pub ok: bool,
+    pub output: str,
+    pub error: str,
+}
+
+pub fn AttemptResult.ok(output: str) -> AttemptResult {
+    AttemptResult { ok: true, output: output.clone(), error: "" }
+}
+
+pub fn AttemptResult.fail(error: str) -> AttemptResult {
+    AttemptResult { ok: false, output: "", error: error.clone() }
+}
+
+@derive(std.Eq, std.Show)
+pub enum RetryOutcome {
+    Succeeded { value: str, attempts: u64 },
+    GaveUp { error: str, attempts: u64 },
+    BadPolicy { reason: str, attempts: u64 },
+}
+
+@derive(std.Eq, std.Show)
+pub struct ActorCtx {
+    pub actor_type: str,
+    pub actor_id: str,
+    pub call_key: str,
+    pub method: str,
+    pub input: str,
+    pub revision: str,
+    pub now_ms: u64,
+    pub attempt: u64,
+    pub read_only: bool,
+    pub state: str,
+    pub idem_key: str,
+    pub replay: Vec<OplogEntry>,
+    pub position: u64,
+    pub pending: Vec<OplogEntry>,
+    pub promises: Vec<PromiseRecord>,
+    pub pending_promises: Vec<PromiseRecord>,
+    pub base_url: str,
+    pub suspended: bool,
+    pub wait_kind: str,
+    pub wait_until_ms: Option<u64>,
+    pub wait_promise_id: Option<str>,
+    pub retry_trace: Vec<RetryTraceEntry>,
+    pub side_effects: u64,
+    pub deferred_writes: Vec<str>,
+}
+
+pub fn actor_key(actor_type: str, actor_id: str) -> str {
+    "${actor_type}|${actor_id}"
+}
+
+pub fn input_hash(input: str) -> str {
+    let hash: [u8; 32] = std.hash.blake3(std.bytes.of_str(input.clone()).view_of())
+    std.enc.hex_str(hash)
+}
+
+pub fn opaque_id(prefix: str, parts: Vec<str>) -> str {
+    let joined: str = ""
+    for i in 0..parts.len() {
+        if i > 0u64 {
+            joined.push("\u{1f}")
+        }
+        joined.push(parts[i].clone())
+    }
+    let hash: [u8; 32] = std.hash.blake3(std.bytes.of_str(joined).view_of())
+    let hex: str = std.enc.hex_str(hash)
+    "${prefix}_${hex[0..24]}"
+}
+
+pub fn webhook_url(base_url: str, actor_type: str, promise_id: str, webhook_suffix: str) -> str {
+    let base: str = base_url.clone()
+    while std.text.ends_with(base.clone(), "/") {
+        base = base[..base.len() - 1u64].clone()
+    }
+    let suffix: str = if webhook_suffix.len() > 0u64 { webhook_suffix.clone() } else { kebab_case(actor_type) }
+    let clean: str = if std.text.starts_with(suffix.clone(), "/") { suffix[1..suffix.len()].clone() } else { suffix.clone() }
+    "${base}/webhooks/${clean}/${promise_id}"
+}
+
+pub fn kebab_case(name: str) -> str {
+    let lower: str = std.text.ascii_lower_str(name)
+    std.text.replace(lower, "_", "-")
+}

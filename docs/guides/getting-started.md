@@ -18,9 +18,9 @@ blood lint
 blood run examples
 ```
 
-`blood run examples` runs the stream, execution, workflow, and xstate demos,
-plus a loopback HTTP client/server round trip. The repository currently has
-436 tests across the four packages.
+`blood run examples` runs the stream, execution, workflow, actor, and xstate
+demos, plus a loopback HTTP client/server round trip. The repository currently
+has 475 tests across the six packages.
 
 To run the Durable Streams HTTP server:
 
@@ -38,15 +38,31 @@ curl -N 'http://127.0.0.1:8080/demo?offset=now&live=sse'
 | An append-only log, event feed, replayable journal, SSE endpoint, or webhook fan-out | `durable.stream` | [Durable streams guide](durable-streams.md) |
 | A background job that must survive retries, crashes, leases, parks, or cron ticks | `durable.execution` | [Durable execution guide](durable-execution.md) |
 | A multi-step business process with named steps, sleeps, signals, sagas, and history | `durable.workflow` | [Durable workflows guide](durable-workflows.md) |
-| Finite modes, guards, parallel states, timers, or deterministic actors | `xstate` | [XState guide](xstate.md) |
+| Addressable durable actors with Rivet call verbs, snapshots, promises, and retries | `durable.actors` | [Durable actors guide](durable-actors.md) |
+| Finite modes, guards, parallel states, timers, or deterministic statechart actors | `xstate` | [XState guide](xstate.md) |
+| Upstream tracking across Golem, Rivet Actors, Durable Streams, and XState | `parity` | [Parity contract](../../parity/README.md) |
 
 The packages compose naturally:
 
 - `durable.stream` is the storage and transport layer.
 - `durable.execution` adds run state, leases, retries, journals, and recovery.
 - `durable.workflow` is a workflow-shaped API over `durable.execution`.
+- `durable.actors` is the Golem-shaped actor layer; pair it with
+  `durable.stream` for reader/writer I/O.
 - `xstate` models statechart-shaped flows and can be driven by any of the
   above; it does not depend on the durable packages.
+- `parity` records the sync contract and has no runtime dependency on the
+  other packages.
+
+## Coming from another platform
+
+| If you use... | Start with |
+| --- | --- |
+| Rivet Actors docs and guides | [Rivet mapping](rivet-mapping.md) |
+| Blood for Golem / Golem 1.6 actors | [Golem mapping](golem-mapping.md) |
+| Durable Streams docs or protocol | [Durable streams guide](durable-streams.md) |
+| XState statecharts and actors | [XState guide](xstate.md) |
+| Parity status, surface list, and gaps | [Upstream docs parity](upstream-parity.md) |
 
 ## Minimal tour
 
@@ -158,8 +174,13 @@ Workspace members can depend on the packages directly:
 Dep { name: "durable.stream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "durable.execution", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "durable.workflow", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "durable.actors", caps: [.Fs] }
 Dep { name: "xstate" }
+Dep { name: "parity" }
 ```
+
+`durable.actors` needs only `.Fs`. `parity` has no runtime dependencies and
+is for tracking only.
 
 For a Git dependency, pin a tag, branch, or revision and point at the package
 directory:
@@ -198,5 +219,8 @@ complete `Package` example with grants. After editing `package.blood`, run
 - Read the package guide for the layer you are using.
 - Copy a pattern from [Recipes](recipes.md).
 - If you are coming from Rivet, read [Rivet mapping](rivet-mapping.md).
+- If you are coming from Golem, read [Golem mapping](golem-mapping.md).
+- For all four upstream guides and gaps, read
+  [Upstream docs parity](upstream-parity.md).
 - Before sending a change, run the checks in
   [Testing and verification](testing-and-verification.md).

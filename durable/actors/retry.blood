@@ -1,0 +1,507 @@
+//! Golem-shaped retry policies: schedules, caps, windows, clamps, jitter,
+//! conditions, rule matching and composition. All decisions are pure and take
+//! `now_ms` or a deterministic seed.
+
+namespace durable.actors
+
+@derive(std.Eq, std.Show)
+pub enum WhenValue {
+    Text { value: str },
+    Integer { value: i64 },
+    Boolean { value: bool },
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum WhenOp {
+    Eq,
+    Ne,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    OneOf,
+    Known,
+    Glob,
+    StartsWith,
+    Contains,
+    And,
+    Or,
+    Not,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RetryWhen {
+    pub op: WhenOp,
+    pub property: str,
+    pub text: str,
+    pub int_value: i64,
+    pub bool_value: bool,
+    pub values: Vec<WhenValue>,
+    pub children: Vec<RetryWhen>,
+}
+
+pub fn RetryWhen.is(property: str, value: WhenValue) -> RetryWhen {
+    RetryWhen { op: .Eq, property: property.clone(), text: "", int_value: 0i64, bool_value: false, values: [value.clone()], children: [] }
+}
+
+pub fn RetryWhen.is_not(property: str, value: WhenValue) -> RetryWhen {
+    RetryWhen { op: .Ne, property: property.clone(), text: "", int_value: 0i64, bool_value: false, values: [value.clone()], children: [] }
+}
+
+pub fn RetryWhen.above(property: str, value: i64) -> RetryWhen {
+    RetryWhen { op: .Gt, property: property.clone(), text: "", int_value: value, bool_value: false, values: [], children: [] }
+}
+
+pub fn RetryWhen.at_least(property: str, value: i64) -> RetryWhen {
+    RetryWhen { op: .Ge, property: property.clone(), text: "", int_value: value, bool_value: false, values: [], children: [] }
+}
+
+pub fn RetryWhen.below(property: str, value: i64) -> RetryWhen {
+    RetryWhen { op: .Lt, property: property.clone(), text: "", int_value: value, bool_value: false, values: [], children: [] }
+}
+
+pub fn RetryWhen.at_most(property: str, value: i64) -> RetryWhen {
+    RetryWhen { op: .Le, property: property.clone(), text: "", int_value: value, bool_value: false, values: [], children: [] }
+}
+
+pub fn RetryWhen.one_of(property: str, values: Vec<WhenValue>) -> RetryWhen {
+    RetryWhen { op: .OneOf, property: property.clone(), text: "", int_value: 0i64, bool_value: false, values: values.clone(), children: [] }
+}
+
+pub fn RetryWhen.known(property: str) -> RetryWhen {
+    RetryWhen { op: .Known, property: property.clone(), text: "", int_value: 0i64, bool_value: false, values: [], children: [] }
+}
+
+pub fn RetryWhen.matches(property: str, pattern: str) -> RetryWhen {
+    RetryWhen { op: .Glob, property: property.clone(), text: pattern.clone(), int_value: 0i64, bool_value: false, values: [], children: [] }
+}
+
+pub fn RetryWhen.starts_with(property: str, prefix: str) -> RetryWhen {
+    RetryWhen { op: .StartsWith, property: property.clone(), text: prefix.clone(), int_value: 0i64, bool_value: false, values: [], children: [] }
+}
+
+pub fn RetryWhen.contains(property: str, part: str) -> RetryWhen {
+    RetryWhen { op: .Contains, property: property.clone(), text: part.clone(), int_value: 0i64, bool_value: false, values: [], children: [] }
+}
+
+pub fn RetryWhen.and(left: RetryWhen, right: RetryWhen) -> RetryWhen {
+    RetryWhen { op: .And, property: "", text: "", int_value: 0i64, bool_value: false, values: [], children: [left.clone(), right.clone()] }
+}
+
+pub fn RetryWhen.or(left: RetryWhen, right: RetryWhen) -> RetryWhen {
+    RetryWhen { op: .Or, property: "", text: "", int_value: 0i64, bool_value: false, values: [], children: [left.clone(), right.clone()] }
+}
+
+pub fn RetryWhen.not(inner: RetryWhen) -> RetryWhen {
+    RetryWhen { op: .Not, property: "", text: "", int_value: 0i64, bool_value: false, values: [], children: [inner.clone()] }
+}
+
+
+fn when_value_eq(actual: WhenValue, expected: WhenValue) -> bool {
+    match (actual, expected) {
+        (.Text { value: a }, .Text { value: b }) => a == b,
+        (.Integer { value: a }, .Integer { value: b }) => a == b,
+        (.Boolean { value: a }, .Boolean { value: b }) => a == b,
+        _ => false,
+    }
+}
+
+fn when_value_int(v: WhenValue) -> Option<i64> {
+    match v {
+        .Integer { value } => .Some(value),
+        .Text { value } => try { Option.Some<i64>(std.num.parse_i64(value)?) } catch {
+            std.Malformed { .. } => Option.None<i64>,
+            std.Overflow { .. } => Option.None<i64>,
+        },
+        .Boolean { .. } => .None,
+    }
+}
+
+fn when_value_text(v: WhenValue) -> str {
+    match v {
+        .Text { value } => value.clone(),
+        .Integer { value } => "${value}",
+        .Boolean { value } => if value { "true" } else { "false" },
+    }
+}
+
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p: u64 = 0u64
+    let t: u64 = 0u64
+    let star: i64 = -1i64
+    let mark: u64 = 0u64
+    while t < text.len() {
+        if p < pattern.len() && (pattern.byte(p) == '?' || pattern.byte(p) == text.byte(t)) {
+            p = p + 1u64
+            t = t + 1u64
+        } else if p < pattern.len() && pattern.byte(p) == '*' {
+            star = p.to_i64()
+            mark = t
+            p = p + 1u64
+        } else if star >= 0i64 {
+            p = star.to_u64() + 1u64
+            mark = mark + 1u64
+            t = mark
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' {
+        p = p + 1u64
+    }
+    p == pattern.len()
+}
+
+pub fn when_matches(w: RetryWhen, about: Vec<(str, WhenValue)>) -> bool {
+    if w.op is .And {
+        for i in 0..w.children.len() {
+            if !when_matches(w.children[i].clone(), about.clone()) { return false }
+        }
+        return true
+    }
+    if w.op is .Or {
+        for i in 0..w.children.len() {
+            if when_matches(w.children[i].clone(), about.clone()) { return true }
+        }
+        return false
+    }
+    if w.op is .Not {
+        if w.children.len() == 0u64 { return true }
+        return !when_matches(w.children[0].clone(), about)
+    }
+    let found: Option<WhenValue> = .None
+    for i in 0..about.len() {
+        if about[i].0 == w.property {
+            found = .Some(about[i].1.clone())
+            break
+        }
+    }
+    if w.op is .Known { return found is .Some(_) }
+    let actual: WhenValue = match found {
+        .Some(v) => v.clone(),
+        .None => return false,
+    }
+    match w.op {
+        .Eq => if w.values.len() > 0u64 { when_value_eq(actual, w.values[0]) } else { false },
+        .Ne => if w.values.len() > 0u64 { !when_value_eq(actual, w.values[0]) } else { false },
+        .OneOf => {
+            for i in 0..w.values.len() {
+                if when_value_eq(actual, w.values[i]) { return true }
+            }
+            false
+        },
+        .Gt => match (when_value_int(actual), w.int_value) { (.Some(a), b) => a > b, (.None, _) => false },
+        .Ge => match (when_value_int(actual), w.int_value) { (.Some(a), b) => a >= b, (.None, _) => false },
+        .Lt => match (when_value_int(actual), w.int_value) { (.Some(a), b) => a < b, (.None, _) => false },
+        .Le => match (when_value_int(actual), w.int_value) { (.Some(a), b) => a <= b, (.None, _) => false },
+        .Glob => glob_match(w.text.clone(), when_value_text(actual)),
+        .StartsWith => std.text.starts_with(when_value_text(actual), w.text.clone()),
+        .Contains => std.text.contains(when_value_text(actual), w.text.clone()),
+        .Known | .And | .Or | .Not => false,
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum RetrySchedule {
+    Never,
+    Immediate,
+    Every { delay_ms: u64 },
+    Exponential { base_ms: u64, factor_milli: u64 },
+    Fibonacci { first_ms: u64, second_ms: u64 },
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum RetryCombine {
+    Single,
+    Then,
+    Either,
+    Both,
+}
+
+@derive(std.Eq, std.Show)
+pub struct RetryPolicy {
+    pub schedule: RetrySchedule,
+    pub combine: RetryCombine,
+    pub children: Vec<RetryPolicy>,
+    pub max_retries: Option<u64>,
+    pub within_ms: Option<u64>,
+    pub clamp_min_ms: Option<u64>,
+    pub clamp_max_ms: Option<u64>,
+    pub add_delay_ms: u64,
+    pub jitter_permille: u64,
+    pub only: Option<RetryWhen>,
+}
+
+pub fn RetryPolicy.from_schedule(s: RetrySchedule) -> RetryPolicy {
+    RetryPolicy {
+        schedule: s,
+        combine: .Single,
+        children: [],
+        max_retries: .None,
+        within_ms: .None,
+        clamp_min_ms: .None,
+        clamp_max_ms: .None,
+        add_delay_ms: 0u64,
+        jitter_permille: 0u64,
+        only: .None,
+    }
+}
+
+pub fn Retry.never() -> RetryPolicy { RetryPolicy.from_schedule(.Never) }
+pub fn Retry.immediate() -> RetryPolicy { RetryPolicy.from_schedule(.Immediate) }
+pub fn Retry.every(ms: u64) -> RetryPolicy { RetryPolicy.from_schedule(.Every { delay_ms: ms }) }
+pub fn Retry.exponential(base_ms: u64, factor_milli: u64) -> RetryPolicy {
+    RetryPolicy.from_schedule(.Exponential { base_ms, factor_milli })
+}
+pub fn Retry.fibonacci(first_ms: u64, second_ms: u64) -> RetryPolicy {
+    RetryPolicy.from_schedule(.Fibonacci { first_ms, second_ms })
+}
+
+pub fn RetryPolicy.max(p: RetryPolicy, n: u64) -> RetryPolicy {
+    RetryPolicy { max_retries: .Some(n), ..p.clone() }
+}
+
+pub fn RetryPolicy.within(p: RetryPolicy, ms: u64) -> RetryPolicy {
+    RetryPolicy { within_ms: .Some(ms), ..p.clone() }
+}
+
+pub fn RetryPolicy.clamp(p: RetryPolicy, low: u64, high: u64) -> RetryPolicy {
+    RetryPolicy { clamp_min_ms: .Some(low), clamp_max_ms: .Some(high), ..p.clone() }
+}
+
+pub fn RetryPolicy.add_delay(p: RetryPolicy, ms: u64) -> RetryPolicy {
+    RetryPolicy { add_delay_ms: ms, ..p.clone() }
+}
+
+pub fn RetryPolicy.jitter(p: RetryPolicy, fraction_permille: u64) -> RetryPolicy {
+    let bounded: u64 = if fraction_permille > 1000u64 { 1000u64 } else { fraction_permille }
+    RetryPolicy { jitter_permille: bounded, ..p.clone() }
+}
+
+pub fn RetryPolicy.only(p: RetryPolicy, cond: RetryWhen) -> RetryPolicy {
+    RetryPolicy { only: .Some(cond.clone()), ..p.clone() }
+}
+
+pub fn RetryPolicy.then(first: RetryPolicy, second: RetryPolicy) -> RetryPolicy {
+    RetryPolicy { combine: .Then, children: [first.clone(), second.clone()], ..RetryPolicy.from_schedule(.Never) }
+}
+
+pub fn RetryPolicy.either(first: RetryPolicy, second: RetryPolicy) -> RetryPolicy {
+    RetryPolicy { combine: .Either, children: [first.clone(), second.clone()], ..RetryPolicy.from_schedule(.Never) }
+}
+
+pub fn RetryPolicy.both(first: RetryPolicy, second: RetryPolicy) -> RetryPolicy {
+    RetryPolicy { combine: .Both, children: [first.clone(), second.clone()], ..RetryPolicy.from_schedule(.Never) }
+}
+
+fn u64_saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+fn saturating_mul(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a.mul_hi(b) != 0u64 { return std.u64.MAX }
+    a.wrapping_mul(b)
+}
+
+fn schedule_delay(s: RetrySchedule, attempt: u64) -> Option<u64> {
+    let n: u64 = if attempt < 1u64 { 1u64 } else { attempt }
+    match s {
+        .Never => .None,
+        .Immediate => .Some(0u64),
+        .Every { delay_ms } => .Some(delay_ms),
+        .Exponential { base_ms, factor_milli } => {
+            let delay: u64 = base_ms
+            if factor_milli <= 1000u64 {
+                return .Some(base_ms)
+            }
+            let steps: u64 = n - 1u64
+            let left: u64 = steps
+            while left > 0u64 {
+                let next: u64 = saturating_mul(delay, factor_milli) / 1000u64
+                if next <= delay {
+                    delay = u64_saturating_add(delay, 1u64)
+                } else {
+                    delay = next
+                }
+                left = left - 1u64
+            }
+            .Some(delay)
+        },
+        .Fibonacci { first_ms, second_ms } => {
+            if n == 1u64 { return .Some(first_ms) }
+            if n == 2u64 { return .Some(second_ms) }
+            let a: u64 = first_ms
+            let b: u64 = second_ms
+            let idx: u64 = 2u64
+            while idx < n {
+                let c: u64 = u64_saturating_add(a, b)
+                a = b
+                b = c
+                idx = idx + 1u64
+            }
+            .Some(b)
+        },
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub enum RetryDecision {
+    Retry { delay_ms: u64, attempt: u64, next_attempt: u64 },
+    GiveUp { reason: str, attempts: u64 },
+    BadPolicy { reason: str },
+}
+
+fn apply_modifiers(p: RetryPolicy, delay: u64, attempt: u64, elapsed_ms: u64, about: Vec<(str, WhenValue)>, seed: u64) -> RetryDecision {
+    match p.only {
+        .Some(cond) => {
+            if !when_matches(cond.clone(), about) {
+                return .GiveUp { reason: "condition_false", attempts: attempt }
+            }
+        },
+        .None => {},
+    }
+    match p.max_retries {
+        .Some(limit) => {
+            if attempt > limit {
+                return .GiveUp { reason: "max_retries", attempts: attempt }
+            }
+        },
+        .None => {},
+    }
+    match p.within_ms {
+        .Some(window_ms) => {
+            if elapsed_ms >= window_ms {
+                return .GiveUp { reason: "within_elapsed", attempts: attempt }
+            }
+        },
+        .None => {},
+    }
+    let d: u64 = delay
+    d = u64_saturating_add(d, p.add_delay_ms)
+    match p.clamp_min_ms {
+        .Some(lo) => if d < lo { d = lo },
+        .None => {},
+    }
+    match p.clamp_max_ms {
+        .Some(hi) => if d > hi { d = hi },
+        .None => {},
+    }
+    if p.jitter_permille > 0u64 && d > 0u64 {
+        let span: u64 = saturating_mul(d, p.jitter_permille) / 1000u64
+        if span > 0u64 {
+            let add: u64 = (seed + attempt * 131u64) % (span + 1u64)
+            d = u64_saturating_add(d, add)
+        }
+    }
+    .Retry { delay_ms: d, attempt, next_attempt: u64_saturating_add(attempt, 1u64) }
+}
+
+/// Decide whether `attempt` (1-based attempt that just failed) retries.
+pub fn retry_delay(p: RetryPolicy, attempt: u64, elapsed_ms: u64, about: Vec<(str, WhenValue)>, seed: u64) -> RetryDecision {
+    if p.combine is .Then {
+        if p.children.len() < 2u64 { return .BadPolicy { reason: "then needs two policies" } }
+        match retry_delay(p.children[0].clone(), attempt, elapsed_ms, about.clone(), seed) {
+            .Retry { delay_ms, attempt: a, next_attempt } => .Retry { delay_ms, attempt: a, next_attempt },
+            .BadPolicy { reason } => .BadPolicy { reason },
+            .GiveUp { .. } => retry_delay(p.children[1].clone(), attempt, elapsed_ms, about, seed),
+        }
+    } else if p.combine is .Either {
+        if p.children.len() < 2u64 { return .BadPolicy { reason: "either needs two policies" } }
+        let a: RetryDecision = retry_delay(p.children[0].clone(), attempt, elapsed_ms, about.clone(), seed)
+        let b: RetryDecision = retry_delay(p.children[1].clone(), attempt, elapsed_ms, about.clone(), seed)
+        match (a, b) {
+            (.Retry { delay_ms: da, attempt: aa, .. }, .Retry { delay_ms: db, attempt: ab, .. }) => {
+                .Retry { delay_ms: std.num.min(da, db), attempt, next_attempt: std.num.min(aa, ab) }
+            },
+            (.Retry { delay_ms, attempt: a1, next_attempt }, .GiveUp { .. }) => .Retry { delay_ms, attempt: a1, next_attempt },
+            (.GiveUp { .. }, .Retry { delay_ms, attempt: b1, next_attempt }) => .Retry { delay_ms, attempt: b1, next_attempt },
+            (.BadPolicy { reason }, _) => .BadPolicy { reason },
+            (_, .BadPolicy { reason }) => .BadPolicy { reason },
+            (.GiveUp { reason: ra, attempts }, .GiveUp { reason: rb, attempts: ab }) => .GiveUp { reason: "${ra}/${rb}", attempts: std.num.max(attempts, ab) },
+        }
+    } else if p.combine is .Both {
+        if p.children.len() < 2u64 { return .BadPolicy { reason: "both needs two policies" } }
+        let a: RetryDecision = retry_delay(p.children[0].clone(), attempt, elapsed_ms, about.clone(), seed)
+        let b: RetryDecision = retry_delay(p.children[1].clone(), attempt, elapsed_ms, about.clone(), seed)
+        match (a, b) {
+            (.Retry { delay_ms: da, attempt: aa, next_attempt: na }, .Retry { delay_ms: db, attempt: ab, next_attempt: nb }) => {
+                .Retry { delay_ms: std.num.max(da, db), attempt: std.num.max(aa, ab), next_attempt: std.num.max(na, nb) }
+            },
+            (.BadPolicy { reason }, _) => .BadPolicy { reason },
+            (_, .BadPolicy { reason }) => .BadPolicy { reason },
+            (.GiveUp { reason, attempts }, _) => .GiveUp { reason, attempts },
+            (_, .GiveUp { reason, attempts }) => .GiveUp { reason, attempts },
+        }
+    } else {
+        match schedule_delay(p.schedule, attempt) {
+            .Some(d) => apply_modifiers(p, d, attempt, elapsed_ms, about, seed),
+            .None => .GiveUp { reason: "never", attempts: attempt },
+        }
+    }
+}
+
+@derive(std.Eq, std.Show)
+pub struct RetryRule {
+    pub name: str,
+    pub priority: i64,
+    pub policy: RetryPolicy,
+    pub when: Option<RetryWhen>,
+}
+
+pub fn RetryRule.new(name: str, policy: RetryPolicy, priority: i64) -> RetryRule {
+    RetryRule { name: name.clone(), priority, policy: policy.clone(), when: .None }
+}
+
+pub fn RetryRule.when(r: RetryRule, cond: RetryWhen) -> RetryRule {
+    RetryRule { when: .Some(cond.clone()), ..r.clone() }
+}
+
+/// Default rules: env rules then Golem's `default` rule (3 attempts total, so
+/// 2 retries) with priority zero.
+pub fn default_retry_rules() -> Vec<RetryRule> {
+    [RetryRule.new("default", Retry.immediate().max(2u64), 0i64)]
+}
+
+pub fn find_retry_rule(rules: Vec<RetryRule>, verb: str, uri: str, about: Vec<(str, WhenValue)>) -> Option<RetryRule> {
+    let props: Vec<(str, WhenValue)> = [("verb", .Text { value: verb.clone() }), ("uri-host", .Text { value: host_of(uri.clone()) })]
+    for i in 0..about.len() {
+        props.push(about[i].clone())
+    }
+    let best: Option<RetryRule> = .None
+    for i in 0..rules.len() {
+        let r: RetryRule = rules[i].clone()
+        let ok: bool = match r.when {
+            .Some(cond) => when_matches(cond, props.clone()),
+            .None => true,
+        }
+        if ok {
+            match best {
+                .Some(b) => {
+                    if r.priority > b.priority || (r.priority == b.priority && r.name < b.name) {
+                        best = .Some(r)
+                    }
+                },
+                .None => best = .Some(r),
+            }
+        }
+    }
+    best
+}
+
+fn host_of(uri: str) -> str {
+    let rest: str = if std.text.starts_with(uri.clone(), "https://") {
+        uri[8..].clone()
+    } else if std.text.starts_with(uri.clone(), "http://") {
+        uri[7..].clone()
+    } else {
+        uri.clone()
+    }
+    let slash: Option<u64> = try { Option.Some<u64>(std.text.find(rest.clone(), "/")?) } catch {
+        std.NotFound { .. } => Option.None<u64>,
+    }
+    match slash {
+        .Some(at) => rest[0..at].clone(),
+        .None => rest,
+    }
+}

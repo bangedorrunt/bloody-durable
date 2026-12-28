@@ -1,0 +1,1072 @@
+//! pkg/verify models for durable.actors: an exhaustive actor lifecycle model
+//! with a conformance SUT over the real ActorSystem, planted-bug mutation
+//! gates, broken SUT failures, and property tests for calls, idempotency,
+//! FIFO queues, retries, schedules and schema validation.
+
+namespace durable.actors
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum ActorSpecPhase {
+    Idle
+    Waiting
+    Blocked
+}
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub struct ActorSpecState {
+    pub phase: ActorSpecPhase
+    pub state_val: u8
+    pub active_w: u8
+    pub q0: u8
+    pub q1: u8
+    pub cache_live: bool
+    pub cache_value: u8
+    pub last_state_before: u8
+    pub last_q0_before: u8
+    pub last_q1_before: u8
+    pub last_blocked: bool
+    pub last_blocked_readonly: bool
+    pub last_reverted: bool
+    pub last_cache_hit: bool
+    pub last_write: bool
+    pub last_readonly: bool
+}
+
+@derive(std.Eq, std.Hash, std.Show, Copy)
+pub enum ActorSpecAct {
+    Call1
+    Call2
+    Suspend
+    Block
+    Revert
+    Read
+    Complete
+    Cancel
+}
+
+@derive(std.Eq, Copy)
+pub enum ActorSpecBug {
+    None
+    AllowBlockedCall
+    SkipRevertClear
+    ReadOnlyMutates
+    WriteKeepsCache
+    BlockDoesNotBlock
+    CancelClearsBoth
+}
+
+@derive(Copy)
+pub struct ActorSpec {
+    pub bug: ActorSpecBug
+}
+
+fn spec_clear_flags(s: ActorSpecState) -> ActorSpecState {
+    ActorSpecState {
+        last_state_before: s.state_val,
+        last_q0_before: s.q0,
+        last_q1_before: s.q1,
+        last_blocked: false,
+        last_blocked_readonly: false,
+        last_reverted: false,
+        last_cache_hit: false,
+        last_write: false,
+        last_readonly: false,
+        ..s
+    }
+}
+
+fn spec_queue_sum(s: ActorSpecState) -> u8 {
+    s.q0 + s.q1 + s.active_w
+}
+
+impl verify.Model<ActorSpecState, ActorSpecAct> for ActorSpec {
+    fn init(_m: Self, mut out: Vec<ActorSpecState>) {
+        out.push(ActorSpecState {
+            phase: ActorSpecPhase.Idle,
+            state_val: 0u8,
+            active_w: 0u8,
+            q0: 0u8,
+            q1: 0u8,
+            cache_live: false,
+            cache_value: 0u8,
+            last_state_before: 0u8,
+            last_q0_before: 0u8,
+            last_q1_before: 0u8,
+            last_blocked: false,
+            last_blocked_readonly: false,
+            last_reverted: false,
+            last_cache_hit: false,
+            last_write: false,
+            last_readonly: false,
+        })
+    }
+
+    fn actions(_m: Self, s: ActorSpecState, mut out: Vec<ActorSpecAct>) {
+        match s.phase {
+            .Idle => {
+                if s.state_val + 1u8 <= 12u8 {
+                    out.push(ActorSpecAct.Call1)
+                }
+                if s.state_val + 2u8 <= 12u8 {
+                    out.push(ActorSpecAct.Call2)
+                }
+                out.push(ActorSpecAct.Suspend)
+                out.push(ActorSpecAct.Block)
+                out.push(ActorSpecAct.Read)
+            },
+            .Waiting => {
+                if s.q1 == 0u8 && s.state_val + spec_queue_sum(s) + 1u8 <= 12u8 {
+                    out.push(ActorSpecAct.Call1)
+                }
+                if s.q1 == 0u8 && s.state_val + spec_queue_sum(s) + 2u8 <= 12u8 {
+                    out.push(ActorSpecAct.Call2)
+                }
+                if s.q0 != 0u8 {
+                    out.push(ActorSpecAct.Cancel)
+                }
+                out.push(ActorSpecAct.Complete)
+            },
+            .Blocked => {
+                if s.state_val <= 10u8 {
+                    out.push(ActorSpecAct.Call1)
+                    out.push(ActorSpecAct.Call2)
+                } else if s.state_val == 11u8 {
+                    out.push(ActorSpecAct.Call1)
+                }
+                out.push(ActorSpecAct.Revert)
+            },
+        }
+    }
+
+    fn step(m: Self, s: ActorSpecState, a: ActorSpecAct) -> Option<ActorSpecState> {
+        let n: ActorSpecState = spec_clear_flags(s)
+        match a {
+            ActorSpecAct.Call1 => {
+                if s.phase is .Idle {
+                    if s.state_val + 1u8 > 12u8 {
+                        return .None
+                    }
+                    n.state_val = s.state_val + 1u8
+                    n.last_write = true
+                    if m.bug is .WriteKeepsCache {
+                        n.cache_value = n.state_val
+                    } else {
+                        n.cache_live = false
+                        n.cache_value = 0u8
+                    }
+                } else if s.phase is .Waiting {
+                    if s.q1 != 0u8 || s.state_val + spec_queue_sum(s) + 1u8 > 12u8 {
+                        return .None
+                    }
+                    if s.q0 == 0u8 {
+                        n.q0 = 1u8
+                    } else {
+                        n.q1 = 1u8
+                    }
+                } else {
+                    n.last_blocked = true
+                    if m.bug is .AllowBlockedCall {
+                        n.state_val = s.state_val + 1u8
+                    }
+                }
+                .Some(n)
+            },
+            ActorSpecAct.Call2 => {
+                if s.phase is .Idle {
+                    if s.state_val + 2u8 > 12u8 {
+                        return .None
+                    }
+                    n.state_val = s.state_val + 2u8
+                    n.last_write = true
+                    if m.bug is .WriteKeepsCache {
+                        n.cache_value = n.state_val
+                    } else {
+                        n.cache_live = false
+                        n.cache_value = 0u8
+                    }
+                } else if s.phase is .Waiting {
+                    if s.q1 != 0u8 || s.state_val + spec_queue_sum(s) + 2u8 > 12u8 {
+                        return .None
+                    }
+                    if s.q0 == 0u8 {
+                        n.q0 = 2u8
+                    } else {
+                        n.q1 = 2u8
+                    }
+                } else {
+                    n.last_blocked = true
+                    if m.bug is .AllowBlockedCall {
+                        n.state_val = s.state_val + 2u8
+                    }
+                }
+                .Some(n)
+            },
+            ActorSpecAct.Suspend => {
+                if !(s.phase is .Idle) {
+                    return .None
+                }
+                n.phase = .Waiting
+                n.active_w = 0u8
+                n.q0 = 0u8
+                n.q1 = 0u8
+                n.cache_live = false
+                n.cache_value = 0u8
+                .Some(n)
+            },
+            ActorSpecAct.Block => {
+                if !(s.phase is .Idle) {
+                    return .None
+                }
+                n.last_blocked_readonly = true
+                if !(m.bug is .BlockDoesNotBlock) {
+                    n.phase = .Blocked
+                }
+                .Some(n)
+            },
+            ActorSpecAct.Revert => {
+                if !(s.phase is .Blocked) {
+                    return .None
+                }
+                n.phase = .Idle
+                n.last_reverted = true
+                if !(m.bug is .SkipRevertClear) {
+                    n.cache_live = false
+                    n.cache_value = 0u8
+                }
+                .Some(n)
+            },
+            ActorSpecAct.Read => {
+                if !(s.phase is .Idle) {
+                    return .None
+                }
+                if s.cache_live {
+                    n.last_cache_hit = true
+                } else {
+                    n.cache_live = true
+                    n.last_readonly = true
+                    if m.bug is .ReadOnlyMutates {
+                        n.state_val = s.state_val + 1u8
+                        n.cache_value = n.state_val
+                    } else {
+                        n.cache_value = s.state_val
+                    }
+                }
+                .Some(n)
+            },
+            ActorSpecAct.Complete => {
+                if !(s.phase is .Waiting) {
+                    return .None
+                }
+                let total: u8 = s.state_val + s.active_w + s.q0 + s.q1
+                if total > 12u8 {
+                    return .None
+                }
+                n.phase = .Idle
+                n.state_val = total
+                n.active_w = 0u8
+                n.q0 = 0u8
+                n.q1 = 0u8
+                n.cache_live = false
+                n.cache_value = 0u8
+                .Some(n)
+            },
+            ActorSpecAct.Cancel => {
+                if !(s.phase is .Waiting) || s.q0 == 0u8 {
+                    return .None
+                }
+                if s.q1 != 0u8 {
+                    if m.bug is .CancelClearsBoth {
+                        n.q0 = 0u8
+                    } else {
+                        n.q1 = 0u8
+                    }
+                } else {
+                    n.q0 = 0u8
+                }
+                .Some(n)
+            },
+        }
+    }
+
+    fn check(_m: Self, s: ActorSpecState, mut broken: Vec<verify.FailureId>) {
+        if s.last_blocked && s.state_val != s.last_state_before {
+            broken.push(verify.FailureId.invariant("blocked", verify.FailureKind.Custom("blocked_immutable")))
+        }
+        if s.last_blocked && (s.q0 != s.last_q0_before || s.q1 != s.last_q1_before) {
+            broken.push(verify.FailureId.invariant("blocked", verify.FailureKind.Custom("blocked_keeps_queue")))
+        }
+        if s.last_blocked_readonly && !(s.phase is ActorSpecPhase.Blocked) {
+            broken.push(verify.FailureId.invariant("blocked", verify.FailureKind.Custom("blocked_after_side_effect")))
+        }
+        if s.last_reverted && (!(s.phase is ActorSpecPhase.Idle) || s.cache_live || s.state_val != s.last_state_before) {
+            broken.push(verify.FailureId.invariant("revert", verify.FailureKind.Custom("revert_clears")))
+        }
+        if s.last_readonly && s.state_val != s.last_state_before {
+            broken.push(verify.FailureId.invariant("readonly", verify.FailureKind.Custom("readonly_immutable")))
+        }
+        if s.last_write && s.cache_live {
+            broken.push(verify.FailureId.invariant("write", verify.FailureKind.Custom("write_clears_cache")))
+        }
+        if s.cache_live && s.cache_value != s.state_val {
+            broken.push(verify.FailureId.invariant("cache", verify.FailureKind.Custom("cache_matches_state")))
+        }
+        if s.q1 != 0u8 && s.q0 == 0u8 {
+            broken.push(verify.FailureId.invariant("queue", verify.FailureKind.Custom("queue_contiguous")))
+        }
+    }
+}
+
+impl verify.Named<ActorSpecAct> for ActorSpec {
+    fn action_name(_m: Self, a: ActorSpecAct) -> str {
+        match a {
+            ActorSpecAct.Call1 => "call1",
+            ActorSpecAct.Call2 => "call2",
+            ActorSpecAct.Suspend => "suspend",
+            ActorSpecAct.Block => "block",
+            ActorSpecAct.Revert => "revert",
+            ActorSpecAct.Read => "read",
+            ActorSpecAct.Complete => "complete",
+            ActorSpecAct.Cancel => "cancel",
+        }
+    }
+}
+
+fn spec_parse_u64(s: str) -> u64 {
+    try { std.num.parse_u64(s.clone())? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+fn spec_parse_u8(s: str) -> u8 {
+    let v: u64 = spec_parse_u64(s)
+    if v > 255u64 { 255u8 } else { v.to_u8() }
+}
+
+fn spec_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    let cur: u64 = spec_parse_u64(ctx.state.clone())
+    if ctx.method == "add" {
+        let by: u64 = spec_parse_u64(ctx.input.clone())
+        ctx.set_state("${cur + by}")
+        return .Ok(ctx.state.clone())
+    }
+    if ctx.method == "fail_add" {
+        ctx.set_state("${cur + 1u64}")
+        return .Err(ActorError.refused("declined"))
+    }
+    if ctx.method == "inc" {
+        ctx.set_state("${cur + 1u64}")
+        return .Ok(ctx.state.clone())
+    }
+    if ctx.method == "wait" {
+        let hook: WebhookHandle = ctx.new_promise("gate")?
+        let value: str = ctx.await_promise(hook.id.clone())?
+        return .Ok(value)
+    }
+    if ctx.method == "block" {
+        ctx.set_state("dirty")
+        return .Ok("dirty")
+    }
+    .Ok(ctx.state.clone())
+}
+
+fn spec_retry_attempt(input: str, attempt: u64) -> Result<AttemptResult, ActorError> {
+    let threshold: u64 = spec_parse_u64(input.clone())
+    if attempt >= threshold {
+        .Ok(AttemptResult.ok("ok"))
+    } else {
+        .Ok(AttemptResult.fail("busy"))
+    }
+}
+
+fn spec_retry_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    let parts: Vec<str> = std.text.split(ctx.input.clone(), "|")
+    let threshold: u64 = if parts.len() > 0u64 { spec_parse_u64(parts[0].clone()) } else { 1u64 }
+    let max_retries: u64 = if parts.len() > 1u64 { spec_parse_u64(parts[1].clone()) } else { 0u64 }
+    let policy: RetryPolicy = Retry.exponential(10u64, 2000u64).max(max_retries)
+    let out: RetryOutcome = ctx.retry_with("send", "${threshold}", policy, spec_retry_attempt)?
+    let trace_len: u64 = ctx.retry_trace.len()
+    match out {
+        .Succeeded { attempts, .. } => .Ok("succeeded:${attempts}:${trace_len}"),
+        .GaveUp { attempts, .. } => .Ok("gave_up:${attempts}:${trace_len}"),
+        .BadPolicy { reason, attempts } => .Ok("bad:${reason}:${attempts}"),
+    }
+}
+
+@derive(std.Eq, Copy)
+pub enum ActorSpecSutBug {
+    None
+    SkipCall
+    DropQueue
+}
+
+pub struct ActorSpecSut {
+    pub sys: ActorSystem,
+    pub bug: ActorSpecSutBug,
+    pub q_keys: Vec<str>,
+    pub q_vals: Vec<u8>,
+    pub promise_id: str,
+    pub cache_live: bool,
+    pub cache_value: u8,
+    pub now_ms: u64,
+    pub last_state_before: u8,
+    pub last_q0_before: u8,
+    pub last_q1_before: u8,
+    pub last_blocked: bool,
+    pub last_blocked_readonly: bool,
+    pub last_reverted: bool,
+    pub last_cache_hit: bool,
+    pub last_write: bool,
+    pub last_readonly: bool,
+}
+
+pub fn ActorSpecSut.fresh() -> ActorSpecSut {
+    ActorSpecSut {
+        sys: ActorSystem.new_memory(),
+        bug: .None,
+        q_keys: [],
+        q_vals: [],
+        promise_id: "",
+        cache_live: false,
+        cache_value: 0u8,
+        now_ms: 0u64,
+        last_state_before: 0u8,
+        last_q0_before: 0u8,
+        last_q1_before: 0u8,
+        last_blocked: false,
+        last_blocked_readonly: false,
+        last_reverted: false,
+        last_cache_hit: false,
+        last_write: false,
+        last_readonly: false,
+    }
+}
+
+fn sut_clear_flags(mut sut: ActorSpecSut) {
+    sut.last_blocked = false
+    sut.last_blocked_readonly = false
+    sut.last_reverted = false
+    sut.last_cache_hit = false
+    sut.last_write = false
+    sut.last_readonly = false
+}
+
+fn sut_q0(sut: ActorSpecSut) -> u8 {
+    if sut.q_vals.len() > 0u64 { sut.q_vals[0] } else { 0u8 }
+}
+
+fn sut_q1(sut: ActorSpecSut) -> u8 {
+    if sut.q_vals.len() > 1u64 { sut.q_vals[1] } else { 0u8 }
+}
+
+fn sut_view(sut: ActorSpecSut) -> ActorView fails { verify.Refused } {
+    match ActorSystem.view(sut.sys.clone(), "SpecActor", "a1") {
+        .Ok(v) => v,
+        .Err(_) => fail verify.Refused {},
+    }
+}
+
+fn sut_call_add(mut sut: ActorSpecSut, n: u8, view: ActorView, now_ms: u64) -> () needs { std.sys.Fs } fails { verify.Refused } {
+    if sut.bug is .SkipCall {
+        return
+    }
+    let res: Result<ActorCallResult, ActorError> = ActorSystem.call(mut sut.sys, "SpecActor", "a1", "add", "${n}", now_ms, CallOptions.default(), spec_handler)
+    let r: ActorCallResult = match res {
+        .Ok(v) => v,
+        .Err(_) => fail verify.Refused {},
+    }
+    if view.blocked {
+        if r.ok || r.error_code != ACTOR_BLOCKED {
+            fail verify.Refused {}
+        }
+        sut.last_blocked = true
+    } else if view.active_key is .Some(_) {
+        if sut.bug is .DropQueue {
+            return
+        }
+        if !r.queued || r.status != "queued" {
+            fail verify.Refused {}
+        }
+        sut.q_keys.push(r.key.clone())
+        sut.q_vals.push(n)
+    } else {
+        if !r.ok || r.cached || r.queued {
+            fail verify.Refused {}
+        }
+        sut.cache_live = false
+        sut.cache_value = 0u8
+        sut.last_write = true
+    }
+}
+
+fn apply_spec_actor(mut sut: ActorSpecSut, a: ActorSpecAct) -> () needs { std.sys.Fs } fails { verify.Refused } {
+    sut_clear_flags(mut sut)
+    let view: ActorView = sut_view(sut.clone())?
+    let state_val: u8 = spec_parse_u8(view.state.clone())
+    sut.last_state_before = state_val
+    sut.last_q0_before = sut_q0(sut.clone())
+    sut.last_q1_before = sut_q1(sut.clone())
+    sut.now_ms = sut.now_ms + 1u64
+    let now: u64 = sut.now_ms
+    match a {
+        ActorSpecAct.Call1 => sut_call_add(mut sut, 1u8, view, now)?,
+        ActorSpecAct.Call2 => sut_call_add(mut sut, 2u8, view, now)?,
+        ActorSpecAct.Suspend => {
+            if sut.bug is .SkipCall {
+                return
+            }
+            let res: ActorCallResult = match ActorSystem.call(mut sut.sys, "SpecActor", "a1", "wait", "", now, CallOptions.default(), spec_handler) {
+                .Ok(v) => v,
+                .Err(_) => fail verify.Refused {},
+            }
+            if res.status != "waiting" {
+                fail verify.Refused {}
+            }
+            sut.cache_live = false
+            sut.cache_value = 0u8
+            let promises: Vec<PromiseRecord> = ActorSystem.promises_for(sut.sys.clone(), "SpecActor", "a1")
+            let found: bool = false
+            for i in 0..promises.len() {
+                let p: PromiseRecord = promises[i].clone()
+                if !p.completed && p.call_key == res.key {
+                    sut.promise_id = p.id.clone()
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                fail verify.Refused {}
+            }
+        },
+        ActorSpecAct.Block => {
+            if sut.bug is .SkipCall {
+                return
+            }
+            let res: ActorCallResult = match ActorSystem.call(mut sut.sys, "SpecActor", "a1", "block", "", now, CallOptions.read_only(.None), spec_handler) {
+                .Ok(v) => v,
+                .Err(_) => fail verify.Refused {},
+            }
+            if res.ok || res.error_code != READ_ONLY_SIDE_EFFECT {
+                fail verify.Refused {}
+            }
+            sut.last_blocked_readonly = true
+        },
+        ActorSpecAct.Revert => {
+            if sut.bug is .SkipCall {
+                return
+            }
+            let reverted: bool = match ActorSystem.revert(mut sut.sys, "SpecActor", "a1", now) {
+                .Ok(v) => v,
+                .Err(_) => fail verify.Refused {},
+            }
+            if !reverted {
+                fail verify.Refused {}
+            }
+            sut.cache_live = false
+            sut.cache_value = 0u8
+            sut.last_reverted = true
+        },
+        ActorSpecAct.Read => {
+            if sut.bug is .SkipCall {
+                return
+            }
+            let res: ActorCallResult = match ActorSystem.call(mut sut.sys, "SpecActor", "a1", "read", "", now, CallOptions.read_only(.None), spec_handler) {
+                .Ok(v) => v,
+                .Err(_) => fail verify.Refused {},
+            }
+            if !res.ok || res.output != view.state.clone() {
+                fail verify.Refused {}
+            }
+            if sut.cache_live {
+                if !res.cached {
+                    fail verify.Refused {}
+                }
+                sut.last_cache_hit = true
+            } else {
+                if res.cached {
+                    fail verify.Refused {}
+                }
+                sut.cache_live = true
+                sut.cache_value = state_val
+                sut.last_readonly = true
+            }
+        },
+        ActorSpecAct.Complete => {
+            if sut.bug is .SkipCall {
+                return
+            }
+            if sut.promise_id.len() == 0u64 {
+                fail verify.Refused {}
+            }
+            let completed: bool = match ActorSystem.complete_promise(mut sut.sys, sut.promise_id.clone(), "ok", now) {
+                .Ok(v) => v,
+                .Err(_) => fail verify.Refused {},
+            }
+            if !completed {
+                fail verify.Refused {}
+            }
+            let reps: Vec<ActorCallResult> = match ActorSystem.drain(mut sut.sys, "SpecActor", "a1", now, spec_handler) {
+                .Ok(v) => v,
+                .Err(_) => fail verify.Refused {},
+            }
+            if reps.len() != 1u64 + sut.q_keys.len() {
+                fail verify.Refused {}
+            }
+            if !reps[0].ok {
+                fail verify.Refused {}
+            }
+            sut.q_keys = []
+            sut.q_vals = []
+            sut.promise_id = ""
+            sut.cache_live = false
+            sut.cache_value = 0u8
+        },
+        ActorSpecAct.Cancel => {
+            if sut.bug is .SkipCall {
+                return
+            }
+            if sut.q_keys.len() == 0u64 {
+                fail verify.Refused {}
+            }
+            let last: u64 = sut.q_keys.len() - 1u64
+            let key: str = sut.q_keys[last].clone()
+            let next_keys: Vec<str> = []
+            let next_vals: Vec<u8> = []
+            for i in 0..last {
+                next_keys.push(sut.q_keys[i].clone())
+                next_vals.push(sut.q_vals[i])
+            }
+            sut.q_keys = next_keys
+            sut.q_vals = next_vals
+            let cancelled: bool = match ActorSystem.cancel_call(mut sut.sys, "SpecActor", "a1", key, now) {
+                .Ok(v) => v,
+                .Err(_) => fail verify.Refused {},
+            }
+            if !cancelled {
+                fail verify.Refused {}
+            }
+        },
+    }
+}
+
+fn observe_spec_actor(sut: ActorSpecSut) -> ActorSpecState {
+    let view: ActorView = match ActorSystem.view(sut.sys.clone(), "SpecActor", "a1") {
+        .Ok(v) => v,
+        .Err(_) => ActorView {
+            actor_type: "SpecActor",
+            actor_id: "a1",
+            revision: "1",
+            state: "0",
+            calls: 0u64,
+            status: "idle",
+            blocked: false,
+            queue_len: 0u64,
+            active_key: .None,
+            active_until_ms: .None,
+            snapshot_call: 0u64,
+            snapshot_at_ms: .None,
+            fork_parent: .None,
+        },
+    }
+    let state_val: u8 = spec_parse_u8(view.state.clone())
+    let phase: ActorSpecPhase = if view.blocked {
+        .Blocked
+    } else if view.active_key is .Some(_) {
+        .Waiting
+    } else {
+        .Idle
+    }
+    ActorSpecState {
+        phase,
+        state_val,
+        active_w: 0u8,
+        q0: sut_q0(sut.clone()),
+        q1: sut_q1(sut.clone()),
+        cache_live: sut.cache_live,
+        cache_value: sut.cache_value,
+        last_state_before: sut.last_state_before,
+        last_q0_before: sut.last_q0_before,
+        last_q1_before: sut.last_q1_before,
+        last_blocked: sut.last_blocked,
+        last_blocked_readonly: sut.last_blocked_readonly,
+        last_reverted: sut.last_reverted,
+        last_cache_hit: sut.last_cache_hit,
+        last_write: sut.last_write,
+        last_readonly: sut.last_readonly,
+    }
+}
+
+impl verify.Sut<ActorSpecState, ActorSpecAct> for ActorSpecSut {
+    fn reset(mut sut: Self) {
+        sut.bug = sut.bug
+        sut.q_keys = []
+        sut.q_vals = []
+        sut.promise_id = ""
+        sut.cache_live = false
+        sut.cache_value = 0u8
+        sut.now_ms = 0u64
+        sut.last_state_before = 0u8
+        sut.last_q0_before = 0u8
+        sut.last_q1_before = 0u8
+        sut.last_blocked = false
+        sut.last_blocked_readonly = false
+        sut.last_reverted = false
+        sut.last_cache_hit = false
+        sut.last_write = false
+        sut.last_readonly = false
+        provide { std.sys.MemFs } {
+            let sys: ActorSystem = ActorSystem.new_memory()
+            let def: ActorDef = ActorDef.new("SpecActor", "0")
+            let _ = try { ActorSystem.register(mut sys, def)?; true } catch {
+                ActorError { .. } => false,
+            }
+            let _ = try { ActorSystem.create(mut sys, "SpecActor", "a1", 0u64)?; true } catch {
+                ActorError { .. } => false,
+            }
+            sut.sys = sys
+        }
+    }
+
+    fn apply(mut sut: Self, a: ActorSpecAct) fails { verify.Refused } {
+        provide { std.sys.MemFs } {
+            apply_spec_actor(mut sut, a)?
+        }
+    }
+
+    fn observe(sut: Self) -> ActorSpecState {
+        observe_spec_actor(sut)
+    }
+}
+
+test "actor lifecycle model: exhaustive safety and conformance over real ActorSystem" {
+    let sp = verify.spec<ActorSpec, ActorSpecState, ActorSpecAct>(ActorSpec { bug: ActorSpecBug.None })
+    let found = sp.try_explore(.{ name: "durable.actor_lifecycle", deadlock: false })
+    assert found.verdict is verify.Proof.Proved { .. }
+    let sut: ActorSpecSut = ActorSpecSut.fresh()
+    let conformed = sp.try_conform(found.space, mut sut, .{ name: "durable.actor_lifecycle_sut" })
+    assert conformed is verify.Proof.Proved { .. }
+}
+
+test "actor lifecycle mutation gate: all six planted bugs are caught" {
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("allow_blocked_call", verify.spec<ActorSpec, ActorSpecState, ActorSpecAct>(ActorSpec { bug: ActorSpecBug.AllowBlockedCall }).try_explore(.{ name: "durable.actor_lifecycle", deadlock: false }).verdict, op: .Some("blocked"), kind: .Some(verify.FailureKind.Custom("blocked_immutable"))),
+        verify.breaks("skip_revert_clear", verify.spec<ActorSpec, ActorSpecState, ActorSpecAct>(ActorSpec { bug: ActorSpecBug.SkipRevertClear }).try_explore(.{ name: "durable.actor_lifecycle", deadlock: false }).verdict, op: .Some("revert"), kind: .Some(verify.FailureKind.Custom("revert_clears"))),
+        verify.breaks("readonly_mutates", verify.spec<ActorSpec, ActorSpecState, ActorSpecAct>(ActorSpec { bug: ActorSpecBug.ReadOnlyMutates }).try_explore(.{ name: "durable.actor_lifecycle", deadlock: false }).verdict, op: .Some("readonly"), kind: .Some(verify.FailureKind.Custom("readonly_immutable"))),
+        verify.breaks("write_keeps_cache", verify.spec<ActorSpec, ActorSpecState, ActorSpecAct>(ActorSpec { bug: ActorSpecBug.WriteKeepsCache }).try_explore(.{ name: "durable.actor_lifecycle", deadlock: false }).verdict, op: .Some("write"), kind: .Some(verify.FailureKind.Custom("write_clears_cache"))),
+        verify.breaks("block_does_not_block", verify.spec<ActorSpec, ActorSpecState, ActorSpecAct>(ActorSpec { bug: ActorSpecBug.BlockDoesNotBlock }).try_explore(.{ name: "durable.actor_lifecycle", deadlock: false }).verdict, op: .Some("blocked"), kind: .Some(verify.FailureKind.Custom("blocked_after_side_effect"))),
+        verify.breaks("cancel_clears_both", verify.spec<ActorSpec, ActorSpecState, ActorSpecAct>(ActorSpec { bug: ActorSpecBug.CancelClearsBoth }).try_explore(.{ name: "durable.actor_lifecycle", deadlock: false }).verdict, op: .Some("queue"), kind: .Some(verify.FailureKind.Custom("queue_contiguous"))),
+    ]
+    assert verify.all_break(checks) == Result.Ok(6)
+}
+
+test "broken actor SUTs fail conformance" {
+    let sp = verify.spec<ActorSpec, ActorSpecState, ActorSpecAct>(ActorSpec { bug: ActorSpecBug.None })
+    let found = sp.try_explore(.{ name: "durable.actor_lifecycle", deadlock: false })
+    let skip_sut: ActorSpecSut = ActorSpecSut { bug: .SkipCall, ..ActorSpecSut.fresh() }
+    let skip_conformed = sp.try_conform(found.space, mut skip_sut, .{ name: "durable.actor_lifecycle_skip_sut" })
+    assert !(skip_conformed is verify.Proof.Proved { .. })
+    let drop_sut: ActorSpecSut = ActorSpecSut { bug: .DropQueue, ..ActorSpecSut.fresh() }
+    let drop_conformed = sp.try_conform(found.space, mut drop_sut, .{ name: "durable.actor_lifecycle_drop_sut" })
+    assert !(drop_conformed is verify.Proof.Proved { .. })
+}
+
+test "actor calls match reference counter and idempotency across random sequences" {
+    verify.property(seed: 601u64, trials: 80) { mut t =>
+        provide { std.sys.MemFs } {
+            let sys: ActorSystem = ActorSystem.new_memory()
+            let _ = ActorSystem.register(mut sys, ActorDef.new("RefActor", "0"))?
+            let expected: u64 = 0u64
+            let calls: u64 = 0u64
+            let saved: Vec<(str, str)> = []
+            let cache_live: bool = false
+            let n: u64 = t.draw<u64>() % 14u64 + 1u64
+            for i in 0..n {
+                let pick: u64 = t.draw<u64>() % 6u64
+                t.show("iter", i)
+                t.show("pick", pick)
+                t.show("expected", expected)
+                t.show("calls", calls)
+                let now: u64 = i + 1u64
+                if pick == 0u64 && saved.len() > 0u64 {
+                    let idx: u64 = t.draw<u64>() % saved.len()
+                    let key: str = saved[idx].0.clone()
+                    let prev: str = saved[idx].1.clone()
+                    let res: ActorCallResult = match ActorSystem.call(mut sys, "RefActor", "r1", "add", "99", now, CallOptions.with_key(key), spec_handler) {
+                        .Ok(v) => v,
+                        .Err(_) => return false,
+                    }
+                    if !res.ok || res.output != prev || res.cached {
+                        return false
+                    }
+                } else if pick == 1u64 {
+                    let res: ActorCallResult = match ActorSystem.call(mut sys, "RefActor", "r1", "fail_add", "", now, CallOptions.default(), spec_handler) {
+                        .Ok(v) => v,
+                        .Err(_) => return false,
+                    }
+                    if res.ok || res.error_code != "refused" {
+                        return false
+                    }
+                    expected = expected + 1u64
+                    calls = calls + 1u64
+                    cache_live = false
+                } else if pick == 2u64 {
+                    let res: ActorCallResult = match ActorSystem.call(mut sys, "RefActor", "r1", "read", "", now, CallOptions.read_only(.None), spec_handler) {
+                        .Ok(v) => v,
+                        .Err(_) => return false,
+                    }
+                    if !res.ok || res.output != "${expected}" {
+                        return false
+                    }
+                    if cache_live {
+                        if !res.cached { return false }
+                    } else {
+                        if res.cached { return false }
+                        cache_live = true
+                        calls = calls + 1u64
+                    }
+                } else if pick == 3u64 {
+                    let by: u64 = t.draw<u64>() % 4u64 + 1u64
+                    let key: str = "k${i}"
+                    let res: ActorCallResult = match ActorSystem.call(mut sys, "RefActor", "r1", "add", "${by}", now, CallOptions.with_key(key.clone()), spec_handler) {
+                        .Ok(v) => v,
+                        .Err(_) => return false,
+                    }
+                    expected = expected + by
+                    calls = calls + 1u64
+                    cache_live = false
+                    if !res.ok || res.output != "${expected}" {
+                        return false
+                    }
+                    saved.push((key, res.output.clone()))
+                } else {
+                    let by: u64 = t.draw<u64>() % 4u64 + 1u64
+                    let res: ActorCallResult = match ActorSystem.call(mut sys, "RefActor", "r1", "add", "${by}", now, CallOptions.default(), spec_handler) {
+                        .Ok(v) => v,
+                        .Err(_) => return false,
+                    }
+                    expected = expected + by
+                    calls = calls + 1u64
+                    cache_live = false
+                    if !res.ok || res.output != "${expected}" {
+                        return false
+                    }
+                }
+            }
+            let view: ActorView = match ActorSystem.view(sys, "RefActor", "r1") {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            t.show("final_state", view.state.clone())
+            t.show("final_calls", view.calls)
+            view.state == "${expected}" && view.calls == calls && view.queue_len == 0u64 && !view.blocked
+        }
+    }
+}
+
+test "queued actor calls drain FIFO after promise completion and honor cancel" {
+    verify.property(seed: 602u64, trials: 80) { mut t =>
+        provide { std.sys.MemFs } {
+            let sys: ActorSystem = ActorSystem.new_memory()
+            let _ = ActorSystem.register(mut sys, ActorDef.new("QueueActor", "0"))?
+            let start: ActorCallResult = match ActorSystem.call(mut sys, "QueueActor", "q1", "wait", "", 0u64, CallOptions.default(), spec_handler) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            if start.status != "waiting" {
+                return false
+            }
+            let count: u64 = t.draw<u64>() % 4u64 + 1u64
+            let keys: Vec<str> = []
+            let vals: Vec<u64> = []
+            for i in 0..count {
+                let val: u64 = t.draw<u64>() % 4u64 + 1u64
+                let res: ActorCallResult = match ActorSystem.call(mut sys, "QueueActor", "q1", "add", "${val}", 1u64 + i, CallOptions.default(), spec_handler) {
+                    .Ok(v) => v,
+                    .Err(_) => return false,
+                }
+                if !res.queued || res.status != "queued" {
+                    return false
+                }
+                keys.push(res.key.clone())
+                vals.push(val)
+            }
+            let cancel_pos: u64 = t.draw<u64>() % count
+            let do_cancel: bool = t.draw<u64>() % 2u64 == 0u64
+            let cancelled: Option<u64> = if do_cancel {
+                let ok_cancel: bool = match ActorSystem.cancel_call(mut sys, "QueueActor", "q1", keys[cancel_pos].clone(), 20u64) {
+                    .Ok(v) => v,
+                    .Err(_) => return false,
+                }
+                if !ok_cancel { return false }
+                .Some(cancel_pos)
+            } else {
+                .None
+            }
+            let promises: Vec<PromiseRecord> = ActorSystem.promises_for(sys.clone(), "QueueActor", "q1")
+            let mut_pid: str = ""
+            for i in 0..promises.len() {
+                if !promises[i].completed {
+                    mut_pid = promises[i].id.clone()
+                    break
+                }
+            }
+            if mut_pid.len() == 0u64 {
+                return false
+            }
+            let done: bool = match ActorSystem.complete_promise(mut sys, mut_pid, "open", 30u64) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            if !done { return false }
+            let reps: Vec<ActorCallResult> = match ActorSystem.drain(mut sys, "QueueActor", "q1", 31u64, spec_handler) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            let expected_out: Vec<str> = ["open"]
+            let total: u64 = 0u64
+            for i in 0..count {
+                let skip: bool = match cancelled {
+                    .Some(ci) => ci == i,
+                    .None => false,
+                }
+                if !skip {
+                    total = total + vals[i]
+                    expected_out.push("${total}")
+                }
+            }
+            if reps.len() != expected_out.len() {
+                return false
+            }
+            for i in 0..reps.len() {
+                if !reps[i].ok || reps[i].output != expected_out[i] {
+                    return false
+                }
+            }
+            let view: ActorView = match ActorSystem.view(sys, "QueueActor", "q1") {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            view.state == "${total}" && view.queue_len == 0u64 && !view.blocked
+        }
+    }
+}
+
+test "retry schedules and budget decisions stay within policy bounds" {
+    verify.property(seed: 603u64, trials: 200) { mut t =>
+        let every_ms: u64 = t.draw<u64>() % 2000u64
+        let max_retries: u64 = t.draw<u64>() % 6u64
+        let attempt: u64 = t.draw<u64>() % 10u64 + 1u64
+        let p_every: RetryPolicy = Retry.every(every_ms).max(max_retries)
+        let ok_every: bool = match retry_delay(p_every, attempt, 0u64, [], 0u64) {
+            .Retry { delay_ms, next_attempt, .. } => attempt <= max_retries && delay_ms == every_ms && next_attempt == attempt + 1u64,
+            .GiveUp { reason, attempts } => attempt > max_retries && reason == "max_retries" && attempts == attempt,
+            .BadPolicy { .. } => false,
+        }
+        let base: u64 = t.draw<u64>() % 500u64 + 1u64
+        let factor: u64 = t.draw<u64>() % 4000u64 + 2000u64
+        let cap: u64 = base + t.draw<u64>() % 10000u64
+        let a: u64 = t.draw<u64>() % 6u64 + 1u64
+        let b: u64 = a + t.draw<u64>() % 4u64 + 1u64
+        let p_exp: RetryPolicy = Retry.exponential(base, factor).max(20u64).clamp(base, cap)
+        let ok_exp: bool = match (retry_delay(p_exp.clone(), a, 0u64, [], 0u64), retry_delay(p_exp, b, 0u64, [], 0u64)) {
+            (.Retry { delay_ms: da, .. }, .Retry { delay_ms: db, .. }) => da >= base && db >= da && db <= cap,
+            _ => false,
+        }
+        ok_every && ok_exp
+    }
+}
+
+test "handler retry gives up and records traces at the policy budget" {
+    verify.property(seed: 604u64, trials: 100) { mut t =>
+        provide { std.sys.MemFs } {
+            let sys: ActorSystem = ActorSystem.new_memory()
+            let _ = ActorSystem.register(mut sys, ActorDef.new("RetryActor", "0"))?
+            let threshold: u64 = t.draw<u64>() % 6u64 + 1u64
+            let max_retries: u64 = t.draw<u64>() % 5u64
+            let res: ActorCallResult = match ActorSystem.call(mut sys, "RetryActor", "r1", "retry", "${threshold}|${max_retries}", 1u64, CallOptions.default(), spec_retry_handler) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            if !res.ok {
+                return false
+            }
+            if threshold <= max_retries + 1u64 {
+                res.output == "succeeded:${threshold}:${threshold - 1u64}"
+            } else {
+                res.output == "gave_up:${max_retries + 1u64}:${max_retries + 1u64}"
+            }
+        }
+    }
+}
+
+test "refined schema accepts exactly values inside its bounds" {
+    verify.property(seed: 605u64, trials: 150) { mut t =>
+        let lo: i64 = (t.draw<u64>() % 200u64).to_i64() - 100i64
+        let hi: i64 = lo + (t.draw<u64>() % 100u64).to_i64()
+        let x: i64 = (t.draw<u64>() % 300u64).to_i64() - 150i64
+        let r: Refined = Refined.int_range(lo, hi)
+        let got: Result<(), ActorError> = Refined.validate(r, std.json.Value.from_i64(x))
+        let ok_int: bool = if x >= lo && x <= hi { got is .Ok(_) } else { got is .Err(_) }
+        let min_len: u64 = t.draw<u64>() % 4u64
+        let max_len: u64 = min_len + t.draw<u64>() % 5u64
+        let n: u64 = t.draw<u64>() % 10u64
+        let text: str = ""
+        for _ in 0..n {
+            if t.draw<u64>() % 2u64 == 0u64 {
+                text.push("a")
+            } else {
+                text.push("b")
+            }
+        }
+        let rt: Refined = Refined.text_len(min_len, max_len)
+        let got_text: Result<(), ActorError> = Refined.validate(rt, std.json.Value.Str { value: text.clone() })
+        let ok_text: bool = if n >= min_len && n <= max_len { got_text is .Ok(_) } else { got_text is .Err(_) }
+        ok_int && ok_text
+    }
+}
+
+test "schedule tick fires the exact count and cancel stops recurrence" {
+    verify.property(seed: 606u64, trials: 50) { mut t =>
+        provide { std.sys.MemFs } {
+            let sys: ActorSystem = ActorSystem.new_memory()
+            let _ = ActorSystem.register(mut sys, ActorDef.new("SchedActor", "0"))?
+            let first: u64 = t.draw<u64>() % 5u64 + 1u64
+            let interval: u64 = t.draw<u64>() % 4u64 + 1u64
+            let ticks: u64 = t.draw<u64>() % 8u64 + 1u64
+            let sched: ScheduledCall = match ActorSystem.schedule_call(mut sys, "SchedActor", "s1", "inc", "", first, .Some(interval), .Some("s"), 0u64) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            if sched.key != "s" {
+                return false
+            }
+            for i in 0..ticks {
+                let at: u64 = first + i * interval
+                let out: Vec<ActorCallResult> = match ActorSystem.tick(mut sys, at, spec_handler) {
+                    .Ok(v) => v,
+                    .Err(_) => return false,
+                }
+                if out.len() != 1u64 || !out[0].ok {
+                    return false
+                }
+            }
+            let cancelled: bool = match ActorSystem.cancel_schedule(mut sys, "s") {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            if !cancelled {
+                return false
+            }
+            let after: Vec<ActorCallResult> = match ActorSystem.tick(mut sys, first + ticks * interval, spec_handler) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            let view: ActorView = match ActorSystem.view(sys, "SchedActor", "s1") {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            after.len() == 0u64 && view.state == "${ticks}" && view.calls == ticks
+        }
+    }
+}
+

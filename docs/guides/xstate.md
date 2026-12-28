@@ -14,6 +14,37 @@ timers, and deterministic actor flows. Use `durable.workflow` or
 `durable.execution` when the main requirement is crash recovery, retries, or
 durable side effects.
 
+## Upstream XState docs map
+
+The contract pins `xstate@6.0.0-beta.15` and marks `xstate.core` and
+`xstate.actors` as `adapted`. This table maps the upstream docs topics to the
+local core. See [Upstream docs parity](upstream-parity.md) for the full
+surface list.
+
+| XState docs topic | Local equivalent | Notes |
+| --- | --- | --- |
+| State machines, states, transitions, events | JSON `states`, `initial`, and `on`; `Machine.initial`, `Machine.step` | Same statechart shape; transitions are deterministic steps of a pure engine. |
+| Statecharts: parent, parallel, final, history, choice | Nested `states`, `type: "parallel"`, `type: "final"`, history states, `choice` branches | Included, including history targets and ordered choice branches. |
+| Context, `assign`, guards, actions | `context`, `assign`, `assignMerge`, JSON AST guards, `exec` and named actions | Expressions and guards are JSON AST values. There are no JavaScript callbacks. |
+| Actor model, `createActor`, `invoke`, mailboxes | `ActorSystem.spawn`, `send`, `send_to`, `run`, `advance`, `invoke`, `stop` | Deterministic, host-driven actors with recorded effects and a virtual clock. No async actors or observables. |
+| Timers, `after`, delays, timeouts | `after`, `timeout`, named `delays`, `timerStart`, `cancel`; `ActorSystem.advance(ms)` | Zero-delay timers fire on `advance(0)`. Simultaneous timers fire in scheduling order. |
+| Rejections and `Machine.check` | `reject`, `Machine.check`, `Machine.can`, `xstate.rejection` event | Callbacks, actor rejection events, schemas, and expression-valued payloads are not implemented. |
+| Testing and model-based tools | `pkg/verify` `MachineModel`, 176 differential cases, property tests, Stately model and trace conform | Blood tests and external Stately checks replace the JavaScript `@xstate/test` integration. |
+| Stately Studio, inspector, visualization | `Machine.to_mermaid` | Mermaid export only; no Stately Studio, inspector, editor, or VS Code integration. |
+| Framework adapters and `xstate/store` | None | No React, Vue, Svelte, Solid, or store package. |
+
+Translation quick map:
+
+| XState TypeScript | Blood |
+| --- | --- |
+| `createMachine({...})` | `xstate.machineFromJSON(...)` or `xstate.compile(...)` |
+| `assign({ count: ({context}) => context.count + 1 })` | `assign` action with a JSON AST value, or `assignMerge` |
+| Guard or action function | Named guard or action in JSON, or an `exec` action with `params` |
+| `createActor(machine).start()` | `ActorSystem.new()`, `register`, `spawn`, `run` |
+| `actor.send({ type: "PLAY" })` | `sys.send(id, xstate.Event.new("play"))` or `with_data` |
+| Delayed events and `after` | `after`, `timeout`, or `timerStart`; drive time with `sys.advance(ms)` |
+| Model-based tests | Test `Machine.step` directly or use `pkg/verify` |
+
 ## Pure machine quick start
 
 ```blood
@@ -181,12 +212,16 @@ check input-driven initial snapshots, and render Mermaid.
 
 The suite also includes `conformance_tests.blood`: 176 differential cases
 whose expected values, context, status, output, and execution traces were
-captured from `xstate@6.0.0-beta.15` running under a simulated clock.
+captured from `xstate@6.0.0-beta.15` running under a simulated clock. A live
+differential run on 2026-12-28 using
+[`verification/xstate_live_diff.mjs`](../../verification/xstate_live_diff.mjs)
+passed all 176 cases against `xstate@6.0.0-beta.15`.
 
 ## Known differences and limitations
 
-- Root-level `actions` definitions are not expanded; custom action references
-  become `Exec` effects.
+- Root-level `actions` definitions are parsed, serialized and expanded at
+  execution time (cycles stop after 32 steps); custom action references with no
+  definition become `Exec` effects.
 - State `input` is not implemented. Rejecting transitions, `Machine.check`,
   `Machine.can` for accepted/partial events, and the emitted
   `xstate.rejection` event are implemented; `onRejection` callbacks, invoke

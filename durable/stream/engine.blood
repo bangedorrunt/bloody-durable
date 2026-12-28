@@ -8,6 +8,8 @@ namespace durable.stream
 pub const DEFAULT_CONTENT_TYPE: str = "application/octet-stream"
 pub const MAX_READ_BYTES: u64 = 1048576u64
 pub const MAX_READ_MESSAGES: u64 = 1024u64
+pub const MAX_APPEND_BYTES: u64 = 1048576u64
+pub const MAX_APPEND_RECORDS: u64 = 4096u64
 pub const MAX_PRODUCER_VALUE: u64 = 9007199254740991u64
 pub const CURSOR_EPOCH_MS: u64 = 1728432000000u64
 pub const CURSOR_INTERVAL_MS: u64 = 20000u64
@@ -138,7 +140,10 @@ pub fn Engine.create(mut engine: Engine, path: str, opts: CreateOptions, now_ms:
                 match source_opt {
                     .Some(source) => {
                         let req_anchor: Option<str> = match opts.fork_offset {
-                            .Some(off) => .Some(off.clone()),
+                            .Some(off) => match parse_offset(off.clone()) {
+                                .Some(n) => .Some(format_offset(n)),
+                                .None => .Some(off.clone()),
+                            },
                             .None => .Some(source.meta.tail.clone()),
                         }
                         let req_sub: u64 = opts.fork_sub_offset ?? 0u64
@@ -184,6 +189,9 @@ pub fn Engine.create_new(mut engine: Engine, path: str, opts: CreateOptions, now
 }
 
 fn Engine.create_fresh(mut engine: Engine, path: str, opts: CreateOptions, now_ms: u64) -> Result<CreateOutcome, StreamError> needs { std.sys.Fs } {
+    if opts.body.len() > MAX_APPEND_BYTES {
+        return .Err(err_too_large("body_too_large", "request body exceeds the 1 MiB record limit"))
+    }
     let content_type: str = match opts.content_type {
         .Some(ct) => ct.clone(),
         .None => DEFAULT_CONTENT_TYPE.clone(),
@@ -194,6 +202,9 @@ fn Engine.create_fresh(mut engine: Engine, path: str, opts: CreateOptions, now_m
     match mode {
         .Json => {
             let messages: Vec<Vec<u8>> = flatten_initial_body(opts.body)?
+            if messages.len() > MAX_APPEND_RECORDS {
+                return .Err(err_too_large("batch_too_large", "JSON body exceeds the 4096 message batch limit"))
+            }
             let idx: u64 = 0u64
             for msg in move messages {
                 let off: str = format_offset(idx)
@@ -377,12 +388,25 @@ fn Engine.create_fork(mut engine: Engine, path: str, source_path: str, opts: Cre
     let updated_source: StreamData = source
     updated_source.meta.refcount = std.u64.saturating_add(updated_source.meta.refcount, 1u64)
     Engine.commit(mut engine, move updated_source)?
+    if opts.body.len() > 0u64 || opts.closed {
+        let append_opts: AppendOptions = AppendOptions {
+            content_type: if opts.body.len() > 0u64 { .Some(data.meta.content_type.clone()) } else { .None },
+            closed: opts.closed,
+            ..AppendOptions.empty()
+        }
+        let _ = Engine.append(mut engine, path.clone(), opts.body.clone(), append_opts, now_ms)?
+        let meta_after: StreamMeta = Engine.head(mut engine, path.clone(), now_ms)?
+        return .Ok(CreateOutcome { status: 201u16, created: true, meta: meta_after })
+    }
     .Ok(CreateOutcome { status: 201u16, created: true, meta: data.meta })
 }
 
 /// Appends bytes (or JSON messages) and optionally closes the stream.
 pub fn Engine.append(mut engine: Engine, path: str, body: Vec<u8>, opts: AppendOptions, now_ms: u64) -> Result<AppendOutcome, StreamError> needs { std.sys.Fs } {
     let mut_data: StreamData = Engine.load_live(mut engine, path.clone(), now_ms)?
+    if body.len() > MAX_APPEND_BYTES {
+        return .Err(err_too_large("body_too_large", "request body exceeds the 1 MiB record limit"))
+    }
     let meta: StreamMeta = mut_data.meta.clone()
     let tail: str = meta.tail.clone()
     let producer_present: bool = opts.producer_id is .Some(_) || opts.producer_epoch is .Some(_) || opts.producer_seq is .Some(_)
@@ -543,6 +567,9 @@ pub fn Engine.append(mut engine: Engine, path: str, body: Vec<u8>, opts: AppendO
         match mode {
             .Json => {
                 let messages: Vec<Vec<u8>> = flatten_append_body(body)?
+                if messages.len() > MAX_APPEND_RECORDS {
+                    return .Err(err_too_large("batch_too_large", "JSON body exceeds the 4096 message batch limit"))
+                }
                 let end_pos_opt: Option<u64> = try { Option.Some<u64>(mut_tail_pos.checked_add(messages.len())?) } catch {
                     std.Overflow { .. } => Option.None<u64>,
                 }
@@ -889,14 +916,15 @@ fn sse_data_frame(body: Vec<u8>, text_mode: bool) -> str {
     let out: str = "event: data\n"
     if text_mode {
         let payload: str = std.text.from_utf8_lossy(body)
-        for line in std.text.split(payload, "\n") {
-            out.push("data: ")
+        let normalized: str = std.text.replace(std.text.replace(payload.clone(), "\r\n", "\n"), "\r", "\n")
+        for line in std.text.split(normalized, "\n") {
+            out.push("data:")
             out.push(line)
             out.push("\n")
         }
     } else {
         let encoded: str = std.enc.base64_str(body, std.enc.Base64.Standard)
-        out.push("data: ")
+        out.push("data:")
         out.push(encoded)
         out.push("\n")
     }
@@ -919,7 +947,7 @@ fn sse_control_frame(next_offset: str, cursor: Option<str>, up_to_date: bool, cl
     if closed {
         control.push("streamClosed", std.json.Value.Bool { value: true })
     }
-    let out: str = "event: control\ndata: "
+    let out: str = "event: control\ndata:"
     out.push(std.json.encode(control.finish()))
     out.push("\n\n")
     out

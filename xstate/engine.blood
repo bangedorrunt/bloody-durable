@@ -536,6 +536,86 @@ priv fn choice_stuck(m: Machine, state: MachineState, event: Event) -> Option<st
     .None
 }
 
+priv fn named_action_actions(m: Machine, name: str) -> Vec<Action> {
+    for na in m.config.actions {
+        if na.name == name {
+            return na.actions.clone()
+        }
+    }
+    []
+}
+
+priv fn run_one_action(m: Machine, mut run: Run, a: Action, event: Event, output: std.json.Value, depth: u64) {
+    match a {
+        Action.Assign { path, value } => {
+            let v: std.json.Value = eval(value, run.state.context, event, output)
+            let p: str = if path == "context" {
+                ""
+            } else if path.starts_with("context.") {
+                path[8..path.len()].clone()
+            } else {
+                path.clone()
+            }
+            run.state.context = set_path(run.state.context, p, v)
+            run.context_touched = true
+        },
+        Action.AssignMerge { value } => {
+            let v: std.json.Value = eval(value, run.state.context, event, output)
+            run.state.context = merge_context(run.state.context, v)
+            run.context_touched = true
+        },
+        Action.Raise { event: ev } => {
+            run.internal.push(ev.clone())
+        },
+        Action.RaiseExpr { kind, data } => {
+            let d: std.json.Value = eval(data, run.state.context, event, output)
+            run.internal.push(Event.with_data(kind, d))
+        },
+        Action.SendTo { target, event: ev } => {
+            run.effects.push(Effect.SendTo { target: target.clone(), event: ev.clone() })
+        },
+        Action.SendToExpr { target, kind, data } => {
+            let d: std.json.Value = eval(data, run.state.context, event, output)
+            run.effects.push(Effect.SendTo { target: target.clone(), event: Event.with_data(kind, d) })
+        },
+        Action.Emit { event: ev } => {
+            run.effects.push(Effect.Emit { event: ev.clone() })
+        },
+        Action.EmitExpr { kind, data } => {
+            let d: std.json.Value = eval(data, run.state.context, event, output)
+            run.effects.push(Effect.Emit { event: Event.with_data(kind, d) })
+        },
+        Action.Spawn { id, src, input } => {
+            let v: std.json.Value = eval(input, run.state.context, event, output)
+            run.effects.push(Effect.Spawn { id: id.clone(), src: src.clone(), input: v })
+        },
+        Action.Stop { id } => {
+            run.effects.push(Effect.Stop { id: id.clone(), strict: true })
+        },
+        Action.Cancel { id } => {
+            run.effects.push(Effect.TimerCancel { id: id.clone() })
+        },
+        Action.TimerStart { id, delay_ms, event: ev } => {
+            run.effects.push(Effect.TimerStart { id: id.clone(), delay_ms, event: ev.clone() })
+        },
+        Action.Exec { name, args } => {
+            let defs: Vec<Action> = named_action_actions(m, name.clone())
+            if defs.len() > 0u64 && depth < 32u64 {
+                for d in defs {
+                    run_one_action(m, mut run, d.clone(), event.clone(), output.clone(), depth + 1u64)
+                }
+            } else {
+                let v: std.json.Value = eval(args, run.state.context, event, output)
+                run.effects.push(Effect.Exec { name: name.clone(), args: v })
+            }
+        },
+        Action.Log { value, label } => {
+            let v: std.json.Value = eval(value, run.state.context, event, output)
+            run.effects.push(Effect.Log { value: v, label: label.clone() })
+        },
+    }
+}
+
 priv fn run_actions(
     m: Machine,
     mut run: Run,
@@ -543,69 +623,8 @@ priv fn run_actions(
     event: Event,
     output: std.json.Value,
 ) {
-    let _ = m
     for a in actions {
-        match a {
-            Action.Assign { path, value } => {
-                let v: std.json.Value = eval(value, run.state.context, event, output)
-                let p: str = if path == "context" {
-                    ""
-                } else if path.starts_with("context.") {
-                    path[8..path.len()].clone()
-                } else {
-                    path.clone()
-                }
-                run.state.context = set_path(run.state.context, p, v)
-                run.context_touched = true
-            },
-            Action.AssignMerge { value } => {
-                let v: std.json.Value = eval(value, run.state.context, event, output)
-                run.state.context = merge_context(run.state.context, v)
-                run.context_touched = true
-            },
-            Action.Raise { event: ev } => {
-                run.internal.push(ev.clone())
-            },
-            Action.RaiseExpr { kind, data } => {
-                let d: std.json.Value = eval(data, run.state.context, event, output)
-                run.internal.push(Event.with_data(kind, d))
-            },
-            Action.SendTo { target, event: ev } => {
-                run.effects.push(Effect.SendTo { target: target.clone(), event: ev.clone() })
-            },
-            Action.SendToExpr { target, kind, data } => {
-                let d: std.json.Value = eval(data, run.state.context, event, output)
-                run.effects.push(Effect.SendTo { target: target.clone(), event: Event.with_data(kind, d) })
-            },
-            Action.Emit { event: ev } => {
-                run.effects.push(Effect.Emit { event: ev.clone() })
-            },
-            Action.EmitExpr { kind, data } => {
-                let d: std.json.Value = eval(data, run.state.context, event, output)
-                run.effects.push(Effect.Emit { event: Event.with_data(kind, d) })
-            },
-            Action.Spawn { id, src, input } => {
-                let v: std.json.Value = eval(input, run.state.context, event, output)
-                run.effects.push(Effect.Spawn { id: id.clone(), src: src.clone(), input: v })
-            },
-            Action.Stop { id } => {
-                run.effects.push(Effect.Stop { id: id.clone(), strict: true })
-            },
-            Action.Cancel { id } => {
-                run.effects.push(Effect.TimerCancel { id: id.clone() })
-            },
-            Action.TimerStart { id, delay_ms, event: ev } => {
-                run.effects.push(Effect.TimerStart { id: id.clone(), delay_ms, event: ev.clone() })
-            },
-            Action.Exec { name, args } => {
-                let v: std.json.Value = eval(args, run.state.context, event, output)
-                run.effects.push(Effect.Exec { name: name.clone(), args: v })
-            },
-            Action.Log { value, label } => {
-                let v: std.json.Value = eval(value, run.state.context, event, output)
-                run.effects.push(Effect.Log { value: v, label: label.clone() })
-            },
-        }
+        run_one_action(m, mut run, a.clone(), event.clone(), output.clone(), 0u64)
     }
 }
 

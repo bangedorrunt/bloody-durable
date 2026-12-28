@@ -216,6 +216,12 @@ pub struct NamedGuard {
     pub guard: Guard
 }
 
+/// A root-level named action definition.
+pub struct NamedAction {
+    pub name: str
+    pub actions: Vec<Action> = []
+}
+
 /// A named delay in a machine config.
 pub struct NamedDelay {
     pub name: str
@@ -244,6 +250,7 @@ pub struct MachineConfig {
     pub max_iterations: u64 = 1000
     pub guards: Vec<NamedGuard> = []
     pub delays: Vec<NamedDelay> = []
+    pub actions: Vec<NamedAction> = []
 }
 
 /// Construction, parsing, or execution failure.

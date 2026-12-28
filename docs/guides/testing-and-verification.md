@@ -1,7 +1,8 @@
 # Testing and verification
 
-The repository has four layers of checks: behavior tests, `pkg/verify` models
-with mutation gates, differential conformance for `xstate`, and benchmarks.
+The repository has five layers of checks: behavior tests, `pkg/verify` models
+with mutation gates, external Stately model checks, differential conformance
+for `xstate`, and benchmarks.
 Run the fast checks before sending a change.
 
 ## Commands
@@ -10,13 +11,15 @@ Run the fast checks before sending a change.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check                 # typecheck and sync the workspace
-blood test                  # all 436 tests
+blood test                  # all 475 tests
 blood test durable.stream   # package-specific
 blood test durable.execution
 blood test durable.workflow
+blood test durable.actors
+blood test parity
 blood test xstate
 blood lint                  # lint; warnings fail the run, advice does not
-blood run examples          # run all four demos + loopback HTTP round trip
+blood run examples          # run all five demos + loopback HTTP round trip
 blood bench -k bench_       # 29 benchmarks
 ```
 
@@ -28,12 +31,14 @@ if a package-specific run reports no tests.
 
 | Package | Tests | Files |
 | --- | ---: | --- |
-| `durable.stream` | 56 | `engine_tests.blood` (24), `server_tests.blood` (9), `verify_tests.blood` (10), `regression_tests.blood` (13) |
+| `durable.stream` | 62 | `engine_tests.blood` (24), `durable_io_tests.blood` (4), `server_tests.blood` (9), `verify_tests.blood` (11), `regression_tests.blood` (14) |
 | `durable.execution` | 73 | `engine_tests.blood` (22), `runtime_tests.blood` (12), `cron_tests.blood` (7), `state_tests.blood` (9), `verify_tests.blood` (12), `regression_tests.blood` (11) |
 | `durable.workflow` | 20 | `workflow_tests.blood` (14), `verify_tests.blood` (5), `regression_tests.blood` (1) |
-| `xstate` | 287 | `machine_tests.blood`, `engine_tests.blood`, `json_tests.blood`, `actor_tests.blood`, `verify_tests.blood`, `conformance_tests.blood` |
+| `durable.actors` | 26 | `actors_tests.blood` (17), `verify_tests.blood` (9) |
+| `xstate` | 290 | `machine_tests.blood`, `engine_tests.blood`, `json_tests.blood`, `actor_tests.blood`, `parity_tests.blood`, `verify_tests.blood`, `conformance_tests.blood` |
+| `parity` | 4 | `contract_tests.blood` |
 
-The total is 436 tests. `verify_tests.blood` files are test-only; `verify` is
+The total is 475 tests. `verify_tests.blood` files are test-only; `verify` is
 declared as a test dependency, so library consumers do not need it at runtime.
 
 ## `pkg/verify` models and mutation gates
@@ -50,23 +55,69 @@ honest survives, and property tests.
 | `durable.execution` | `ParkSpec` | park/wake/signal/cancel/take | 7 |
 | `durable.execution` | `EffectSpec` | replay/divergence/failure/record-once | 4 |
 | `durable.workflow` | `WfSpec` | steps/sleep/wake/divergence/version/rollback/failed/signal/cancel | 10 |
+| `durable.actors` | `ActorSpec` | idle/waiting/blocked, FIFO queue, read-only cache, blocked refusal, cancel, retry/schema/schedule properties | 6 |
 | `xstate` | `MachineModel` | statechart exploration over `Machine.step`, conformance SUT, input-driven initial snapshots, Mermaid | 3 |
 
-All 7 models pass exhaustive safety and conformance over the real code, and
-all 42 planted bugs are caught by `verify.breaks`. Property tests cover offset
+All 8 models pass exhaustive safety and conformance over the real code, and
+all 48 planted bugs are caught by `verify.breaks`. Property tests cover offset
 round-trip/sortability, JSON flattening boundaries, glob matching, cursor
-monotonicity, RFC3339 round-trip, webhook signature tamper rejection,
-exponential backoff monotonic/capped behavior, park ceilings and overdue
-resume, cron next-tick bounds, retry exhaustion/cap, LIFO saga rollback,
-fail-fast join, definition defaults/overrides, registry round-trip, and
-history steps matching recorded non-reserved effects.
+monotonicity, RFC3339 round-trip, webhook signature tamper rejection, durable
+writer/reader round-trip across batch boundaries, actor call/idempotency,
+FIFO queue/cancel drain order, retry schedules and budget bounds, handler
+retry traces, refined schema bounds, schedule tick/cancel counts, exponential
+backoff monotonic/capped behavior, park ceilings and overdue resume, cron
+next-tick bounds, retry exhaustion/cap, LIFO saga rollback, fail-fast join,
+definition defaults/overrides, registry round-trip, history steps matching
+recorded non-reserved effects, and the XState breaker reference model on
+random event traces.
+
+## External Stately models and live HTTP checks
+
+`verification/` holds the external Stately model-checker inputs, a real Blood
+XState trace, and the live HTTP script:
+
+```sh
+sh verification/check.sh
+blood build examples_server -o /tmp/bloody_server_test
+/tmp/bloody_server_test &                  # listen on 127.0.0.1:8080
+bash verification/live-http.sh
+```
+
+`verification/actors` checks actor lifecycle, queue, cache, and blocked
+invariants. `verification/xstate` checks the breaker machine and conforms the
+7-step recovery trace produced by the Blood engine. `live-http.sh` exercises
+114 real HTTP checks: streams, conditional reads, JSON mode, producers,
+sequencing, forks, delete, close, limits, errors, long-poll, binary SSE, live
+SSE, subscriptions, claims, acks, and JWKS. See
+[`verification/README.md`](../../verification/README.md).
+
+## Live comparison
+
+The repository was compared live against the upstream references on
+2026-12-28:
+
+- **Durable Streams conformance:** the official
+  `@durable-streams/server-conformance-tests@0.3.7` suite ran against the
+  Blood server and the upstream `@durable-streams/server@0.3.9` reference
+  server. Both runs passed 332 tests with 6 skipped (exit 0). The 6 skipped
+  tests are the opt-in reserved subscription API checks; the run did not set
+  `subscriptions: true`. Commands and timeouts are in
+  [`verification/README.md`](../../verification/README.md#live-comparison).
+- **XState differential:** `verification/xstate_live_diff.mjs` ran all 176
+  cases from `xstate/conformance_tests.blood` against live
+  `xstate@6.0.0-beta.15` under a simulated clock. Result: 176 passed, 0 failed.
+- **Upstream docs:** the Rivet actor docs, Blood for Golem book, Durable
+  Streams `PROTOCOL.md`, and the `xstate@6.0.0-beta.15` package's bundled
+  `docs/` directory were compared on the same date. The public
+  `https://stately.ai/docs/xstate` page rendered v5 docs on that date, so the
+  beta.15 package docs are the version-specific reference.
 
 ## Differential conformance for xstate
 
 `xstate/conformance_tests.blood` contains 176 differential cases whose
 expected values, context, status, output, and execution traces were captured
-from `xstate@6.0.0-beta.15` running under a simulated clock. The differential
-harness lives outside the package in `~/.capy/work/xstate-v6-study/`.
+from `xstate@6.0.0-beta.15` running under a simulated clock. The live
+harness is [`verification/xstate_live_diff.mjs`](../../verification/xstate_live_diff.mjs).
 
 When changing the xstate engine, run `blood test xstate` and check that the
 conformance cases still pass. If you intentionally change semantics, update
@@ -78,7 +129,8 @@ the captured expectations with a clear explanation in the change.
 - Keep `verify_tests.blood` test-only; do not add `verify` as a runtime
   dependency.
 - For stream/server tests, use `http.Call.Loopback` and
-  `DurableStreamsApp`/`DurableStreamsExchange` to avoid sockets.
+  `DurableStreamsApp`, or `DurableStreamsShared.New` with
+  `DurableStreamsExchange`, to avoid sockets.
 - For deterministic time, pass `now_ms` explicitly; use `std.sys.Clock.Test`
   where the HTTP layer needs a clock.
 - For new `pkg/verify` models, add a conformance SUT over the real
@@ -86,8 +138,13 @@ the captured expectations with a clear explanation in the change.
   catches.
 - For workflow tests, cover replay (the effect is not called again), sleep and
   signal wakeups, version/input pinning, and saga compensation order.
+- For actor tests, cover replay, FIFO queueing, waits, promises, snapshots,
+  cache invalidation, schedules, forks, idempotency, retry policies, schema
+  validation and file recovery.
 - For xstate tests, cover JSON round-tripping, guards/actions, actor timers,
   rejections, and Mermaid output.
+- For parity tests, cover parsing, validation, fingerprint stability, drift
+  and malformed contracts.
 
 ## Benchmarks
 
@@ -101,7 +158,7 @@ each package README.
 - [ ] `blood check` passes.
 - [ ] `blood test` passes (or the affected package-specific suite passes).
 - [ ] `blood lint` exits 0.
-- [ ] `blood run examples` still runs all four demos.
+- [ ] `blood run examples` still runs all five demos.
 - [ ] New public APIs are documented in the package README and the matching
       guide under `docs/guides/`.
 - [ ] Relative Markdown links in docs and skills resolve.

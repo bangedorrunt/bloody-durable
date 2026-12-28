@@ -1,6 +1,6 @@
 namespace examples
 
-pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, durable.stream.StreamError, durable.execution.EngineError, xstate.MachineError } {
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, durable.stream.StreamError, durable.execution.EngineError, durable.actors.ActorError, xstate.MachineError } {
     std.sys.Stdio.eprintln("== durable.stream ==")
     stream_demo()?
     provide { durable.stream.DurableStreamsApp("", [7u8; 32], "http://local"), http.Call.Loopback, http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } {
@@ -10,6 +10,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, durab
     execution_demo()?
     std.sys.Stdio.eprintln("== durable.workflow ==")
     workflow_demo()?
+    std.sys.Stdio.eprintln("== durable.actors ==")
+    actors_demo()?
     std.sys.Stdio.eprintln("== xstate ==")
     xstate_demo()?
 }

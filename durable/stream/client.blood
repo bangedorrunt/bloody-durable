@@ -354,8 +354,8 @@ fn apply_sse_control(move outcome: ReadOutcome, sse_body: str) -> ReadOutcome {
             in_control = true
             continue
         }
-        if in_control && std.text.starts_with(line.clone(), "data: ") {
-            let payload: str = line[6..].clone()
+        if in_control && std.text.starts_with(line.clone(), "data:") {
+            let payload: str = if std.text.starts_with(line.clone(), "data: ") { line[6..].clone() } else { line[5..].clone() }
             let parsed: Option<std.json.Value> = try { Option.Some<std.json.Value>(std.json.Value.parse(payload)?) } catch {
                 std.json.Bad { .. } => Option.None<std.json.Value>,
             }

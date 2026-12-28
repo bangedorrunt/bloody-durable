@@ -1,0 +1,44 @@
+//! durable.actors demo: calls, idempotency, read-only cache, fork and retry.
+
+namespace examples
+
+fn demo_parse_u64(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s.clone())? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+fn actor_demo_handler(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+    if ctx.method == "add" {
+        let cur: u64 = demo_parse_u64(ctx.state.clone(), 0u64)
+        let by: u64 = demo_parse_u64(ctx.input.clone(), 0u64)
+        ctx.set_state("${cur + by}")
+        return .Ok(ctx.state.clone())
+    }
+    if ctx.method == "flaky" {
+        let attempt: u64 = demo_parse_u64(ctx.input.clone(), 0u64)
+        if attempt >= 3u64 {
+            return .Ok("ok")
+        }
+        return .Err(durable.actors.ActorError.refused("try again"))
+    }
+    .Ok(ctx.state.clone())
+}
+
+pub fn actors_demo() -> Result<(), durable.actors.ActorError> needs { std.sys.Fs, std.sys.Stdio } {
+    let sys: durable.actors.ActorSystem = durable.actors.ActorSystem.new_memory()
+    durable.actors.ActorSystem.register(mut sys, durable.actors.ActorDef.new("Counter", "0"))?
+    let opts: durable.actors.CallOptions = durable.actors.CallOptions.with_key("first")
+    let a: durable.actors.ActorCallResult = durable.actors.ActorSystem.call(mut sys, "Counter", "c1", "add", "2", 1000u64, opts.clone(), actor_demo_handler)?
+    let dup: durable.actors.ActorCallResult = durable.actors.ActorSystem.call(mut sys, "Counter", "c1", "add", "9", 1001u64, opts, actor_demo_handler)?
+    std.sys.Stdio.eprintln("actor call: ${a.output} duplicate=${dup.output}")
+    let ro: durable.actors.CallOptions = durable.actors.CallOptions.read_only(.None)
+    let _ = durable.actors.ActorSystem.call(mut sys, "Counter", "c1", "get", "", 1002u64, ro.clone(), actor_demo_handler)?
+    let cached: durable.actors.ActorCallResult = durable.actors.ActorSystem.call(mut sys, "Counter", "c1", "get", "", 1003u64, ro, actor_demo_handler)?
+    std.sys.Stdio.eprintln("actor read-only cached=${cached.cached} state=${cached.output}")
+    let fork: durable.actors.ActorFork = durable.actors.ActorSystem.fork(mut sys, "Counter", "c1", "c2", 1004u64)?
+    let _ = durable.actors.ActorSystem.call(mut sys, "Counter", fork.actor_id.clone(), "add", "10", 1005u64, durable.actors.CallOptions.default(), actor_demo_handler)?
+    std.sys.Stdio.eprintln("actor fork c1=${durable.actors.ActorSystem.state_of(sys, "Counter", "c1")?} c2=${durable.actors.ActorSystem.state_of(sys, "Counter", "c2")?}")
+    .Ok(())
+}

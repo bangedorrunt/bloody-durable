@@ -1,162 +1,197 @@
-# Rivet concepts mapped to bloody-durable
+# Rivet docs and guides mapped to bloody-durable
 
-The guides and APIs here are informed by [Rivet's documentation](https://rivet.dev/docs/),
-especially [actors and workflows](https://rivet.dev/docs/actors/workflows/)
-and the [guides](https://rivet.dev/guides/). This page translates the Rivet
-concepts and guide topics into the Blood packages in this repository.
+These packages follow the shapes in [Rivet's documentation](https://rivet.dev/docs/)
+and [guides](https://rivet.dev/guides/): stateful actors, durable steps,
+replayable workflows, schedules, realtime streams, and human-in-the-loop
+signals. The pinned source and contract status live in
+[`parity/contract.json`](../../parity/contract.json).
 
-The short version: `bloody-durable` keeps the durable-workflow shape and
-protocol ideas, but it is a library, not a hosted platform. There is no
-control plane, no JavaScript runtime, no SQLite actor database, and no
-built-in network actor mesh. Engines are deterministic, time is passed in as
-`now_ms`, and storage is in-memory or file-backed.
+This repository is a library, not a hosted platform. It has no control plane,
+dashboard, JavaScript runtime, per-actor SQLite database, or network actor
+mesh. Engines are deterministic, time is passed in as `now_ms`, and storage is
+in memory or file-backed. The contract tracks one Rivet surface,
+`execution.leases-parks`, as `full`; the other topics below are adapted
+library features with the limits stated here.
+
+## Rivet docs page map
+
+| Rivet docs page | Local task | Where to start | Difference |
+| --- | --- | --- | --- |
+| Actors overview and quickstart | Define an actor type and call it by type and key | [Durable actors guide](durable-actors.md#actor-quick-start) | Plain Blood handler and `ActorDef`, not `actor(...)` in TypeScript. |
+| Actions | `ActorSystem.call`, `action`, `send`; nested action names as method strings such as `users.add` | [Durable actors guide](durable-actors.md#call-verbs) | One call runs at a time and later calls queue. Rivet actions can run in parallel and interleave at `await`. |
+| Keys, input, state | `ActorDef.new`, `actor_id`, `ActorCtx.state`, `ActorCtx.input`, `set_state` | [Durable actors guide](durable-actors.md#model) | State is a string in memory or `actors.json`, not a SQLite database. Build compound keys as strings or a typed key prefix. |
+| Errors and types | `ActorError` codes, `Result`, `Refined` input checks | [Durable actors guide](durable-actors.md#retries) | There is no `UserError` metadata type; use error codes and JSON in `ActorError.message`. |
+| Events, connections, realtime | `durable.stream` append, catch-up, long-poll, SSE, and subscriptions | [Durable streams guide](durable-streams.md) | No WebSocket layer or `connect()` broadcast. Use SSE, long-poll, or host HTTP routes. |
+| Schedule | `ActorSystem.schedule_call`, `cancel_schedule`, `tick`; cron via `durable.execution` | [Durable actors guide](durable-actors.md#schedules) and [Recipes: cron](recipes.md#scheduled-cron-jobs) | Explicit `now_ms` drives calls. No timezone-aware actor cron binding. |
+| Workflows | `WorkflowDef`, `WfCtx`, `run_workflow`, `run_registered`, `run_workflow_saga` | [Durable workflows guide](durable-workflows.md) | One worker pass per `run_workflow` call. A scheduler drives sleeps and wakes. |
+| Lifecycle | `ActorSystem.register`, `create`, `delete`, `view`, `revert`, blocked actors | [Durable actors guide](durable-actors.md#read-and-inspect) | No `onWake`, `onSleep`, `onDestroy`, or connection hooks. Register before calls; read or delete actors explicitly. |
+| Fork | `ActorSystem.fork` to an explicit new id | [Durable actors guide](durable-actors.md#snapshots-updates-and-forks) | Copy fork only. Hosted phantom routing is `not_hosted`. |
+| Testing | `blood test`, examples, `durable/actors/verify_tests.blood`, `durable/stream/verify_tests.blood` | [Testing and verification](testing-and-verification.md) | Blood tests and model/property checks, not the `rivetkit` test harness. |
+| Request handlers, HTTP server, requests | Host `http` server; `durable.stream.DurableStreamsApp` or `DurableStreamsExchange` for stream routes | [Durable streams guide](durable-streams.md#http-server) | Actor HTTP endpoints and gateways are not generated. Bind routes to actor calls or workflow functions yourself. |
+| Authentication, JWT, permissions, CORS | Embedding HTTP server and subscription bearer tokens/JWKS | [Durable streams guide](durable-streams.md#subscriptions-and-webhooks) | Stream-level auth, JWT issuance, custom CORS policy, and multi-tenant policies are host concerns; the stream server sends the protocol CORS and security headers. Subscription claim/callback tokens and webhook signatures are included. |
+| SQLite, Drizzle, profiling | Host database behind journaled effects; actor state and file-backed streams | [Durable execution guide](durable-execution.md#journal-and-recovery) | No SQLite database per actor. Put SQL work behind `ctx.step` or `host_call` for replay safety. |
+| Durable agents, agent SDKs, secure code execution, MCP | Plain Blood handlers plus `durable.workflow`, `durable.stream`, and `xstate` | [Recipes](recipes.md) and [Upstream docs parity](upstream-parity.md) | No hosted agent runtime, model gateway, sandbox, or MCP service. |
+| Deploy, workers, pools, limits, observability | Build a Blood binary; choose memory or file storage; use event and history queries | [Getting started](getting-started.md) and [Durable execution guide](durable-execution.md) | No cloud control plane, dashboard, or autoscaling pool. |
+| Registry and configuration | Register definitions in code with `ActorDef`, `WorkflowDef`, and `setup` | [Durable actors guide](durable-actors.md) and [Durable workflows guide](durable-workflows.md) | No external registry config file or hosted routing. |
+
+## Rivet guide topics
+
+Rivet's 37 guides fall into these groups. Use the linked local guide to build
+the same kind of app in Blood.
+
+| Rivet guide group | Guides in this group | Local starting point |
+| --- | --- | --- |
+| Agents | durable AI agents, personal agent, subagents, multi-agent system, agent workflows, AI workflows | [Durable workflows guide](durable-workflows.md), [XState guide](xstate.md), [Recipes](recipes.md). Put model HTTP calls in journaled steps; no built-in LLM or tool SDK. |
+| Agent coordination | agent-to-agent, agent schedules, branch conversations | `durable.actors` calls and queues, workflow signals, `durable.stream` streams. There is no network actor mesh or hosted RPC. |
+| Workflows and background jobs | workflows, cron jobs, webhook delivery | [Durable workflows guide](durable-workflows.md), [Durable execution guide](durable-execution.md), [Recipes: cron](recipes.md#scheduled-cron-jobs) |
+| Realtime and multiplayer | chat room, collaborative text editor, games and multiplayer apps | [Durable streams guide](durable-streams.md#sse) with JSON mode, SSE, subscriptions, and `xstate` for local state. No WebSocket transport or presence service. |
+| Human-in-the-loop and webhooks | human-in-the-loop, handle webhooks, webhook delivery, connect Slack/Discord/GitHub/Linear | [Recipes: approval](recipes.md#human-in-the-loop-approval), [Recipes: webhooks](recipes.md#reliable-webhook-fan-out). Write connectors as Blood HTTP functions and journaled steps. |
+| Coding agents and sandboxes | run Claude Code, run Codex, run OpenCode, run AMP, agent sandboxes | No local guide. Host the runtime outside these packages and call it through a durable step. |
+| Data and multi-tenant apps | per-tenant database, app examples | `durable.stream` stream paths, actor type/id keys, actor state, or a host database behind journaled steps. No per-actor SQLite. |
 
 ## Concept map
 
-| Rivet concept or guide topic | In bloody-durable | Where to start |
+| Rivet concept or topic | In bloody-durable | Where to start |
 | --- | --- | --- |
-| Actors as stateful, addressable units | `xstate.ActorSystem` for in-process deterministic actors; `durable.stream` for event streams; `durable.execution` for leased runs | [XState guide](xstate.md), [Durable streams guide](durable-streams.md) |
-| Workflows with durable steps | `durable.workflow` (`WorkflowDef`, `WfCtx.step`, `run_workflow`) on top of `durable.execution` | [Durable workflows guide](durable-workflows.md) |
-| Durable steps and replay | `WfCtx.step` / `RunCtx.step` journaled effects; `run_effect`; replay divergence detection | [Durable workflows guide](durable-workflows.md), [Durable execution guide](durable-execution.md) |
-| Sleeps and durable timers | `WfCtx.sleep`, `RunCtx.park`, `Engine.park_until`, `tick`, `recover`; `xstate` virtual timers for statecharts | [Durable execution guide](durable-execution.md), [XState guide](xstate.md) |
-| Signals and human-in-the-loop approvals | `signal_workflow` + `WfCtx.wait_for`; `Engine.signal` + `RunCtx.await_signal` | [Recipes: approval](recipes.md#human-in-the-loop-approval) |
-| Cron jobs and scheduled runs | `parse_cron`, `next_after_ms`, `plan_cron_tick`, `fire_key`; drive runs with `execute_run`/`tick` | [Recipes: cron](recipes.md#scheduled-cron-jobs) |
-| Realtime streams and SSE | `durable.stream` live SSE (`DurableStreamsExchange`, `http.serve_exchange`, `Client.sse`) | [Durable streams guide](durable-streams.md), [Recipes: SSE](recipes.md#realtime-stream-over-http-and-sse) |
-| Webhooks and event fan-out | `durable.stream` `__ds` subscriptions: `pull-wake` and Ed25519-signed `webhook` delivery | [Durable streams guide](durable-streams.md), [Recipes: webhooks](recipes.md#reliable-webhook-fan-out) |
-| Queues and append-only logs | `durable.stream` streams, offsets, producers, forks, TTL, subscriptions | [Durable streams guide](durable-streams.md) |
-| State machines and statecharts | `xstate` JSON machines, guards, actions, parallel/history/choice states, actors | [XState guide](xstate.md) |
-| Crash recovery | File-backed `durable.execution.Engine` journal snapshots + per-run `durable.stream` journal streams; `recover` | [Recipes: crash recovery](recipes.md#crash-recovery-and-replay) |
-| Retries and backoff | `BackoffPolicy` (`Fixed`, `Exponential`), `plan_retry`, `step_retry`, workflow retry policy | [Durable execution guide](durable-execution.md) |
-| Leases and fencing | `Engine.claim`, `heartbeat`, `settle`, `expire_lease`, `reconcile`, generation fences | [Durable execution guide](durable-execution.md) |
-| Saga compensation | `rollback_checkpoint`, `run_workflow_saga`, `plan_saga_rollback` | [Durable workflows guide](durable-workflows.md) |
-| Observability and history | `Engine.events_for`, `Engine.effects_for`, `workflow_history`, `ActorSystem` records | [Durable execution guide](durable-execution.md), [XState guide](xstate.md) |
-| Deployment and hosting | Build a Blood binary; choose in-memory or file-backed storage; embed the HTTP server; terminate TLS in front | [Getting started](getting-started.md), [Durable streams guide](durable-streams.md) |
+| Actor as a stateful, addressable unit | `durable.actors` for Golem-shaped durable actors; `xstate.ActorSystem` for in-process statechart actors | [Durable actors guide](durable-actors.md), [XState guide](xstate.md) |
+| Actions and keys | `ActorSystem.call`, `action`, `send`; `(actor_type, actor_id)` names one actor | [Durable actors guide](durable-actors.md#call-verbs) |
+| Workflows with durable steps | `durable.workflow` on `durable.execution` | [Durable workflows guide](durable-workflows.md) |
+| Durable steps and replay | `WfCtx.step` / `RunCtx.step` journaled effects; `run_effect`; `ActorCtx.durable_step` for actors | [Durable workflows guide](durable-workflows.md#replay-and-pinning), [Durable execution guide](durable-execution.md#journal-and-recovery) |
+| Sleeps and timers | `WfCtx.sleep`, `RunCtx.park`, `Engine.park_until`, `tick`, `recover`; XState virtual timers | [Durable execution guide](durable-execution.md), [XState guide](xstate.md#timers-invoke-routes-and-rejections) |
+| Signals and approvals | `signal_workflow` + `WfCtx.wait_for`; `Engine.signal` + `RunCtx.await_signal`; actor promises | [Recipes: approval](recipes.md#human-in-the-loop-approval) |
+| Cron and schedules | `parse_cron`, `next_after_ms`, `plan_cron_tick`, `fire_key`; `ActorSystem.schedule_call` | [Recipes: cron](recipes.md#scheduled-cron-jobs), [Durable actors guide](durable-actors.md#schedules) |
+| Realtime streams and SSE | `durable.stream` live SSE with `DurableStreamsExchange`, `http.serve_exchange`, `Client.sse` | [Durable streams guide](durable-streams.md#sse) |
+| Webhooks and fan-out | `__ds` subscriptions: `pull-wake` workers and Ed25519-signed `webhook` delivery | [Durable streams guide](durable-streams.md#subscriptions-and-webhooks) |
+| Queues and logs | `durable.stream` offsets, producers, forks, TTL, subscriptions; actor FIFO call queue | [Durable streams guide](durable-streams.md), [Durable actors guide](durable-actors.md#call-verbs) |
+| State machines | `xstate` JSON machines, guards, actions, parallel/history/choice states | [XState guide](xstate.md) |
+| Crash recovery | File-backed `durable.execution.Engine` journal snapshots and per-run stream logs; `recover` | [Recipes: crash recovery](recipes.md#crash-recovery-and-replay) |
+| Retries and backoff | `BackoffPolicy`, `plan_retry`, `step_retry`, workflow retry policy, actor retry policies | [Durable execution guide](durable-execution.md#retries-and-backoff) |
+| Leases and fencing | `Engine.claim`, `heartbeat`, `settle`, `expire_lease`, `reconcile`, generation fences | [Durable execution guide](durable-execution.md#engine-level-leases-and-fences) |
+| Saga compensation | `rollback_checkpoint`, `run_workflow_saga`, `plan_saga_rollback` | [Durable workflows guide](durable-workflows.md#saga-rollback) |
+| History and observability | `Engine.events_for`, `Engine.effects_for`, `workflow_history`, `ActorSystem.history` | [Durable execution guide](durable-execution.md#journal-and-recovery) |
+| Hosting and deployment | Build a Blood binary; choose memory or file storage; embed HTTP; terminate TLS in front | [Getting started](getting-started.md), [Durable streams guide](durable-streams.md#limits-and-notes) |
 
-## Rivet guide topics adapted
+## Quick start shaped like Rivet
 
-### Quickstart and local development
+```blood
+fn parse_u64(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s.clone())? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
 
-Rivet's docs start with a project and a local runtime. Here, the equivalent is
-a Blood workspace with the packages as dependencies:
+fn counter(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+    let cur: u64 = parse_u64(ctx.state.clone(), 0u64)
+    let by: u64 = parse_u64(ctx.input.clone(), 0u64)
+    ctx.set_state("${cur + by}")
+    .Ok(ctx.state.clone())
+}
 
-```sh
-export PATH="$HOME/.blood/bin:$PATH"
-blood check
-blood test
-blood run examples
+provide { std.sys.MemFs } {
+    let sys: durable.actors.ActorSystem = durable.actors.ActorSystem.new_memory()
+    durable.actors.ActorSystem.register(
+        mut sys, durable.actors.ActorDef.new("Counter", "0"))?
+    let result: durable.actors.ActorCallResult = durable.actors.ActorSystem.call(
+        mut sys, "Counter", "room-1", "add", "42", 1000u64,
+        durable.actors.CallOptions.default(), counter)?
+}
 ```
 
-See [Getting started](getting-started.md) for dependency snippets and the
-`Package` grants needed for the transitive `http` tree.
+The local pattern for durable work is:
 
-### Workflows
+1. **Define the actor or workflow.** Register an `ActorDef` and a handler, or
+   write `fn hello(mut ctx: durable.workflow.WfCtx) -> Result<str, str>`.
+2. **Make effects durable.** Use `ctx.step` for workflow steps, `run_effect`
+   for low-level effects, or `ActorCtx.host_call` / `durable_step` for actor
+   calls. Replays return recorded results and reject changed input.
+3. **Persist.** Use `Engine.new_file(root)` for runs and journals, or
+   `ActorSystem.new_file(root)` for actors. `durable.stream.Engine.new_file`
+   persists streams.
+4. **Drive time and wakes.** Call `execute_run` or `run_workflow` again at or
+   after `until_ms`, or use `tick` and `recover`. Actor waits resume with
+   `tick`, `resume`, or `drain`.
+5. **Expose progress.** Append workflow or actor progress to a stream and
+   serve it with SSE or long-poll. Clients resume from `next_offset`.
 
-Rivet's [workflows guide](https://rivet.dev/docs/actors/workflows/) describes
-workflows as durable, replayable functions with steps, sleeps, and signals.
-`durable.workflow` mirrors that shape:
+## Workflows and background jobs
 
-- Define a workflow with `workflow_def` and optional version/attempt/retry
-  overrides.
-- Write a handler `fn(mut WfCtx) -> Result<str, str>`.
-- Use `ctx.step` for journaled effects, `ctx.sleep` for durable waits,
-  `ctx.wait_for` for signals, and `ctx.rollback_checkpoint` for saga
-  compensation.
-- Drive the workflow with `run_workflow`, `run_registered`, or
-  `run_workflow_saga`.
+Rivet's [workflows page](https://rivet.dev/docs/actors/workflows/) defines a
+workflow Actor with a `run` function and recorded steps. `durable.workflow`
+mirrors the durable execution shape:
 
-The main difference is that `run_workflow` is a single worker pass. Your
-scheduler decides when to call it again for sleeping runs or due wakes. See
+- Define a workflow with `workflow_def` and override version, attempts, or
+  retry with `WorkflowDef.with_version`, `with_max_attempts`, and `with_retry`.
+- Write `fn(mut WfCtx) -> Result<str, str>`. Use `ctx.step` for journaled
+  effects, `ctx.sleep` for durable waits, `ctx.wait_for` for signals, and
+  `ctx.rollback_checkpoint` for compensation.
+- Run with `run_workflow`, `run_registered`, or `run_workflow_saga`.
+- Read progress with `query_workflow` or `workflow_history`.
+
+The main difference: `run_workflow` is one worker pass. Your scheduler calls
+it again for sleeping runs or due wakes. See the
 [Durable workflows guide](durable-workflows.md).
 
-### Durable steps and replay
+## Realtime and streams
 
-Rivet's durable execution model records step results and replays them on
-recovery. Here, every `WfCtx.step` / `RunCtx.step` is a journaled effect keyed
-by `(run_key, step)`. A replay returns the recorded output without calling the
-effect again, replays recorded failures as failures, and fails on changed
-input. The lower-level `run_effect` exposes the same behavior directly.
-
-### Realtime and streams
-
-Rivet's realtime guides cover streaming updates to clients. Here,
-`durable.stream` provides:
+Rivet's realtime guides push updates to clients. `durable.stream` provides:
 
 - Catch-up, long-poll, and SSE reads.
-- Live SSE via `DurableStreamsExchange` and `http.serve_exchange`.
+- Live SSE with `DurableStreamsExchange` and `http.serve_exchange`.
 - A typed `Client` over `http.Call`.
-- Forked streams, JSON mode, producers, and TTL.
+- JSON mode, producers, forks, TTL, and the `__ds` subscription control plane.
 
-There is no WebSocket layer in the package; use SSE or the HTTP protocol
-directly. See [Durable streams guide](durable-streams.md).
+The package has no WebSocket layer. Use SSE or the HTTP protocol directly. See
+the [Durable streams guide](durable-streams.md).
 
-### Cron
+## Cron, approvals, and webhooks
 
-Rivet's cron guide schedules recurring work. Here, `durable.execution`
-provides pure 5-field cron parsing and tick planning:
-
-- `parse_cron` parses the expression.
-- `next_after_ms` / `latest_at_or_before_ms` compute ticks.
-- `plan_cron_tick` applies `.Latest` or `.Skip { grace_ms }`.
-- `fire_key` gives each tick a deterministic run key.
-
-Your process owns the scheduler loop and `last_fired_ms` state. See
-[Recipes: cron](recipes.md#scheduled-cron-jobs).
-
-### Human-in-the-loop
-
-Rivet's human-in-the-loop guides wait for an external decision. Here, use a
-workflow signal:
-
-- Handler calls `ctx.wait_for("approve", deadline_ms)`.
-- The run returns `Sleeping` with `until_ms`.
-- An external caller invokes `signal_workflow(e, key, "approve", payload, now_ms)`.
-- The scheduler calls `run_workflow` again to resume.
-
-For lower-level runs, use `Engine.signal` and `RunCtx.await_signal`. See
-[Recipes: approval](recipes.md#human-in-the-loop-approval).
-
-### Webhooks
-
-Rivet's webhook guides deliver events to external services. Here,
-`durable.stream` subscriptions support:
-
-- `pull-wake` subscriptions that write wake records to a wake stream for
-  workers to claim/ack/release.
-- `webhook` subscriptions with Ed25519-signed callbacks, retry with backoff, and
-  auto-ack when the callback returns `{"done":true}`.
-
-Stream-level authorization and TLS are left to the embedding server. See
-[Durable streams guide](durable-streams.md).
-
-### State machines and actors
-
-Rivet actors are addressable stateful units. The closest pure-Blood building
-block is `xstate.ActorSystem`: deterministic, host-driven actors with
-mailboxes, spawn/invoke, virtual timers, `sendTo`, `emit`, and recorded
-effects. It is not a network actor runtime; pair it with `durable.stream` or
-`durable.execution` if you need durable transport or crash recovery.
+- **Cron:** parse with `parse_cron`, plan with `next_after_ms` or
+  `latest_at_or_before_ms`, apply `.Latest` or `.Skip { grace_ms }` with
+  `plan_cron_tick`, and key each tick with `fire_key`. The process owns the
+  loop and `last_fired_ms`. See
+  [Recipes: cron](recipes.md#scheduled-cron-jobs).
+- **Human-in-the-loop:** a workflow handler calls `ctx.wait_for("approve",
+  deadline_ms)` and returns `Sleeping` with `until_ms`. A caller signals with
+  `signal_workflow`. Lower-level runs use `Engine.signal` and
+  `RunCtx.await_signal`; actors use promises and `complete_promise` or
+  `deliver_webhook`. See
+  [Recipes: approval](recipes.md#human-in-the-loop-approval).
+- **Webhooks:** `pull-wake` subscriptions write wake records to a wake stream
+  for claim/ack/release workers. `webhook` subscriptions send Ed25519-signed
+  callbacks with retry and auto-ack on `{"done":true}`. Stream-level auth and
+  TLS stay in the embedding server. See
+  [Recipes: webhooks](recipes.md#reliable-webhook-fan-out).
 
 ## What is intentionally not ported
 
-- A hosted control plane, dashboard, or cloud runtime.
-- A JavaScript/TypeScript execution environment or arbitrary expression
-  evaluation. `xstate` expressions are JSON AST values.
-- SQLite-backed actor storage or a built-in database layer. Use the
-  file-backed engines or provide your own storage around the engines.
-- A network actor mesh or RPC layer. Use `durable.stream` HTTP/SSE or your own
-  transport.
-- Built-in TLS, authentication, or stream-level authorization. The HTTP layer
-  is the seam; terminate TLS in front or wrap the server.
+- A hosted control plane, dashboard, registry file, or cloud runtime.
+- A JavaScript or TypeScript execution environment. XState expressions are
+  JSON AST values. Blood handlers are plain functions.
+- SQLite-backed per-actor storage or a built-in SQL layer. Use file-backed
+  engines or a host database behind journaled effects.
+- A hosted actor HTTP gateway, actor WebSocket connections, request handlers,
+  or an agent runtime. Bind your own HTTP server to the actor runtime and
+  workflow functions.
+- Built-in TLS, JWT issuance, CORS, authentication, or stream-level
+  authorization. `durable.stream` ships subscription bearer tokens, JWKS, and
+  webhook signatures; the host owns stream auth and TLS.
 - Observables, framework adapters, the XState inspector, SCXML, and
   `xstate/store`.
+- The `rivetkit` client SDK, runtime, and deployment commands.
 
-## Choosing the closest equivalent
+## Choose the closest equivalent
 
 | You are building... | Start with |
 | --- | --- |
+| Addressable durable actors with call, action, and send verbs | `durable.actors` |
 | A durable multi-step job with retries and crash recovery | `durable.workflow` |
 | A low-level leased worker or custom scheduler | `durable.execution` |
 | An event log, journal, SSE feed, or webhook fan-out | `durable.stream` |
-| A UI/agent/process state machine with guards and timers | `xstate` |
+| A UI, agent, or process state machine with guards and timers | `xstate` |
 | A workflow that also exposes live progress to clients | `durable.workflow` + `durable.stream` |
-| A statechart whose transitions should be durable side effects | `xstate` for the model + `durable.execution`/`durable.workflow` for effects |
+| An actor with durable stream reader/writer I/O | `durable.actors` + `durable.stream` |
+| A statechart whose transitions should be durable side effects | `xstate` for the model + `durable.execution` or `durable.workflow` for effects |
+
+For the full surface status and gaps across all four projects, read
+[Upstream docs parity](upstream-parity.md).

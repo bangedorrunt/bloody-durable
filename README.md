@@ -5,14 +5,17 @@ standard library and the first-party `http` package. No Rust, C, or FFI.
 
 | Package | What it is | Tests | Verify models | Benchmarks |
 | --- | --- | ---: | --- | ---: |
-| [`durable.stream`](durable/stream/README.md) | Durable Streams protocol engine, live SSE HTTP server layers and typed client | 56 | 2 (`StreamSpec`, `SubSpec`), 10 planted bugs | 7 |
+| [`durable.stream`](durable/stream/README.md) | Durable Streams protocol engine, live SSE HTTP server layers and typed client | 62 | 2 (`StreamSpec`, `SubSpec`), 10 planted bugs | 7 |
 | [`durable.execution`](durable/execution/README.md) | Runs, leases, generation fences, retries, parks, signals, cron, journal and runtime | 73 | 3 (`FenceSpec`, `ParkSpec`, `EffectSpec`), 19 planted bugs | 12 |
 | [`durable.workflow`](durable/workflow/README.md) | Rivet-workflows-shaped API: definitions, registry, actions, `run(ctx)`, replay, saga rollback, history | 20 | 1 (`WfSpec`), 10 planted bugs | 6 |
-| [`xstate`](xstate/README.md) | Blood-native XState v6 core: statechart engine, JSON machines, deterministic actor system, verify model, Mermaid | 287 | 1 (`MachineModel`), 3 planted bugs | 4 |
+| [`durable.actors`](durable/actors/README.md) | Golem-shaped durable actors: Rivet call verbs, FIFO queue, replay, snapshots, promises, schedules, retries, forks | 26 | 1 (`ActorSpec`), 6 planted bugs | — |
+| [`xstate`](xstate/README.md) | Blood-native XState v6 core: statechart engine, JSON machines, deterministic actor system, verify model, Mermaid | 290 | 1 (`MachineModel`), 3 planted bugs | 4 |
+| [`parity`](parity/README.md) | Versioned upstream sync contract for Golem, Rivet Actors, Durable Streams and XState | 4 | — | — |
 
-All 436 tests pass, all 7 `pkg/verify` models pass exhaustive safety and
-conformance over the real code, and all 42 planted bugs are caught by
-`verify.breaks`.
+All 475 tests pass, all 8 `pkg/verify` models pass exhaustive safety and
+conformance over the real code, and all 48 planted bugs are caught by
+`verify.breaks`. The sync contract lives in
+[`parity/contract.json`](parity/contract.json).
 
 ## Documentation
 
@@ -22,10 +25,15 @@ conformance over the real code, and all 42 planted bugs are caught by
   workspace, and choose a package.
 - [Durable streams](docs/guides/durable-streams.md),
   [durable execution](docs/guides/durable-execution.md),
-  [durable workflows](docs/guides/durable-workflows.md), and
+  [durable workflows](docs/guides/durable-workflows.md),
+  [durable actors](docs/guides/durable-actors.md), and
   [XState](docs/guides/xstate.md) — package guides.
-- [Rivet mapping](docs/guides/rivet-mapping.md) — Rivet concepts and guide
+- [Rivet mapping](docs/guides/rivet-mapping.md) — Rivet actor docs and guide
   topics translated to these Blood APIs.
+- [Golem mapping](docs/guides/golem-mapping.md) — Golem 1.6 / Blood for Golem
+  docs mapped to actors, stream reader/writer, workflows, and host seams.
+- [Upstream docs parity](docs/guides/upstream-parity.md) — all 21 tracked
+  surfaces, status values, upstream guide links, and known gaps.
 - [Recipes](docs/guides/recipes.md) — workflows, approvals, cron, SSE,
   webhooks, recovery, and statecharts.
 - [Testing and verification](docs/guides/testing-and-verification.md) — test
@@ -45,10 +53,11 @@ blood run examples
 blood build examples_server -o ./durable-server
 ```
 
-`blood run examples` runs the four package demos plus a loopback HTTP
+`blood run examples` runs the five package demos plus a loopback HTTP
 client/server round trip. `durable-server` serves the Durable Streams HTTP
 protocol on `127.0.0.1:8080` (in-memory engine) with live SSE via
-`DurableStreamsExchange` and `http.serve_exchange`; try
+`DurableStreamsShared.New`, `DurableStreamsWorker`, a `http.WorkerPool`,
+`DurableStreamsExchange`, and `http.serve_exchange`; try
 `curl -N 'http://127.0.0.1:8080/demo?offset=now&live=sse'`.
 
 ## Packages
@@ -64,12 +73,19 @@ flattening, TTL expiry, opaque sortable offsets and cursors, plus the `__ds`
 subscription control plane (glob stream sets, claim/ack/release with
 generation fencing and lease expiry, Ed25519-signed webhooks with retry and
 auto-ack, JWKS). Ships an in-memory and file-backed engine, an `http.App`
-server layer (`DurableStreamsApp`), a streaming `http.Exchange` layer
-(`DurableStreamsExchange`) for live SSE, and a typed `Client` over
+server layer (`DurableStreamsApp`), shared state (`DurableStreamsShared`), a
+streaming `http.Exchange` layer (`DurableStreamsExchange`) with worker pool
+offload (`DurableStreamsWorker`) for live SSE, and a typed `Client` over
 `http.Call`.
 
 See [durable/stream/README.md](durable/stream/README.md) and the
 [durable streams guide](docs/guides/durable-streams.md).
+
+### durable.stream reader/writer
+
+`DurableReader` and `DurableWriter` add Golem-shaped stream I/O on top of the
+engine: JSON batching, 1 MiB record and 4096 message limits, producer epoch
+bumps, sequence-gap repair and bounded retries.
 
 ### durable.execution
 
@@ -98,6 +114,23 @@ compensation on terminal failure, `query_workflow`, `workflow_history`,
 See [durable/workflow/README.md](durable/workflow/README.md) and the
 [durable workflows guide](docs/guides/durable-workflows.md).
 
+### durable.actors
+
+Golem-shaped durable actors with Rivet verbs (`call`, `action`, `send`,
+schedule, cancel) on plain Blood handlers: single-call FIFO queues, idempotency
+keys, read-only cache with TTL and side-effect blocking, oplog replay for host
+calls and steps, durable sleeps, promises and webhook URLs, count and time
+snapshots, update by snapshot or replay, revert, copy fork, and Golem-shaped
+retry policies with conditions and rules. State persists in memory or one JSON
+snapshot at `<root>/actors.json`.
+
+### parity
+
+A versioned upstream sync contract maps surfaces to Golem, Rivet Actors,
+Durable Streams and XState with pinned versions, local symbols, tests, status
+(`full`, `adapted`, `not_hosted`, `missing`), fingerprint and drift checks.
+Use it to track future upstream changes and review gaps.
+
 ### xstate
 
 A Blood-native port of the core XState v6 statechart semantics: a pure
@@ -121,20 +154,32 @@ honest survives, and property tests:
 
 - `durable.stream`: `StreamSpec` (create/append/close/delete/fork/producer)
   with 6 planted bugs; `SubSpec` (claim/ack/release/fencing/lease) with 4
-  planted bugs; 6 property tests.
+  planted bugs; 7 property tests.
 - `durable.execution`: `FenceSpec` (claim/heartbeat/settle/expire/reconcile/
   cancel) with 8 planted bugs; `ParkSpec` (park/wake/signal/cancel/take) with
   7 planted bugs; `EffectSpec` (replay/divergence/failure/record-once) with 4
   planted bugs; 6 property tests.
 - `durable.workflow`: `WfSpec` (steps/sleep/wake/divergence/version/rollback/
   failed/signal/cancel) with 10 planted bugs; 3 property tests.
+- `durable.actors`: `ActorSpec` (idle/waiting/blocked, queue, cache, blocked
+  refusal) with 6 planted bugs, broken-SUT checks, and 6 property tests.
 - `xstate`: `MachineModel` (statechart exploration over `Machine.step`) with
   conformance SUT over the real `Machine.step`, 3 planted bugs, input-driven
-  initial snapshots, Mermaid rendering tests, and 176 differential conformance
-  cases against XState v6.
+  initial snapshots, Mermaid rendering tests, an independent breaker
+  reference property test, and 176 differential conformance cases against
+  XState v6.
 
 Run them with `blood test durable.stream`, `blood test durable.execution`,
-`blood test durable.workflow`, and `blood test xstate`.
+`blood test durable.workflow`, `blood test durable.actors`, and
+`blood test xstate`. External Stately model checks and live HTTP checks live
+under [`verification/`](verification/README.md).
+
+Live comparison on 2026-12-28 ran the official
+`@durable-streams/server-conformance-tests@0.3.7` suite against this server
+and the upstream `@durable-streams/server@0.3.9` reference server: both
+passed 332 tests with 6 skipped (exit 0). A live `xstate@6.0.0-beta.15`
+differential run over the 176 conformance cases passed all 176. See
+[`verification/README.md`](verification/README.md#live-comparison).
 
 ## Benchmarks
 
@@ -197,10 +242,13 @@ then replay) against one Rust `Loop::recover`.
 - [`examples/main.blood`](examples/main.blood): runs the stream engine demo,
   loopback HTTP client demo, execution runtime demo (steps, signal park/wake,
   cron, effects), workflow demo (registry, steps, signal, saga rollback,
-  history), and xstate demo (JSON machine, pure step, actor system).
+  history), actor demo (calls, idempotency, read-only cache, fork), and xstate
+  demo (JSON machine, pure step, actor system).
+- The parity contract has tests in [`parity/contract_tests.blood`](parity/contract_tests.blood).
 - [`examples/server/main.blood`](examples/server/main.blood): serves the
   Durable Streams HTTP protocol on `127.0.0.1:8080`, including live SSE via
-  `DurableStreamsExchange` and `http.serve_exchange`.
+  `DurableStreamsShared.New`, `DurableStreamsWorker`, a `http.WorkerPool`,
+  `DurableStreamsExchange`, and `http.serve_exchange`.
 
 ```sh
 blood run examples
@@ -215,6 +263,8 @@ Workspace members (this repository):
 Dep { name: "durable.stream", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "durable.execution", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "durable.workflow", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "durable.actors", caps: [.Fs] }
+Dep { name: "parity" }
 Dep { name: "xstate" }
 ```
 
@@ -304,10 +354,13 @@ skills/                  repo-local agent skills
 durable/stream/          protocol engine, server, client, tests, verify, bench, README
 durable/execution/       state, cron, journal, engine, runtime, tests, verify, bench, README
 durable/workflow/        types, ctx, engine, tests, verify, README
+durable/actors/         actor runtime, retry, schema, tests, README
+parity/                 versioned upstream sync contract and tests
 xstate/                  statechart engine, JSON machines, actor system, tests, verify, README
 benchmarks/              all 29 benchmarks for the durable packages
 examples/                runnable demos for all four packages
 examples/server/         runnable Durable Streams HTTP server
+verification/            Stately models, XState trace conform, live HTTP script
 ```
 
 ## License

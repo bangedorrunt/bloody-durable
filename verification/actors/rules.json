@@ -1,0 +1,190 @@
+{
+  "context": {
+    "stateVal": {
+      "min": 0,
+      "max": 12
+    },
+    "blockedAt": {
+      "min": 0,
+      "max": 12
+    },
+    "q0": {
+      "min": 0,
+      "max": 2
+    },
+    "q1": {
+      "min": 0,
+      "max": 2
+    },
+    "cacheLive": "bool",
+    "cacheVal": {
+      "min": 0,
+      "max": 12
+    }
+  },
+  "init": {
+    "stateVal": 0,
+    "blockedAt": 0,
+    "q0": 0,
+    "q1": 0,
+    "cacheLive": false,
+    "cacheVal": 0
+  },
+  "guards": {
+    "idleCall1": "stateVal <= 11",
+    "idleCall2": "stateVal <= 10",
+    "queueCall1": "q1 == 0 && stateVal + q0 + q1 + 1 <= 12",
+    "queueCall2": "q1 == 0 && stateVal + q0 + q1 + 2 <= 12",
+    "canCancel": "q0 != 0",
+    "canComplete": "stateVal + q0 + q1 <= 12"
+  },
+  "actions": {
+    "add1": {
+      "stateVal": "stateVal + 1",
+      "cacheLive": "false",
+      "cacheVal": "0"
+    },
+    "add2": {
+      "stateVal": "stateVal + 2",
+      "cacheLive": "false",
+      "cacheVal": "0"
+    },
+    "clearCache": {
+      "cacheLive": "false",
+      "cacheVal": "0"
+    },
+    "refreshCache": {
+      "cacheLive": "true",
+      "cacheVal": "stateVal"
+    },
+    "rememberBlocked": {
+      "blockedAt": "stateVal"
+    },
+    "enqueue1": {
+      "q0": "q0 == 0 ? 1 : q0",
+      "q1": "q0 == 0 ? q1 : 1"
+    },
+    "enqueue2": {
+      "q0": "q0 == 0 ? 2 : q0",
+      "q1": "q0 == 0 ? q1 : 2"
+    },
+    "dequeueLast": {
+      "q0": "q1 != 0 ? q0 : 0",
+      "q1": "0"
+    },
+    "drain": {
+      "stateVal": "stateVal + q0 + q1",
+      "q0": "0",
+      "q1": "0"
+    }
+  },
+  "fairness": "none",
+  "citations": {
+    "idleCall1": "durable/actors/runtime.blood:579-715",
+    "idleCall2": "durable/actors/runtime.blood:579-715",
+    "queueCall1": "durable/actors/runtime.blood:695-699",
+    "queueCall2": "durable/actors/runtime.blood:695-699",
+    "canCancel": "durable/actors/runtime.blood:855-871",
+    "canComplete": "durable/actors/runtime.blood:525-548",
+    "add1": "durable/actors/runtime.blood:431-473",
+    "add2": "durable/actors/runtime.blood:431-473",
+    "clearCache": "durable/actors/runtime.blood:468",
+    "refreshCache": "durable/actors/runtime.blood:459-466",
+    "rememberBlocked": "durable/actors/runtime.blood:408-426",
+    "enqueue1": "durable/actors/runtime.blood:695-699",
+    "enqueue2": "durable/actors/runtime.blood:695-699",
+    "dequeueLast": "durable/actors/runtime.blood:855-871",
+    "drain": "durable/actors/runtime.blood:525-571"
+  },
+  "rules": [
+    {
+      "id": "NoBlockedMutation",
+      "kind": "never",
+      "when": "in('blocked') && stateVal != blockedAt"
+    },
+    {
+      "id": "NoBlockedQueue",
+      "kind": "never",
+      "when": "in('blocked') && (q0 != 0 || q1 != 0)"
+    },
+    {
+      "id": "CacheMatchesState",
+      "kind": "never",
+      "when": "cacheLive && cacheVal != stateVal"
+    },
+    {
+      "id": "QueueContiguous",
+      "kind": "never",
+      "when": "q1 != 0 && q0 == 0"
+    },
+    {
+      "id": "WithinBounds",
+      "kind": "never",
+      "when": "stateVal > 12 || q0 > 2 || q1 > 2"
+    },
+    {
+      "id": "CanBlock",
+      "kind": "reachable",
+      "then": "in('blocked')"
+    },
+    {
+      "id": "CanQueueTwo",
+      "kind": "reachable",
+      "then": "in('waiting') && q0 != 0 && q1 != 0"
+    },
+    {
+      "id": "NoDeadlock",
+      "kind": "no-dead-ends",
+      "allowFinal": false
+    }
+  ],
+  "assumptions": [
+    "stateVal is bounded at 12 to make the counter model finite; blocking and queueing do not depend on the unmodeled tail.",
+    "The model omits promise and schedule identity because the checked invariants cover actor phase, queue shape, cache validity and blocked refusal."
+  ],
+  "bounds": {
+    "maxStates": 50000
+  },
+  "events": {
+    "CALL1": {
+      "payloads": [
+        {}
+      ]
+    },
+    "CALL2": {
+      "payloads": [
+        {}
+      ]
+    },
+    "SUSPEND": {
+      "payloads": [
+        {}
+      ]
+    },
+    "BLOCK": {
+      "payloads": [
+        {}
+      ]
+    },
+    "READ": {
+      "payloads": [
+        {}
+      ]
+    },
+    "CANCEL": {
+      "payloads": [
+        {}
+      ]
+    },
+    "COMPLETE": {
+      "payloads": [
+        {}
+      ]
+    },
+    "REVERT": {
+      "payloads": [
+        {}
+      ]
+    }
+  }
+}

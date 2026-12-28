@@ -1,0 +1,66 @@
+//! In-invocation retry helpers over the pure retry policy engine.
+
+namespace durable.actors
+
+pub const MAX_RETRY_ATTEMPTS_PER_CALL: u64 = 100000u64
+
+fn retry_about_default(error: str) -> Vec<(str, WhenValue)> {
+    let _ = error
+    []
+}
+
+/// Run work until it answers `.ok`, following `policy`. Each failed attempt is
+/// recorded in `ctx.retry_trace` with the delay the policy chose.
+pub fn ActorCtx.retry_with(mut ctx: ActorCtx, name: str, input: str, policy: RetryPolicy, f: fn(str, u64) -> Result<AttemptResult, ActorError>) -> Result<RetryOutcome, ActorError> {
+    ActorCtx.retry_about(mut ctx, name, input, policy, retry_about_default, f)
+}
+
+/// Like `retry_with`, with `about_fn` mapping the failure text to properties
+/// that policy conditions can inspect.
+pub fn ActorCtx.retry_about(mut ctx: ActorCtx, name: str, input: str, policy: RetryPolicy, about_fn: fn(str) -> Vec<(str, WhenValue)>, f: fn(str, u64) -> Result<AttemptResult, ActorError>) -> Result<RetryOutcome, ActorError> {
+    let each_attempt: u64 = 1u64
+    let elapsed_ms: u64 = 0u64
+    let seed: u64 = ctx.now_ms ^ (ctx.call_key.len() * 131u64)
+    while each_attempt <= MAX_RETRY_ATTEMPTS_PER_CALL {
+        match f(input.clone(), each_attempt) {
+            .Ok(result) => {
+                if result.ok {
+                    return .Ok(.Succeeded { value: result.output, attempts: each_attempt })
+                }
+                let about: Vec<(str, WhenValue)> = [("attempt", .Integer { value: each_attempt.to_i64() })]
+                for prop in about_fn(result.error.clone()) {
+                    about.push(prop.clone())
+                }
+                match retry_delay(policy.clone(), each_attempt, elapsed_ms, about, seed) {
+                    .Retry { delay_ms, next_attempt, .. } => {
+                        ctx.retry_trace.push(RetryTraceEntry {
+                            name: name.clone(),
+                            attempt: each_attempt,
+                            delay_ms,
+                            outcome: "retry:${result.error}".clone(),
+                        })
+                        elapsed_ms = if elapsed_ms > std.u64.MAX - delay_ms { std.u64.MAX } else { elapsed_ms + delay_ms }
+                        if next_attempt <= each_attempt {
+                            return .Ok(.BadPolicy { reason: "retry attempt did not advance", attempts: each_attempt })
+                        }
+                        each_attempt = next_attempt
+                    },
+                    .GiveUp { reason, attempts } => {
+                        ctx.retry_trace.push(RetryTraceEntry {
+                            name: name.clone(),
+                            attempt: each_attempt,
+                            delay_ms: 0u64,
+                            outcome: "gave_up:${reason}".clone(),
+                        })
+                        return .Ok(.GaveUp { error: result.error.clone(), attempts })
+                    },
+                    .BadPolicy { reason } => {
+                        return .Ok(.BadPolicy { reason, attempts: each_attempt })
+                    },
+                }
+            },
+            .Err(err) => return .Err(err.clone()),
+        }
+    }
+    .Ok(.BadPolicy { reason: "retry attempt limit reached", attempts: each_attempt })
+}

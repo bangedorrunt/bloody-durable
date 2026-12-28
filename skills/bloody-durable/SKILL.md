@@ -75,8 +75,9 @@ effects, keep the model in `xstate` and put effects in
   dependency.
 - Use `Engine.new_memory()` / `Journal.new_memory()` for tests and
   `Engine.new_file(root)` for persistence.
-- Use `http.Call.Loopback` with `DurableStreamsApp`/`DurableStreamsExchange`
-  for socket-free HTTP tests.
+- Use `http.Call.Loopback` with `DurableStreamsApp`, or with
+  `DurableStreamsShared.New` plus `DurableStreamsExchange`, for socket-free
+  HTTP tests.
 - Preserve existing public API names and error codes unless the task is an
   intentional API change.
 
@@ -112,4 +113,4 @@ For a focused change, run the package suite first (`blood test xstate`,
 | Reading the wall clock inside an engine | Pass `now_ms` from the caller |
 | Adding `verify` as a runtime dependency | Keep it in `verify_tests.blood` as a test dependency |
 | Treating `xstate` as a JavaScript runtime | Use JSON machines and the Blood expression AST |
-| Using `DurableStreamsApp` for long-lived live SSE | Use `DurableStreamsExchange` with `http.serve_exchange` |
+| Using `DurableStreamsApp` for long-lived live SSE | Use `DurableStreamsShared.New`, `DurableStreamsWorker`, a `http.WorkerPool`, and `DurableStreamsExchange` with `http.serve_exchange` |

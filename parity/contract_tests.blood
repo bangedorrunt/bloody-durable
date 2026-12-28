@@ -1,0 +1,94 @@
+namespace parity
+
+fn sample_contract() -> str {
+    """
+{
+  "contract_version": "1",
+  "local_version": "0.2.0",
+  "updated_at": "2026-12-28",
+  "sources": [
+    { "name": "golem", "url": "https://golemcloud.github.io/blood-golem/", "version": "docs-1", "checked_at": "2026-12-27" },
+    { "name": "xstate", "url": "https://stately.ai/docs/xstate", "version": "6.0.0-beta.15", "checked_at": "2026-12-27" }
+  ],
+  "surfaces": [
+    { "id": "actor.calls", "upstream": "golem", "local_package": "durable.actors", "local_symbols": ["ActorSystem.call"], "status": "full", "tests": ["durable/actors/actors_tests.blood"], "notes": "ok" },
+    { "id": "actor.http", "upstream": "golem", "local_package": "durable.actors", "local_symbols": [], "status": "not_hosted", "tests": [], "notes": "host seam" },
+    { "id": "xstate.core", "upstream": "xstate", "local_package": "xstate", "local_symbols": ["Machine.step"], "status": "adapted", "tests": ["xstate/parity_tests.blood"], "notes": "no JS" }
+  ]
+}
+"""
+}
+
+test "sync contract parses, validates and computes coverage" {
+    let c: SyncContract = parse_contract(sample_contract())?
+    validate_contract(c.clone())?
+    assert c.contract_version == "1" && c.local_version == "0.2.0"
+    assert c.sources.len() == 2u64 && c.surfaces.len() == 3u64
+    let cov: Coverage = coverage(c.clone())
+    assert cov.full == 1u64 && cov.adapted == 1u64 && cov.not_hosted == 1u64 && cov.missing == 0u64
+    let gaps: Vec<Surface> = open_gaps(c.clone())
+    assert gaps.len() == 1u64 && gaps[0].id == "xstate.core"
+    assert status_allowed("full") && status_allowed("adapted") && !status_allowed("maybe")
+}
+
+test "sync contract fingerprint is order independent and stable" {
+    let a: SyncContract = parse_contract(sample_contract())?
+    let reordered: str = """
+{
+  "contract_version": "1",
+  "local_version": "0.2.0",
+  "sources": [
+    { "name": "xstate", "url": "https://stately.ai/docs/xstate", "version": "6.0.0-beta.15", "checked_at": "2026-12-27" },
+    { "name": "golem", "url": "https://golemcloud.github.io/blood-golem/", "version": "docs-1", "checked_at": "2026-12-27" }
+  ],
+  "surfaces": [
+    { "id": "xstate.core", "upstream": "xstate", "local_package": "xstate", "local_symbols": ["Machine.step"], "status": "adapted", "tests": ["xstate/parity_tests.blood"], "notes": "no JS" },
+    { "id": "actor.http", "upstream": "golem", "local_package": "durable.actors", "local_symbols": [], "status": "not_hosted", "tests": [], "notes": "host seam" },
+    { "id": "actor.calls", "upstream": "golem", "local_package": "durable.actors", "local_symbols": ["ActorSystem.call"], "status": "full", "tests": ["durable/actors/actors_tests.blood"], "notes": "ok" }
+  ]
+}
+"""
+    let b: SyncContract = parse_contract(reordered)?
+    assert contract_fingerprint(a.clone()) == contract_fingerprint(b.clone())
+    let fp: str = contract_fingerprint(a.clone())
+    assert fp.len() == 64u64
+}
+
+test "sync contract drift reports changed pins and unpinned sources" {
+    let c: SyncContract = parse_contract(sample_contract())?
+    let clean: Vec<DriftItem> = check_drift(c.clone(), [("golem", "docs-1"), ("xstate", "6.0.0-beta.15")])
+    assert clean.len() == 0u64
+    let changed: Vec<DriftItem> = check_drift(c.clone(), [("golem", "docs-2"), ("xstate", "6.0.0-beta.15"), ("rivet-actors", "docs-new")])
+    assert changed.len() == 2u64
+    assert changed[0].source == "golem" && changed[0].pinned == "docs-1" && changed[0].current == "docs-2" && changed[0].action == "review_and_bump_pin"
+    assert changed[1].source == "rivet-actors" && changed[1].action == "pin_new_source"
+}
+
+test "sync contract rejects malformed and inconsistent contracts" {
+    let bad_json: Result<SyncContract, ContractError> = parse_contract("{bad")
+    assert bad_json is .Err(e) && e.code == "invalid_json"
+    let dup: SyncContract = parse_contract(sample_contract())?
+    dup.surfaces.push(dup.surfaces[0].clone())
+    let dup_res: Result<(), ContractError> = validate_contract(dup)
+    assert dup_res is .Err(e1) && e1.code == "duplicate_surface"
+    let unknown: SyncContract = parse_contract(sample_contract())?
+    unknown.surfaces[0].upstream = "unknown"
+    let unknown_res: Result<(), ContractError> = validate_contract(unknown)
+    assert unknown_res is .Err(e2) && e2.code == "unknown_upstream"
+    let no_tests: SyncContract = parse_contract(sample_contract())?
+    no_tests.surfaces[2].tests = []
+    let no_tests_res: Result<(), ContractError> = validate_contract(no_tests)
+    assert no_tests_res is .Err(e3) && e3.code == "missing_tests"
+    let bad_status: SyncContract = parse_contract(sample_contract())?
+    bad_status.surfaces[0].status = "maybe"
+    let bad_status_res: Result<(), ContractError> = validate_contract(bad_status)
+    assert bad_status_res is .Err(e4) && e4.code == "bad_status"
+    let no_notes: SyncContract = parse_contract(sample_contract())?
+    no_notes.surfaces[1].notes = ""
+    let no_notes_res: Result<(), ContractError> = validate_contract(no_notes)
+    assert no_notes_res is .Err(e5) && e5.code == "missing_notes"
+    let bad_version: SyncContract = parse_contract(sample_contract())?
+    bad_version.contract_version = "2"
+    let bad_version_res: Result<(), ContractError> = validate_contract(bad_version)
+    assert bad_version_res is .Err(e6) && e6.code == "bad_contract_version"
+}

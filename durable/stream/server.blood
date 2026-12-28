@@ -53,6 +53,27 @@ pub fn server_state_shared(move root: str, seed: [u8; 32], move base_url: str) -
     std.sync.Shared.new_mutex<ServerState>(ServerState.pending(move root, seed, move base_url))
 }
 
+pub shareable service DurableStreamsShared {
+    fn server_state() -> std.sync.Shared<std.sync.Mutex<ServerState>>;
+    fn live_state() -> std.sync.Shared<std.sync.Mutex<Map<str, SseLive>>>;
+}
+
+/// Shared state for a Durable Streams server. Provide it together with
+/// `DurableStreamsExchange` and, when long-poll concurrency is needed,
+/// `DurableStreamsWorker` and a `http.WorkerPool`.
+pub layer DurableStreamsShared.New(move root: str, seed: [u8; 32], move base_url: str): DurableStreamsShared {
+    let state: std.sync.Shared<std.sync.Mutex<ServerState>> = server_state_shared(move root, seed, move base_url)
+    let live: std.sync.Shared<std.sync.Mutex<Map<str, SseLive>>> = std.sync.Shared.new_mutex<Map<str, SseLive>>(Map.new())
+
+    fn server_state() -> std.sync.Shared<std.sync.Mutex<ServerState>> {
+        std.sync.Shared.share<std.sync.Mutex<ServerState>>(state)
+    }
+
+    fn live_state() -> std.sync.Shared<std.sync.Mutex<Map<str, SseLive>>> {
+        std.sync.Shared.share<std.sync.Mutex<Map<str, SseLive>>>(live)
+    }
+}
+
 pub fn ServerState.ensure_loaded(mut st: ServerState) needs { std.sys.Fs } {
     if !st.loaded {
         st.engine = Engine.new_file(st.root.clone())
@@ -575,7 +596,7 @@ fn handle_stream(mut st: ServerState, mut req: http.Request, stream_path: str, n
                             StreamError { .. } => false,
                         }
                     }
-                    return create_response(out, stream_path)
+                    return create_response(out, stream_path, st.base_url.clone())
                 },
                 .Err(err) => return error_response(err),
             }
@@ -757,11 +778,15 @@ pub layer DurableStreamsApp(move root: str, move seed: [u8; 32], move base_url: 
         b.add(http.Method.Get, "/*path", 3u32)?
         b.add(http.Method.Head, "/*path", 4u32)?
         b.add(http.Method.Delete, "/*path", 5u32)?
+        b.add(http.Method.Options, "/*path", 6u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(res) {
-            return res
+            return with_common_headers(res)
+        }
+        if req.method() is .Options {
+            return with_common_headers(http.Response.empty(204u16))
         }
         let now_ms: u64 = now_ms_from_clock()
         if req.method() is .Get {
@@ -770,16 +795,17 @@ pub layer DurableStreamsApp(move root: str, move seed: [u8; 32], move base_url: 
                     if opts.live is .LongPoll {
                         let path: str = std.text.from_utf8_lossy(req.path())
                         let stream_path: str = if std.text.starts_with(path.clone(), "/") { path[1..].clone() } else { path.clone() }
-                        return long_poll_shared(state, stream_path, opts, now_ms)
+                        return with_common_headers(long_poll_shared(state, stream_path, opts, now_ms))
                     }
                 },
                 .Err(_) => {},
             }
         }
-        std.sync.Shared.with_mutex<ServerState, http.Response>(state, { mut st: ServerState =>
+        let resp: http.Response = std.sync.Shared.with_mutex<ServerState, http.Response>(state, { mut st: ServerState =>
             ServerState.ensure_loaded(mut st)
             handle_inner(mut st, mut req, now_ms)
         })
+        with_common_headers(resp)
     }
 }
 
@@ -791,13 +817,69 @@ fn sse_live_head(live: SseLive) -> http.ResponseHead {
     } else {
         head
     }
-    let head3: http.ResponseHead = head2.with_header("Cache-Control", "no-store") ?? http.ResponseHead.sse()
+    let head3: http.ResponseHead = head2.with_header("Cache-Control", "no-cache") ?? http.ResponseHead.sse()
     let head4: http.ResponseHead = head3.with_header("Stream-Next-Offset", live.offset.clone()) ?? http.ResponseHead.sse()
+    let head5: http.ResponseHead = head4.with_header("Access-Control-Allow-Origin", "*") ?? http.ResponseHead.sse()
+    let head6: http.ResponseHead = head5.with_header("X-Content-Type-Options", "nosniff") ?? http.ResponseHead.sse()
+    let head7: http.ResponseHead = head6.with_header("Cross-Origin-Resource-Policy", "cross-origin") ?? http.ResponseHead.sse()
     if live.closed {
-        head4.with_header("Stream-Closed", "true") ?? http.ResponseHead.sse()
+        head7.with_header("Stream-Closed", "true") ?? http.ResponseHead.sse()
     } else {
-        head4
+        head7
     }
+}
+
+fn exchange_handle(meta: http.RequestMeta, mut req: http.Request, state: std.sync.Shared<std.sync.Mutex<ServerState>>, live: std.sync.Shared<std.sync.Mutex<Map<str, SseLive>>>, now_ms: u64) -> http.Outcome needs { std.sys.Clock, std.sys.Fs, http.Client } {
+    if http.unmatched_response(req) is .Some(res) {
+        return http.Outcome.Reply(with_common_headers(res))
+    }
+    if req.method() is .Options {
+        return http.Outcome.Reply(with_common_headers(http.Response.empty(204u16)))
+    }
+    let path: str = std.text.from_utf8_lossy(req.path())
+    let segs: Vec<str> = path_segments(path.clone())
+    if segs.len() > 0u64 && segs[0] == "__ds" {
+        let resp: http.Response = std.sync.Shared.with_mutex<ServerState, http.Response>(state, { mut st: ServerState =>
+            ServerState.ensure_loaded(mut st)
+            run_maintenance(mut st, now_ms)
+            handle_ds(mut st, mut req, segs, now_ms)
+        })
+        return http.Outcome.Reply(with_common_headers(resp))
+    }
+    let stream_path: str = if std.text.starts_with(path.clone(), "/") { path[1..].clone() } else { path.clone() }
+    if req.method() is .Get {
+        match parse_read_options(req) {
+            .Ok(opts) => {
+                if opts.live is .Sse {
+                    let opened: Result<SseLive, StreamError> = std.sync.Shared.with_mutex<ServerState, Result<SseLive, StreamError>>(state, { mut st: ServerState =>
+                        ServerState.ensure_loaded(mut st)
+                        run_maintenance(mut st, now_ms)
+                        Engine.sse_live_open(mut st.engine, stream_path.clone(), opts.offset.clone(), opts.cursor.clone(), now_ms, opts.timeout_ms)
+                    })
+                    match opened {
+                        .Ok(lv) => {
+                            let key: str = "${meta.conn_id.raw()}"
+                            std.sync.Shared.with_mutex<Map<str, SseLive>, ()>(live, { mut m: Map<str, SseLive> =>
+                                m.insert(key.clone(), lv.clone())
+                            })
+                            return http.Outcome.Pull { head: sse_live_head(lv), flight: http.FlightId.new(meta.conn_id.raw()) }
+                        },
+                        .Err(err) => return http.Outcome.Reply(with_common_headers(error_response(err))),
+                    }
+                }
+                if opts.live is .LongPoll {
+                    return http.Outcome.Reply(with_common_headers(long_poll_shared(state, stream_path, opts, now_ms)))
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    let resp: http.Response = std.sync.Shared.with_mutex<ServerState, http.Response>(state, { mut st: ServerState =>
+        ServerState.ensure_loaded(mut st)
+        run_maintenance(mut st, now_ms)
+        handle_stream(mut st, mut req, stream_path, now_ms)
+    })
+    http.Outcome.Reply(with_common_headers(resp))
 }
 
 /// The `http.Exchange` layer serving Durable Streams, including live SSE
@@ -805,70 +887,33 @@ fn sse_live_head(live: SseLive) -> http.ResponseHead {
 /// return buffered `Outcome.Reply` responses. Serve it with
 /// `http.serve_exchange` and a small `ServeOptions.tick_ms` (for example 5 ms)
 /// so live SSE connections poll for new data and reconnect deadlines.
-pub layer DurableStreamsExchange(move root: str, move seed: [u8; 32], move base_url: str): http.Exchange needs { std.sys.Clock, std.sys.Fs, http.Client } {
-    let state: std.sync.Shared<std.sync.Mutex<ServerState>> = server_state_shared(move root, seed, move base_url)
-    let live: std.sync.Shared<std.sync.Mutex<Map<str, SseLive>>> = std.sync.Shared.new_mutex<Map<str, SseLive>>(Map.new())
-
+pub layer DurableStreamsExchange: http.Exchange needs { DurableStreamsShared, std.sys.Clock, std.sys.Fs, http.Client } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Put, "/*path", 1u32)?
-        b.add(http.Method.Post, "/*path", 2u32)?
-        b.add(http.Method.Get, "/*path", 3u32)?
-        b.add(http.Method.Head, "/*path", 4u32)?
-        b.add(http.Method.Delete, "/*path", 5u32)?
+        b.add_with_plan(http.Method.Put, "/*path", 1u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Post, "/*path", 2u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Get, "/*path", 3u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Head, "/*path", 4u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Delete, "/*path", 5u32, http.BodyPlan.Worker {})?
+        b.add_with_plan(http.Method.Options, "/*path", 6u32, http.BodyPlan.Worker {})?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if http.unmatched_response(req) is .Some(res) {
-            return http.Outcome.Reply(res)
+        let state: std.sync.Shared<std.sync.Mutex<ServerState>> = DurableStreamsShared.server_state()
+        let live: std.sync.Shared<std.sync.Mutex<Map<str, SseLive>>> = DurableStreamsShared.live_state()
+        defer {
+            std.sync.Shared.release_mutex(move live)
+            std.sync.Shared.release_mutex(move state)
         }
-        let now_ms: u64 = now_ms_from_clock()
-        let path: str = std.text.from_utf8_lossy(req.path())
-        let segs: Vec<str> = path_segments(path.clone())
-        if segs.len() > 0u64 && segs[0] == "__ds" {
-            let resp: http.Response = std.sync.Shared.with_mutex<ServerState, http.Response>(state, { mut st: ServerState =>
-                ServerState.ensure_loaded(mut st)
-                run_maintenance(mut st, now_ms)
-                handle_ds(mut st, mut req, segs, now_ms)
-            })
-            return http.Outcome.Reply(resp)
-        }
-        let stream_path: str = if std.text.starts_with(path.clone(), "/") { path[1..].clone() } else { path.clone() }
-        if req.method() is .Get {
-            match parse_read_options(req) {
-                .Ok(opts) => {
-                    if opts.live is .Sse {
-                        let opened: Result<SseLive, StreamError> = std.sync.Shared.with_mutex<ServerState, Result<SseLive, StreamError>>(state, { mut st: ServerState =>
-                            ServerState.ensure_loaded(mut st)
-                            run_maintenance(mut st, now_ms)
-                            Engine.sse_live_open(mut st.engine, stream_path.clone(), opts.offset.clone(), opts.cursor.clone(), now_ms, opts.timeout_ms)
-                        })
-                        match opened {
-                            .Ok(lv) => {
-                                let key: str = "${meta.conn_id.raw()}"
-                                std.sync.Shared.with_mutex<Map<str, SseLive>, ()>(live, { mut m: Map<str, SseLive> =>
-                                    m.insert(key.clone(), lv.clone())
-                                })
-                                return http.Outcome.Pull { head: sse_live_head(lv), flight: http.FlightId.new(meta.conn_id.raw()) }
-                            },
-                            .Err(err) => return http.Outcome.Reply(error_response(err)),
-                        }
-                    }
-                    if opts.live is .LongPoll {
-                        return http.Outcome.Reply(long_poll_shared(state, stream_path, opts, now_ms))
-                    }
-                },
-                .Err(_) => {},
-            }
-        }
-        let resp: http.Response = std.sync.Shared.with_mutex<ServerState, http.Response>(state, { mut st: ServerState =>
-            ServerState.ensure_loaded(mut st)
-            run_maintenance(mut st, now_ms)
-            handle_stream(mut st, mut req, stream_path, now_ms)
-        })
-        http.Outcome.Reply(resp)
+        exchange_handle(meta, mut req, state, live, now_ms_from_clock())
     }
 
     fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let state: std.sync.Shared<std.sync.Mutex<ServerState>> = DurableStreamsShared.server_state()
+        let live: std.sync.Shared<std.sync.Mutex<Map<str, SseLive>>> = DurableStreamsShared.live_state()
+        defer {
+            std.sync.Shared.release_mutex(move live)
+            std.sync.Shared.release_mutex(move state)
+        }
         let key: str = "${flight.raw()}"
         let now_ms: u64 = now_ms_from_clock()
         let live_opt: Option<SseLive> = std.sync.Shared.with_mutex<Map<str, SseLive>, Option<SseLive>>(live, { mut m: Map<str, SseLive> =>
@@ -912,9 +957,25 @@ pub layer DurableStreamsExchange(move root: str, move seed: [u8; 32], move base_
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let live: std.sync.Shared<std.sync.Mutex<Map<str, SseLive>>> = DurableStreamsShared.live_state()
+        defer std.sync.Shared.release_mutex(move live)
         let key: str = "${meta.conn_id.raw()}"
         std.sync.Shared.with_mutex<Map<str, SseLive>, ()>(live, { mut m: Map<str, SseLive> =>
             let _ = m.remove(key.clone())
         })
+    }
+}
+
+/// Offloads every Exchange route to a `http.WorkerPool` worker. This keeps a
+/// slow long-poll request from blocking the reactor or other requests.
+pub layer DurableStreamsWorker: http.WorkerHandler needs { DurableStreamsShared, std.sys.Clock, std.sys.Fs, http.Client } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let state: std.sync.Shared<std.sync.Mutex<ServerState>> = DurableStreamsShared.server_state()
+        let live: std.sync.Shared<std.sync.Mutex<Map<str, SseLive>>> = DurableStreamsShared.live_state()
+        defer {
+            std.sync.Shared.release_mutex(move live)
+            std.sync.Shared.release_mutex(move state)
+        }
+        exchange_handle(meta, mut req, state, live, now_ms_from_clock())
     }
 }

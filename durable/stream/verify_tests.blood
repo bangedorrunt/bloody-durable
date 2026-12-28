@@ -1466,3 +1466,62 @@ test "webhook signatures verify and reject tampering" {
 
 
 
+
+test "durable writer and reader preserve random record sequences across batch boundaries" {
+    verify.property(seed: 606u64, trials: 60) { mut t =>
+        provide { std.sys.MemFs } {
+            let e: Engine = Engine.new_memory()
+            let n: u64 = t.draw<u64>() % 12u64 + 1u64
+            let batch: u64 = t.draw<u64>() % 4u64 + 1u64
+            let read_max: u64 = t.draw<u64>() % 3u64 + 1u64
+            let base: WriterConfig = WriterConfig.new("io-pbt")
+            let cfg: WriterConfig = WriterConfig { batch_size: batch, max_retries: 3u64, ..base }
+            let w: DurableWriter = DurableWriter.new(cfg)
+            let expected: Vec<str> = []
+            for i in 0..n {
+                let v: u64 = t.draw<u64>() % 1000u64
+                let value: str = "${v}"
+                let out: Option<DurableWriteOutcome> = match DurableWriter.write(mut e, mut w, value.clone(), i) {
+                    .Ok(v) => v,
+                    .Err(_) => return false,
+                }
+                expected.push(value.clone())
+                match out {
+                    .Some(o) => if !(o.status == 200u16 || o.status == 204u16) { return false },
+                    .None => {},
+                }
+            }
+            let closed: DurableWriteOutcome = match DurableWriter.close(mut e, mut w, n + 1u64) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            let flushes: u64 = (n + batch - 1u64) / batch
+            if closed.status != 204u16 || !w.closed || w.next_seq != flushes + 1u64 {
+                return false
+            }
+            let r: DurableReader = DurableReader.new(ReaderConfig { path: "io-pbt", max_records: read_max })
+            let batches: Vec<DurableReadOutcome> = match DurableReader.read_all(mut e, mut r, 100u64, 64u64) {
+                .Ok(v) => v,
+                .Err(_) => return false,
+            }
+            let got: Vec<str> = []
+            for b in batches {
+                if b.entries.len() > read_max {
+                    return false
+                }
+                for entry in b.entries {
+                    got.push(entry.clone())
+                }
+            }
+            if got.len() != expected.len() || !r.done {
+                return false
+            }
+            for i in 0..expected.len() {
+                if got[i] != expected[i] {
+                    return false
+                }
+            }
+            true
+        }
+    }
+}

@@ -11,6 +11,7 @@ pub const OFFSET_BEGIN: str = "-1"
 pub const OFFSET_NOW: str = "now"
 pub const OFFSET_WIDTH: u64 = 20u64
 pub const OFFSET_MAX_LEN: u64 = 256u64
+pub const OFFSET_LEGACY_ZERO: str = "0000000000000000_0000000000000000"
 
 /// Formats a non-negative position as a fixed-width, lexicographically sortable offset.
 pub fn format_offset(n: u64) -> str {
@@ -33,6 +34,9 @@ pub fn parse_offset(offset: str) -> Option<u64> {
     }
     if offset == OFFSET_BEGIN || offset == OFFSET_NOW {
         return .None
+    }
+    if offset == OFFSET_LEGACY_ZERO {
+        return .Some(0u64)
     }
     let n: u64 = try { std.num.parse_u64(offset.clone())? } catch {
         std.Malformed { .. } => return .None,

@@ -176,7 +176,21 @@ pub fn parse_create_options(req: http.Request) -> Result<CreateOptions, StreamEr
         .None => .None,
     }
     let closed: bool = header_true(req, "Stream-Closed")?
-    let fork_from: Option<str> = req.header("Stream-Forked-From")
+    let fork_from: Option<str> = match req.header("Stream-Forked-From") {
+        .Some(raw) => {
+            let trimmed: str = std.text.trim(raw)
+            let path: str = if std.text.starts_with(trimmed.clone(), "/") {
+                trimmed[1..].clone()
+            } else {
+                trimmed.clone()
+            }
+            if path.len() == 0u64 || std.text.starts_with(path.clone(), "/") || std.text.contains(path.clone(), "?") || std.text.contains(path.clone(), "#") {
+                return .Err(err_bad_request("invalid_fork_source", "Stream-Forked-From must be a path on this server"))
+            }
+            .Some(path)
+        },
+        .None => .None,
+    }
     let fork_offset: Option<str> = req.header("Stream-Fork-Offset")
     let fork_sub_offset: Option<u64> = match req.header("Stream-Fork-Sub-Offset") {
         .Some(v) => match parse_strict_u64(v.clone()) {
@@ -291,14 +305,38 @@ fn bytes_of_text(s: str) -> Vec<u8> {
     std.bytes.of_str(s)
 }
 
+/// Adds the browser security and CORS headers required by the protocol.
+pub fn with_common_headers(resp: http.Response) -> http.Response {
+    resp.clone()
+        .with_header("Access-Control-Allow-Origin", "*")
+        .with_header("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
+        .with_header("Access-Control-Allow-Headers", "Content-Type, If-None-Match, Authorization, Stream-Seq, Stream-TTL, Stream-Expires-At, Stream-Closed, Stream-Forked-From, Stream-Fork-Offset, Stream-Fork-Sub-Offset, Producer-Id, Producer-Epoch, Producer-Seq")
+        .with_header("Access-Control-Expose-Headers", "Location, ETag, Stream-Next-Offset, Stream-Cursor, Stream-Up-To-Date, Stream-Closed, Stream-TTL, Stream-Expires-At, Producer-Epoch, Producer-Seq, Producer-Expected-Seq, Producer-Received-Seq, stream-sse-data-encoding")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cross-Origin-Resource-Policy", "cross-origin")
+}
+
+fn create_location(base_url: str, path: str) -> str {
+    let base: str = if base_url.len() > 0u64 && base_url.byte(base_url.len() - 1u64) == '/' {
+        base_url[0..base_url.len() - 1u64].clone()
+    } else {
+        base_url.clone()
+    }
+    if base.len() > 0u64 {
+        "${base}/${path}"
+    } else {
+        "/${path}"
+    }
+}
+
 /// Builds the `PUT` create response (201/200).
-pub fn create_response(outcome: CreateOutcome, path: str) -> http.Response {
+pub fn create_response(outcome: CreateOutcome, path: str, base_url: str) -> http.Response {
     let resp: http.Response = http.Response.empty(outcome.status)
         .with_content_type(outcome.meta.content_type.clone())
         .with_header("Stream-Next-Offset", outcome.meta.tail.clone())
         .with_header("Cache-Control", "no-store")
     let resp2: http.Response = if outcome.created {
-        resp.with_header("Location", "/${path}")
+        resp.with_header("Location", create_location(base_url, path))
     } else {
         resp
     }
@@ -337,12 +375,20 @@ pub fn append_response(outcome: AppendOutcome) -> http.Response {
     }
 }
 
+fn read_cache_control(etag: Option<str>) -> str {
+    match etag {
+        .Some(_) => "public, max-age=60, stale-while-revalidate=300",
+        .None => "no-store",
+    }
+}
+
 /// Builds the `GET` catch-up/long-poll response.
 pub fn read_response(outcome: ReadOutcome) -> http.Response {
+    let cache_control: str = read_cache_control(outcome.etag.clone())
     if outcome.not_modified {
         let resp: http.Response = http.Response.empty(304u16)
             .with_content_type(outcome.content_type.clone())
-            .with_header("Cache-Control", "public, max-age=60, stale-while-revalidate=300")
+            .with_header("Cache-Control", cache_control.clone())
         let resp2: http.Response = match outcome.etag {
             .Some(tag) => resp.with_header("ETag", tag),
             .None => resp,
@@ -365,7 +411,7 @@ pub fn read_response(outcome: ReadOutcome) -> http.Response {
     }
     let resp: http.Response = http.Response.bytes(outcome.status, outcome.body.clone())
         .with_content_type(outcome.content_type.clone())
-        .with_header("Cache-Control", "public, max-age=60, stale-while-revalidate=300")
+        .with_header("Cache-Control", cache_control.clone())
         .with_header("Stream-Next-Offset", outcome.next_offset.clone())
     let resp2: http.Response = match outcome.etag {
         .Some(tag) => resp.with_header("ETag", tag),
@@ -412,7 +458,7 @@ pub fn head_response(meta: StreamMeta) -> http.Response {
 pub fn sse_response(outcome: ReadOutcome, sse_body: str, base64_encoded: bool) -> http.Response {
     let resp: http.Response = http.Response.bytes(200u16, bytes_of_text(sse_body))
         .with_content_type("text/event-stream")
-        .with_header("Cache-Control", "no-store")
+        .with_header("Cache-Control", "no-cache")
         .with_header("Stream-Next-Offset", outcome.next_offset.clone())
     let resp2: http.Response = if base64_encoded {
         resp.with_header("stream-sse-data-encoding", "base64")

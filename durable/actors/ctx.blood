@@ -1,0 +1,263 @@
+//! Actor invocation context: state, durable host-call replay, durable steps,
+//! promises/webhooks, timers and read-only guards.
+
+namespace durable.actors
+
+pub fn ActorCtx.idempotency_key(ctx: ActorCtx) -> str {
+    ctx.idem_key.clone()
+}
+
+pub fn ActorCtx.set_state(mut ctx: ActorCtx, state: str) {
+    ctx.state = state.clone()
+}
+
+fn ctx_next_seq(ctx: ActorCtx) -> u64 {
+    ctx.position + ctx.pending.len() + 1u64
+}
+
+fn next_expected(ctx: ActorCtx) -> Option<OplogEntry> {
+    if ctx.position < ctx.replay.len() {
+        .Some(ctx.replay[ctx.position].clone())
+    } else {
+        .None
+    }
+}
+
+fn mismatch_error(kind: str, name: str, expected: str) -> ActorError {
+    ActorError.bad_value("${kind} `${name}` does not match the recorded ${expected}")
+}
+
+/// True when the current replay log holds a host entry with `name`.
+pub fn ActorCtx.has_host_result(ctx: ActorCtx, name: str) -> bool {
+    for i in 0..ctx.replay.len() {
+        if ctx.replay[i].kind == "host" && ctx.replay[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Run a host call with deterministic replay. Completed calls are recorded in
+/// the actor oplog and returned from the log without calling `f` again.
+pub fn ActorCtx.host_call(mut ctx: ActorCtx, name: str, input: str, f: fn(str) -> Result<str, ActorError>) -> Result<str, ActorError> {
+    let hash: str = input_hash(input.clone())
+    match next_expected(ctx) {
+        .Some(rec) => {
+            if rec.kind != "host" || rec.name != name || rec.input_hash != hash {
+                return .Err(mismatch_error("host call", name, "host entry"))
+            }
+            ctx.position = ctx.position + 1u64
+            if rec.status == "completed" {
+                return .Ok(rec.output)
+            }
+            return .Err(ActorError.new(rec.error_code, rec.error_message))
+        },
+        .None => {
+            let result: Result<str, ActorError> = f(input)
+            let entry: OplogEntry = match result.clone() {
+                .Ok(out) => OplogEntry {
+                    seq: ctx_next_seq(ctx),
+                    call_key: ctx.call_key.clone(),
+                    kind: "host",
+                    name: name.clone(),
+                    effect: "host",
+                    input_hash: hash.clone(),
+                    status: "completed",
+                    output: out.clone(),
+                    error_code: "",
+                    error_message: "",
+                    attempt: ctx.attempt,
+                    committed: false,
+                    at_ms: ctx.now_ms,
+                },
+                .Err(err) => OplogEntry {
+                    seq: ctx_next_seq(ctx),
+                    call_key: ctx.call_key.clone(),
+                    kind: "host",
+                    name: name.clone(),
+                    effect: "host",
+                    input_hash: hash.clone(),
+                    status: "failed",
+                    output: "",
+                    error_code: err.code.clone(),
+                    error_message: err.message.clone(),
+                    attempt: ctx.attempt,
+                    committed: false,
+                    at_ms: ctx.now_ms,
+                },
+            }
+            ctx.pending.push(entry)
+            ctx.side_effects = ctx.side_effects + 1u64
+            result
+        },
+    }
+}
+
+/// Run one named durable step. The step records a result instead of a raw
+/// escape; a changed name, effect or input returns `bad_value`.
+pub fn ActorCtx.durable_step(mut ctx: ActorCtx, name: str, effect: str, input: str, f: fn(str) -> Result<str, ActorError>) -> Result<str, ActorError> {
+    let hash: str = input_hash(input.clone())
+    match next_expected(ctx) {
+        .Some(rec) => {
+            if rec.kind != "step" || rec.name != name || rec.effect != effect || rec.input_hash != hash {
+                return .Err(ActorError.bad_value("durable step `${name}` diverged from the oplog"))
+            }
+            ctx.position = ctx.position + 1u64
+            if rec.status == "completed" {
+                return .Ok(rec.output)
+            }
+            return .Err(ActorError.new(rec.error_code, rec.error_message))
+        },
+        .None => {
+            let result: Result<str, ActorError> = f(input)
+            let entry: OplogEntry = match result.clone() {
+                .Ok(out) => OplogEntry {
+                    seq: ctx_next_seq(ctx),
+                    call_key: ctx.call_key.clone(),
+                    kind: "step",
+                    name: name.clone(),
+                    effect: effect.clone(),
+                    input_hash: hash.clone(),
+                    status: "completed",
+                    output: out.clone(),
+                    error_code: "",
+                    error_message: "",
+                    attempt: ctx.attempt,
+                    committed: false,
+                    at_ms: ctx.now_ms,
+                },
+                .Err(err) => OplogEntry {
+                    seq: ctx_next_seq(ctx),
+                    call_key: ctx.call_key.clone(),
+                    kind: "step",
+                    name: name.clone(),
+                    effect: effect.clone(),
+                    input_hash: hash.clone(),
+                    status: "failed",
+                    output: "",
+                    error_code: err.code.clone(),
+                    error_message: err.message.clone(),
+                    attempt: ctx.attempt,
+                    committed: false,
+                    at_ms: ctx.now_ms,
+                },
+            }
+            ctx.pending.push(entry)
+            ctx.side_effects = ctx.side_effects + 1u64
+            result
+        },
+    }
+}
+
+fn find_promise(ctx: ActorCtx, promise_id: str) -> Option<PromiseRecord> {
+    for i in 0..ctx.promises.len() {
+        if ctx.promises[i].id == promise_id {
+            return .Some(ctx.promises[i].clone())
+        }
+    }
+    for i in 0..ctx.pending_promises.len() {
+        if ctx.pending_promises[i].id == promise_id {
+            return .Some(ctx.pending_promises[i].clone())
+        }
+    }
+    .None
+}
+
+/// Create (or reuse) a single-use webhook promise for this invocation.
+pub fn ActorCtx.new_promise(mut ctx: ActorCtx, name: str) -> Result<WebhookHandle, ActorError> {
+    let id: str = opaque_id("p", [ctx.actor_type.clone(), ctx.actor_id.clone(), ctx.call_key.clone(), "promise", name.clone()])
+    match find_promise(ctx.clone(), id.clone()) {
+        .Some(existing) => .Ok(WebhookHandle { id: existing.id.clone(), name: existing.name.clone(), url: existing.url.clone() }),
+        .None => {
+            let url: str = webhook_url(ctx.base_url.clone(), ctx.actor_type.clone(), id.clone(), "")
+            let rec: PromiseRecord = PromiseRecord {
+                id: id.clone(),
+                name: name.clone(),
+                call_key: ctx.call_key.clone(),
+                url: url.clone(),
+                completed: false,
+                value: "",
+                created_at_ms: ctx.now_ms,
+                completed_at_ms: 0u64,
+            }
+            ctx.pending_promises.push(rec)
+            ctx.side_effects = ctx.side_effects + 1u64
+            ctx.deferred_writes.push("promise:${id}".clone())
+            .Ok(WebhookHandle { id, name: name.clone(), url })
+        },
+    }
+}
+
+pub fn ActorCtx.promise_url(ctx: ActorCtx, promise_id: str) -> Option<str> {
+    match find_promise(ctx, promise_id) {
+        .Some(p) => .Some(p.url),
+        .None => .None,
+    }
+}
+
+fn suspend_on_promise(mut ctx: ActorCtx, promise_id: str, until_ms: Option<u64>) -> Result<Option<str>, ActorError> {
+    match find_promise(ctx.clone(), promise_id.clone()) {
+        .None => return .Err(ActorError.bad_value("unknown promise: ${promise_id}")),
+        .Some(p) => {
+            if p.completed {
+                return .Ok(.Some(p.value.clone()))
+            }
+        },
+    }
+    match until_ms {
+        .Some(deadline) => {
+            if ctx.now_ms >= deadline {
+                return .Ok(.None)
+            }
+        },
+        .None => {},
+    }
+    ctx.suspended = true
+    ctx.wait_kind = "promise"
+    ctx.wait_promise_id = .Some(promise_id.clone())
+    ctx.wait_until_ms = until_ms
+    .Err(ActorError.suspend())
+}
+
+/// Wait for a promise, suspending the invocation when it is not complete yet.
+pub fn ActorCtx.await_promise(mut ctx: ActorCtx, promise_id: str) -> Result<str, ActorError> {
+    match suspend_on_promise(mut ctx, promise_id.clone(), .None) {
+        .Ok(v) => match v {
+            .Some(s) => .Ok(s),
+            .None => .Err(ActorError.internal("promise wait returned without a value")),
+        },
+        .Err(err) => .Err(err),
+    }
+}
+
+/// Wait for a promise or a deadline. Returns `None` when the deadline passes
+/// before the promise is completed.
+pub fn ActorCtx.await_promise_until(mut ctx: ActorCtx, promise_id: str, until_ms: u64) -> Result<Option<str>, ActorError> {
+    suspend_on_promise(mut ctx, promise_id, .Some(until_ms))
+}
+
+/// Park the invocation until `until_ms`; returns Ok when the deadline has passed.
+pub fn ActorCtx.sleep(mut ctx: ActorCtx, until_ms: u64) -> Result<(), ActorError> {
+    if ctx.now_ms >= until_ms {
+        return .Ok(())
+    }
+    ctx.suspended = true
+    ctx.wait_kind = "timer"
+    ctx.wait_until_ms = .Some(until_ms)
+    ctx.wait_promise_id = .None
+    .Err(ActorError.suspend())
+}
+
+pub fn ActorCtx.sleep_ms(mut ctx: ActorCtx, delta_ms: u64) -> Result<(), ActorError> {
+    let until: u64 = if ctx.now_ms > std.u64.MAX - delta_ms { std.u64.MAX } else { ctx.now_ms + delta_ms }
+    ActorCtx.sleep(mut ctx, until)
+}
+
+/// Host calls, durable steps and promises are side effects; a read-only method
+/// must not use them.
+pub fn ActorCtx.assert_no_read_only_side_effect(ctx: ActorCtx) -> Result<(), ActorError> {
+    if ctx.read_only && ctx.side_effects > 0u64 {
+        return .Err(ActorError.new(READ_ONLY_SIDE_EFFECT.clone(), "a read-only method attempted a side effect"))
+    }
+    .Ok(())
+}

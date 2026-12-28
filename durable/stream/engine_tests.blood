@@ -300,7 +300,7 @@ test "sse body emits data and control events with closure" {
         let (out1, sse1, b64_1) = Engine.sse_body(mut e, "s", .None, .None, 1002u64)?
         assert !b64_1 && out1.up_to_date && !out1.closed
         assert std.text.contains(sse1.clone(), "event: data")
-        assert std.text.contains(sse1.clone(), "data: hi")
+        assert std.text.contains(sse1.clone(), "data:hi")
         assert std.text.contains(sse1.clone(), "event: control")
         assert std.text.contains(sse1.clone(), "\"upToDate\":true")
         let _ = Engine.close(mut e, "s", 1003u64)?
@@ -319,7 +319,7 @@ test "binary sse body is base64 encoded" {
         let _ = Engine.append(mut e, "bin", raw, AppendOptions { content_type: .Some("application/octet-stream"), ..AppendOptions.empty() }, 1001u64)?
         let (_, sse, b64) = Engine.sse_body(mut e, "bin", .None, .None, 1002u64)?
         assert b64
-        assert std.text.contains(sse.clone(), "data: AQID")
+        assert std.text.contains(sse.clone(), "data:AQID")
     }
 }
 
@@ -364,7 +364,7 @@ test "live sse connects at tail, streams appends and closes" {
         let _ = append_text(mut e, "live", "b", 1003u64)?
         let s1: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1003u64)?
         assert !s1.done && std.text.contains(s1.frames.clone(), "event: data")
-        assert std.text.contains(s1.frames.clone(), "data: b")
+        assert std.text.contains(s1.frames.clone(), "data:b")
         assert std.text.contains(s1.frames.clone(), "\"streamNextOffset\":\"${format_offset(2u64)}\"")
         assert std.text.contains(s1.frames.clone(), "\"streamCursor\":")
         let _ = Engine.close(mut e, "live", 1004u64)?
@@ -381,7 +381,7 @@ test "live sse closes at the reconnect deadline and reconnects from offset" {
         let _ = append_text(mut e, "live-t", "a", 1001u64)?
         let live: SseLive = Engine.sse_live_open(mut e, "live-t", .None, .None, 1002u64, 100u64)?
         let s0: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1002u64)?
-        assert !s0.done && std.text.contains(s0.frames.clone(), "data: a")
+        assert !s0.done && std.text.contains(s0.frames.clone(), "data:a")
         assert s0.next_offset == format_offset(1u64)
         let s1: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1102u64)?
         assert s1.done && std.text.contains(s1.frames.clone(), "event: control")
@@ -390,8 +390,8 @@ test "live sse closes at the reconnect deadline and reconnects from offset" {
         let _ = append_text(mut e, "live-t", "b", 1103u64)?
         let live2: SseLive = Engine.sse_live_open(mut e, "live-t", .Some(s1.next_offset.clone()), .None, 1104u64, 60000u64)?
         let s2: SseLiveStep = Engine.sse_live_step(mut e, mut live2, 1104u64)?
-        assert std.text.contains(s2.frames.clone(), "data: b")
-        assert !std.text.contains(s2.frames.clone(), "data: a")
+        assert std.text.contains(s2.frames.clone(), "data:b")
+        assert !std.text.contains(s2.frames.clone(), "data:a")
         assert s2.next_offset == format_offset(2u64)
     }
 }
@@ -406,10 +406,10 @@ test "live sse on a forked stream delivers inherited then fork data only" {
         let _ = append_text(mut e, "fork", "XYZ", 1003u64)?
         let live: SseLive = Engine.sse_live_open(mut e, "fork", .None, .None, 1004u64, 60000u64)?
         let s0: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1004u64)?
-        assert std.text.contains(s0.frames.clone(), "data: abcXYZ")
+        assert std.text.contains(s0.frames.clone(), "data:abcXYZ")
         let _ = append_text(mut e, "fork", "!", 1005u64)?
         let s1: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1005u64)?
-        assert std.text.contains(s1.frames.clone(), "data: !")
+        assert std.text.contains(s1.frames.clone(), "data:!")
         let _ = append_text(mut e, "src", "def", 1006u64)?
         let s2: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1006u64)?
         assert s2.frames.len() == 0u64 && !s2.done
@@ -425,7 +425,7 @@ test "live sse base64 encodes binary streams" {
         let live: SseLive = Engine.sse_live_open(mut e, "bin-live", .None, .None, 1002u64, 60000u64)?
         assert live.base64
         let s0: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1002u64)?
-        assert std.text.contains(s0.frames.clone(), "data: AQID")
+        assert std.text.contains(s0.frames.clone(), "data:AQID")
         assert std.text.contains(s0.frames.clone(), "event: control")
     }
 }
@@ -466,7 +466,7 @@ test "live sse receives appends from another task" {
             }
             let _ = std.tasks.Task.join_ok<()>(move appender)
             match live_task_step(shared) {
-                .Some(step) => std.text.contains(step.frames.clone(), "data: from-task"),
+                .Some(step) => std.text.contains(step.frames.clone(), "data:from-task"),
                 .None => false,
             }
         }

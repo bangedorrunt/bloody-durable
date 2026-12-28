@@ -7,8 +7,11 @@ with crash recovery, and a journaled-effect runtime.
 Built on `durable.stream` (journal streams and the file store) and Blood's
 standard library. No Rust, C, or FFI.
 
-Full guide: [`docs/guides/durable-execution.md`](../docs/guides/durable-execution.md).
-Agent skill: [`skills/durable-execution/SKILL.md`](../skills/durable-execution/SKILL.md).
+Full guide: [`docs/guides/durable-execution.md`](../../docs/guides/durable-execution.md).
+Upstream guides: [Rivet mapping](../../docs/guides/rivet-mapping.md),
+[Golem mapping](../../docs/guides/golem-mapping.md), and
+[upstream docs parity](../../docs/guides/upstream-parity.md).
+Agent skill: [`skills/durable-execution/SKILL.md`](../../skills/durable-execution/SKILL.md).
 
 ## What it does
 
@@ -93,7 +96,7 @@ let e: durable.execution.Engine = durable.execution.Engine.new_file("/var/lib/ch
 ```
 
 A complete runnable demo is in
-[`examples/execution_demo.blood`](../examples/execution_demo.blood).
+[`examples/execution_demo.blood`](../../examples/execution_demo.blood).
 
 ## Verification
 
@@ -143,7 +146,7 @@ A complete runnable demo is in
 ## Benchmarks
 
 `blood bench -k bench_` from the repository root (benchmarks live in the
-[`benchmarks`](../benchmarks) package; Blood 0.0.21, `-O3`, Apple arm64; median
+[`benchmarks`](../../benchmarks) package; Blood 0.0.21, `-O3`, Apple arm64; median
 ns/iter):
 
 | Benchmark | ns/iter | p95 ns/iter | Peak RSS |

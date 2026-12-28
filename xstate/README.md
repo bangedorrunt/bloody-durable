@@ -5,6 +5,7 @@ A Blood-native port of the core XState v6 statechart semantics: a pure statechar
 The package is deliberately scoped to the pure core. It does not embed a JavaScript runtime, observables, framework adapters, the inspector, the codemod, SCXML, or `xstate/store`. Expressions and guards are JSON AST values evaluated by the Blood engine rather than JavaScript functions.
 
 Full guide: [`docs/guides/xstate.md`](../docs/guides/xstate.md).
+Parity overview: [upstream docs parity](../docs/guides/upstream-parity.md).
 Agent skill: [`skills/xstate/SKILL.md`](../skills/xstate/SKILL.md).
 
 ## Layout
@@ -61,7 +62,8 @@ assert sys.value(root) == std.json.Value.parse("""
 declares `verify` as a test dependency, so consumers do not need it at
 runtime. The tests explore a breaker machine, conform the model to the real
 engine, catch 3 planted model bugs with `verify.breaks`, reject broken SUTs,
-check input-driven initial snapshots, and render Mermaid.
+check input-driven initial snapshots, render Mermaid, and compare random
+event traces against an independent breaker reference model.
 
 ## JSON machine format
 
@@ -92,7 +94,7 @@ blood test
 blood lint
 ```
 
-The suite includes unit tests for the engine, JSON round-tripping, actor behavior, and test-only `verify` integration, plus `conformance_tests.blood`: 176 differential cases whose expected values, context, status, output, and execution traces were captured from `xstate@6.0.0-beta.15` running under a simulated clock. The differential harness lives outside the package in `~/.capy/work/xstate-v6-study/`. The full suite currently has 287 tests.
+The suite includes unit tests for the engine, JSON round-tripping, actor behavior, property tests over a reference breaker model, and test-only `verify` integration, plus `conformance_tests.blood`: 176 differential cases whose expected values, context, status, output, and execution traces were captured from `xstate@6.0.0-beta.15` running under a simulated clock. The live differential harness is [`verification/xstate_live_diff.mjs`](../verification/xstate_live_diff.mjs); a live run on 2026-12-28 passed 176/176 cases against `xstate@6.0.0-beta.15`. The full suite currently has 290 tests.
 
 ## Benchmarks
 
@@ -109,7 +111,7 @@ ns/iter):
 
 ## Known differences and limitations
 
-- Root-level `actions` definitions are not expanded; custom action references become `Exec` effects.
+- Root-level named `actions` definitions expand at call sites with a cycle guard; custom action references with no definition become `Exec` effects.
 - State `input` is not implemented. Rejecting transitions (`reject`), `Machine.check` (`accepted`/`rejected`/`partial`/`unhandled`), `Machine.can` for accepted/partial events, and the emitted `xstate.rejection` event are implemented; `onRejection` callbacks, invoke `onRejection`, `xstate.rejection.actor`, rejection schemas, and expression-valued rejection payloads are not.
 - Rejections on immediately raised internal events are not reported, matching XState; rejections on external, delayed, and lifecycle events are reported.
 - `@expr`/`@code` evaluators, `@exprLang`, `schemas`, `meta`/`tags`, `internalEvents`, `enq.listen`/`enq.subscribeTo`, `syncSnapshot`, and `xstate.snapshot.actor` are not implemented.

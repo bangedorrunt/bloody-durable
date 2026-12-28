@@ -350,3 +350,76 @@ test "broken machine SUTs fail conformance" {
     let drop_conformed = sp.try_conform(found.space, mut drop_sut, .{ name: "xstate_machine_breaker_drop_sut" })
     assert !(drop_conformed is .Proved { .. })
 }
+
+fn breaker_ref_step(phase: u64, failures: u64, ev: str) -> (bool, u64, u64) {
+    if ev == "fail" {
+        if phase == 0u64 && failures < 2u64 {
+            (true, 0u64, failures + 1u64)
+        } else {
+            (false, phase, failures)
+        }
+    } else if ev == "trip" {
+        if phase == 0u64 && failures >= 2u64 {
+            (true, 1u64, failures)
+        } else {
+            (false, phase, failures)
+        }
+    } else if ev == "cooldown" {
+        if phase == 1u64 {
+            (true, 2u64, failures)
+        } else {
+            (false, phase, failures)
+        }
+    } else if ev == "probeOk" {
+        if phase == 2u64 {
+            (true, 0u64, 0u64)
+        } else {
+            (false, phase, failures)
+        }
+    } else if ev == "probeFail" {
+        if phase == 2u64 {
+            (true, 1u64, failures)
+        } else {
+            (false, phase, failures)
+        }
+    } else {
+        (false, phase, failures)
+    }
+}
+
+test "breaker machine step matches an independent reference model on random event traces" {
+    let m: xstate.Machine = breaker_machine()?
+    let names: Vec<str> = ["fail", "trip", "cooldown", "probeOk", "probeFail", "other"]
+    verify.property(seed: 701u64, trials: 120) { mut t =>
+        let st: xstate.MachineState = m.initial(.Null).state
+        let phase: u64 = 0u64
+        let failures: u64 = 0u64
+        let len: u64 = t.draw<u64>() % 30u64 + 1u64
+        for _ in 0..len {
+            let idx: u64 = t.draw<u64>() % names.len()
+            let name: str = names[idx].clone()
+            let ev: xstate.Event = xstate.Event.new(name.clone())
+            let expected = breaker_ref_step(phase, failures, name.clone())
+            let cur: xstate.MachineState = st.clone()
+            let out = m.step(move cur, ev)
+            if out.handled != expected.0 {
+                return false
+            }
+            if out.handled {
+                phase = expected.1
+                failures = expected.2
+            }
+            let next: xstate.MachineState = out.state
+            let in_closed: bool = next.matches(m, "closed")
+            let in_open: bool = next.matches(m, "open")
+            let in_half: bool = next.matches(m, "halfOpen")
+            let phase_ok: bool = if phase == 0u64 { in_closed } else if phase == 1u64 { in_open } else { in_half }
+            let ctx_ok: bool = next.context_get("failures").as_u64() == .Some(failures)
+            if !phase_ok || !ctx_ok || !(next.status is xstate.Status.Active) || next.active.len() == 0u64 {
+                return false
+            }
+            st = next
+        }
+        true
+    }
+}

@@ -1,0 +1,128 @@
+//! Refined input constraints close to Golem's schema limits: integer bounds,
+//! text length, choice, prefix and suffix checks.
+
+namespace durable.actors
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Refined {
+    pub min_int: Option<i64>,
+    pub max_int: Option<i64>,
+    pub min_len: Option<u64>,
+    pub max_len: Option<u64>,
+    pub prefix: Option<str>,
+    pub suffix: Option<str>,
+    pub one_of: Vec<str>,
+}
+
+pub fn Refined.any() -> Refined {
+    Refined { min_int: .None, max_int: .None, min_len: .None, max_len: .None, prefix: .None, suffix: .None, one_of: [] }
+}
+
+pub fn Refined.uint_range(min: u64, max: u64) -> Refined {
+    let lo: i64 = if min > 9223372036854775807u64 { 9223372036854775807i64 } else { min.to_i64() }
+    let hi: i64 = if max > 9223372036854775807u64 { 9223372036854775807i64 } else { max.to_i64() }
+    Refined { min_int: .Some(lo), max_int: .Some(hi), ..Refined.any() }
+}
+
+pub fn Refined.int_range(min: i64, max: i64) -> Refined {
+    Refined { min_int: .Some(min), max_int: .Some(max), ..Refined.any() }
+}
+
+pub fn Refined.text_len(min: u64, max: u64) -> Refined {
+    Refined { min_len: .Some(min), max_len: .Some(max), ..Refined.any() }
+}
+
+pub fn Refined.choice(values: Vec<str>) -> Refined {
+    Refined { one_of: values.clone(), ..Refined.any() }
+}
+
+pub fn Refined.starts_with(prefix: str) -> Refined {
+    Refined { prefix: .Some(prefix.clone()), ..Refined.any() }
+}
+
+pub fn Refined.ends_with(suffix: str) -> Refined {
+    Refined { suffix: .Some(suffix.clone()), ..Refined.any() }
+}
+
+pub fn Refined.validate(r: Refined, value: std.json.Value) -> Result<(), ActorError> {
+    match r.min_int {
+        .Some(lo) => {
+            match value {
+                .Number { value: n } => {
+                    let parsed: Option<i64> = try { Option.Some<i64>(std.num.parse_i64(n.text.clone())?) } catch {
+                        std.Malformed { .. } => Option.None<i64>,
+                        std.Overflow { .. } => Option.None<i64>,
+                    }
+                    match parsed {
+                        .Some(v) => {
+                            if v < lo {
+                                return .Err(ActorError.refused("numeric value is below minimum ${lo}"))
+                            }
+                        },
+                        .None => return .Err(ActorError.refused("numeric value is not an integer")),
+                    }
+                },
+                _ => return .Err(ActorError.refused("numeric value expected")),
+            }
+        },
+        .None => {},
+    }
+    match r.max_int {
+        .Some(hi) => {
+            match value {
+                .Number { value: n } => {
+                    let parsed: Option<i64> = try { Option.Some<i64>(std.num.parse_i64(n.text.clone())?) } catch {
+                        std.Malformed { .. } => Option.None<i64>,
+                        std.Overflow { .. } => Option.None<i64>,
+                    }
+                    match parsed {
+                        .Some(v) => {
+                            if v > hi {
+                                return .Err(ActorError.refused("numeric value is above maximum ${hi}"))
+                            }
+                        },
+                        .None => return .Err(ActorError.refused("numeric value is not an integer")),
+                    }
+                },
+                _ => return .Err(ActorError.refused("numeric value expected")),
+            }
+        },
+        .None => {},
+    }
+    let touches_text: bool = r.min_len is .Some(_) || r.max_len is .Some(_) || r.prefix is .Some(_) || r.suffix is .Some(_) || r.one_of.len() > 0u64
+    if touches_text {
+        let text: str = match value {
+            .Str { value: s } => s.clone(),
+            _ => return .Err(ActorError.refused("text value expected")),
+        }
+        match r.min_len {
+            .Some(n) => if text.len() < n { return .Err(ActorError.refused("text is shorter than ${n}")) },
+            .None => {},
+        }
+        match r.max_len {
+            .Some(n) => if text.len() > n { return .Err(ActorError.refused("text is longer than ${n}")) },
+            .None => {},
+        }
+        match r.prefix {
+            .Some(p) => if !std.text.starts_with(text.clone(), p) { return .Err(ActorError.refused("text does not start with ${p}")) },
+            .None => {},
+        }
+        match r.suffix {
+            .Some(s) => if !std.text.ends_with(text.clone(), s) { return .Err(ActorError.refused("text does not end with ${s}")) },
+            .None => {},
+        }
+        if r.one_of.len() > 0u64 {
+            let found: bool = false
+            for i in 0..r.one_of.len() {
+                if r.one_of[i] == text {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return .Err(ActorError.refused("text is not one of the allowed values"))
+            }
+        }
+    }
+    .Ok(())
+}

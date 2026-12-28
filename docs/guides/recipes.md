@@ -102,18 +102,40 @@ ticks. See [Durable execution guide](durable-execution.md).
 Serve the Durable Streams protocol with live SSE:
 
 ```blood
-provide {
-    std.sys.Host,
-    std.tasks.Tasks = std.tasks.PoolTasks,
-    http.DnsLookup,
-    durable.stream.DurableStreamsExchange("", seed, "http://127.0.0.1:8080"),
-    http.Client.Live,
-    http.Ticker.None,
-    http.SseHub.None,
-    http.WorkerLane.None,
-    http.PipeLane.None,
-} {
-    http.serve_exchange(8080u16, http.ServeOptions { tick_ms: .Some(5u64), drain_ms: 5000u64 })?
+pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let seed: [u8; 32] = [7u8; 32]
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        durable.stream.DurableStreamsShared.New("", seed, "http://127.0.0.1:8080"),
+        durable.stream.DurableStreamsWorker,
+        http.Client.Live,
+        http.Ticker.None,
+        http.SseHub.None,
+        http.PipeLane.None,
+    } {
+        let pool: http.WorkerPool = http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: 32u64 },
+            workers: 4u64,
+            max_response_bytes: 0u64,
+        })?
+        defer pool.release()
+        scope {
+            let t_pool = fork { pool.run() }
+            defer {
+                pool.close()
+                let _ = std.tasks.Task.join_ok<()>(move t_pool)
+            }
+            provide {
+                durable.stream.DurableStreamsExchange,
+                http.WorkerLane.FromPool(pool),
+            } {
+                http.serve_exchange(8080u16, http.ServeOptions { tick_ms: .Some(5u64), drain_ms: 5000u64 })?
+            }
+        }
+    }
 }
 ```
 

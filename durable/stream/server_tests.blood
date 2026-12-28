@@ -84,7 +84,7 @@ test "loopback sse and long-poll timeout" {
         let (out, sse, b64) = Client.sse(c, "s", .None, .None)?
         assert !b64 && out.up_to_date && !out.closed
         assert std.text.contains(sse.clone(), "event: data")
-        assert std.text.contains(sse.clone(), "data: hi")
+        assert std.text.contains(sse.clone(), "data:hi")
         assert std.text.contains(sse.clone(), "event: control")
         let lp: ReadOutcome = Client.read(c, "s", ReadOptions.long_poll(.Some(format_offset(2u64)), .None, 10u64))?
         assert lp.status == 204u16 && lp.up_to_date && !lp.closed && lp.cursor is .Some(_)
@@ -190,7 +190,7 @@ fn exchange_meta() -> http.RequestMeta {
 }
 
 test "exchange live sse streams data, control, closure and timeout" {
-    provide { DurableStreamsExchange("", TEST_SEED, "http://local"), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+    provide { DurableStreamsShared.New("", TEST_SEED, "http://local"), DurableStreamsExchange, http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } {
         let meta: http.RequestMeta = exchange_meta()
         let put_req: http.Request = make_exchange_request("PUT /live HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n")?
         match http.Exchange.handle(meta, mut put_req, http.CompletedBody.Empty) {
@@ -207,7 +207,7 @@ test "exchange live sse streams data, control, closure and timeout" {
             .Pull { head, flight } => {
                 assert head.status == 200u16
                 assert head.header("content-type") == .Some("text/event-stream")
-                assert head.header("cache-control") == .Some("no-store")
+                assert head.header("cache-control") == .Some("no-cache")
                 assert head.header("stream-sse-data-encoding") is .None
                 flight
             },
@@ -233,7 +233,7 @@ test "exchange live sse streams data, control, closure and timeout" {
         assert step1 is .More
         let text1: str = std.text.from_utf8_lossy(buf.view_of())
         assert std.text.contains(text1.clone(), "event: data")
-        assert std.text.contains(text1.clone(), "data: b")
+        assert std.text.contains(text1.clone(), "data:b")
         assert std.text.contains(text1.clone(), "\"streamNextOffset\":\"${format_offset(2u64)}\"")
         let close_req: http.Request = make_exchange_request("POST /live HTTP/1.1\r\nHost: x\r\nStream-Closed: true\r\nContent-Length: 0\r\n\r\n")?
         match http.Exchange.handle(meta, mut close_req, http.CompletedBody.Empty) {
@@ -273,7 +273,7 @@ test "exchange live sse streams data, control, closure and timeout" {
 }
 
 test "exchange live sse advertises base64 for binary streams" {
-    provide { DurableStreamsExchange("", TEST_SEED, "http://local"), http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } {
+    provide { DurableStreamsShared.New("", TEST_SEED, "http://local"), DurableStreamsExchange, http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } {
         let meta: http.RequestMeta = exchange_meta()
         let put_req: http.Request = make_exchange_request("PUT /bin HTTP/1.1\r\nHost: x\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\n\r\n")?
         match http.Exchange.handle(meta, mut put_req, http.CompletedBody.Empty) {
