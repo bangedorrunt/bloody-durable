@@ -95,6 +95,24 @@ need an OpenAI-compatible endpoint at the URL in `examples/host/main.blood`
 (`http://127.0.0.1:11434/v1/chat/completions`); the loopback tests cover the
 journaled agent path with a stub client.
 
+## Live config-driven server check
+
+Build and run the Golem-like server from its sample `golem.yaml`:
+
+```sh
+blood build examples_golem.main -o /tmp/bloody_golem_test
+/tmp/bloody_golem_test plan examples/golem/golem.yaml
+/tmp/bloody_golem_test deploy examples/golem/golem.yaml --dry-run
+/tmp/bloody_golem_test serve examples/golem/golem.yaml &
+curl -X POST http://127.0.0.1:8081/actors/Counter/demo/call/add -d 3
+curl http://127.0.0.1:8081/actors/Counter/demo
+```
+
+The sample config uses `127.0.0.1:8081` for HTTP and `127.0.0.1:8082` for the
+WebSocket bridge. Connect to `ws://127.0.0.1:8082/ws/chat` to append bytes to
+stream `chat`; new stream bytes return as binary frames. `deploy` writes a
+manifest under the directory that holds the config.
+
 ## Live comparison
 
 These runs compare the repository with the official upstream tools. Results

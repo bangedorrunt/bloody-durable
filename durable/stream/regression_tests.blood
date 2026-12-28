@@ -302,9 +302,59 @@ test "regression: webhook failure schedules retry and maintenance redelivers" {
         assert http.ClientStubCtrl.requests().len() == 1u64
         let sub_json: str = Client.get_subscription(c, "wh-1")?
         assert std.text.contains(sub_json.clone(), "\"status\":\"failed\"")
+        let _ = Client.append(c, "events/a", std.bytes.of_str("again"), AppendOptions { content_type: .Some("text/plain"), ..AppendOptions.empty() })?
+        assert http.ClientStubCtrl.requests().len() == 1u64
         std.sys.Clock.Test.advance(std.time.millis(2000i64))
         let _ = Client.get_subscription(c, "wh-1")?
         assert http.ClientStubCtrl.requests().len() == 2u64
+    }
+}
+
+test "subscription phases cover pending, claim, ack, and tombstone" {
+    provide { std.sys.MemFs } {
+        let se: SubscriptionEngine = SubscriptionEngine.new_memory(TEST_SEED, "http://local")
+        let cfg: SubscriptionConfig = SubscriptionConfig {
+            sub_type: "pull-wake",
+            pattern: .Some("events/*"),
+            wake_stream: .Some("wake/pool"),
+            lease_ttl_ms: 5000u64,
+            ..SubscriptionConfig.empty()
+        }
+        let tails: Map<str, str> = Map.new()
+        let _ = SubscriptionEngine.create_or_confirm(mut se, "sub", cfg, tails.clone(), 1000u64)?
+        let _ = SubscriptionEngine.on_append(mut se, "events/a", format_offset(0u64), format_offset(1u64), tails.clone(), 1001u64)?
+        let pending: Subscription = match se.subs.lookup_str("sub") {
+            .Some(s) => s,
+            .None => fail std.NotFound {},
+        }
+        assert pending.phase is .WakePending && pending.wake_in_flight
+        let claim: ClaimOutcome = SubscriptionEngine.claim(mut se, "sub", "worker", tails.clone(), 1002u64)?
+        assert claim.status == 200u16
+        let claimed: Subscription = match se.subs.lookup_str("sub") {
+            .Some(s) => s,
+            .None => fail std.NotFound {},
+        }
+        assert claimed.phase is .Claimed && claimed.holder == .Some("worker")
+        let tails_after: Map<str, str> = Map.new()
+        tails_after.insert("events/a", format_offset(1u64))
+        let acks: Vec<(str, str)> = [("events/a", format_offset(1u64))]
+        let acked: AckOutcome = SubscriptionEngine.ack(mut se, "sub", claim.wake_id.clone(), claim.generation, .Some(claim.token.clone()), acks, true, tails_after.clone(), 1003u64)?
+        assert acked.ok
+        let idle: Subscription = match se.subs.lookup_str("sub") {
+            .Some(s) => s,
+            .None => fail std.NotFound {},
+        }
+        assert idle.phase is .Idle && !idle.wake_in_flight && idle.wake_id is .None && idle.holder is .None
+        let _ = SubscriptionEngine.on_append(mut se, "events/a", format_offset(1u64), format_offset(2u64), tails_after.clone(), 1004u64)?
+        let _ = SubscriptionEngine.claim(mut se, "sub", "worker", tails_after.clone(), 1005u64)?
+        SubscriptionEngine.delete(mut se, "sub", 1006u64)?
+        let dead: Subscription = match se.subs.lookup_str("sub") {
+            .Some(s) => s,
+            .None => fail std.NotFound {},
+        }
+        assert dead.phase is .Deleted && dead.deleted && dead.status == "deleted"
+        assert !dead.wake_in_flight && dead.wake_id is .None && dead.wake_token is .None && dead.holder is .None
+        assert dead.next_attempt_at_ms is .None && dead.wake_snapshot.len() == 0u64
     }
 }
 

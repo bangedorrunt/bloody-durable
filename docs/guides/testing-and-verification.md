@@ -11,12 +11,14 @@ Run the fast checks before sending a change.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check                 # typecheck and sync the workspace
-blood test                  # all 483 tests
+blood test                  # all 501 tests
 blood test durable.stream   # package-specific
 blood test durable.execution
 blood test durable.workflow
 blood test durable.actors
 blood test durable.host
+blood test durable.sql
+blood test durable.deploy
 blood test parity
 blood test xstate
 blood lint                  # lint; warnings fail the run, advice does not
@@ -32,15 +34,17 @@ if a package-specific run reports no tests.
 
 | Package | Tests | Files |
 | --- | ---: | --- |
-| `durable.stream` | 64 | `engine_tests.blood` (24), `durable_io_tests.blood` (5), `server_tests.blood` (10), `verify_tests.blood` (11), `regression_tests.blood` (14) |
+| `durable.stream` | 66 | `engine_tests.blood` (24), `durable_io_tests.blood` (5), `server_tests.blood` (10), `verify_tests.blood` (11), `regression_tests.blood` (14), `ws_tests.blood` (2) |
 | `durable.execution` | 73 | `engine_tests.blood` (22), `runtime_tests.blood` (12), `cron_tests.blood` (7), `state_tests.blood` (9), `verify_tests.blood` (12), `regression_tests.blood` (11) |
 | `durable.workflow` | 20 | `workflow_tests.blood` (14), `verify_tests.blood` (5), `regression_tests.blood` (1) |
 | `durable.actors` | 27 | `actors_tests.blood` (18), `verify_tests.blood` (9) |
-| `durable.host` | 5 | `host_tests.blood` (5) |
+| `durable.host` | 11 | `host_tests.blood` (5), `llm_tests.blood` (6) |
+| `durable.sql` | 5 | `sql_tests.blood` (5) |
+| `durable.deploy` | 5 | `deploy_tests.blood` (5) |
 | `xstate` | 290 | `machine_tests.blood`, `engine_tests.blood`, `json_tests.blood`, `actor_tests.blood`, `parity_tests.blood`, `verify_tests.blood`, `conformance_tests.blood` |
 | `parity` | 4 | `contract_tests.blood` |
 
-The total is 483 tests. `verify_tests.blood` files are test-only; `verify` is
+The total is 501 tests. `verify_tests.blood` files are test-only; `verify` is
 declared as a test dependency, so library consumers do not need it at runtime.
 
 ## `pkg/verify` models and mutation gates
@@ -152,6 +156,14 @@ the captured expectations with a clear explanation in the change.
   `HostExchange`, `DurableStreamsShared.New`, `http.Client.Stub`,
   `std.sys.Clock.Test`, and `std.sys.MemFs`. Cover actor calls, views,
   history, idempotency, auth, webhooks, agent turn replay and stream routes.
+  Cover LLM helpers with `http.Client.Stub` and `ClientStubCtrl` route
+  switching.
+- For SQL tests, use `std.sys.MemFs` with `std.sys.Clock.Live`; cover path
+  safety, CRUD, typed rows, actor isolation, migrations and journaled step
+  replay.
+- For deploy tests, parse inline YAML strings, check listen parsing and plan
+  validation, and run CLI plan/dry-run/deploy against `std.sys.MemFs` with
+  `std.sys.Clock.Test`.
 - For xstate tests, cover JSON round-tripping, guards/actions, actor timers,
   rejections, and Mermaid output.
 - For parity tests, cover parsing, validation, fingerprint stability, drift
@@ -169,7 +181,8 @@ each package README.
 - [ ] `blood check` passes.
 - [ ] `blood test` passes (or the affected package-specific suite passes).
 - [ ] `blood lint` exits 0.
-- [ ] `blood run examples` still runs all five demos and the server examples build.
+- [ ] `blood run examples` still runs all five demos; `examples_server`,
+      `examples_host`, and `examples_golem` build.
 - [ ] New public APIs are documented in the package README and the matching
       guide under `docs/guides/`.
 - [ ] Relative Markdown links in docs and skills resolve.

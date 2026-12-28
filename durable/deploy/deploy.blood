@@ -1,0 +1,220 @@
+namespace durable.deploy
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DeployPlan {
+    pub app: str
+    pub host: str
+    pub port: u16
+    pub ws_port: u16
+    pub storage: str
+    pub actor_types: Vec<str>
+    pub agent_names: Vec<str>
+    pub steps: Vec<str>
+}
+
+@derive(std.Json)
+struct DeployManifest {
+    app: str
+    host: str
+    port: u16
+    ws_port: u16
+    storage: str
+    actors: Vec<ActorConfig>
+    agents: Vec<AgentConfig>
+    deployed_at_ms: u64
+    steps: Vec<str>
+}
+
+pub fn parse_listen(listen: str) -> Result<(str, u16), str> {
+    let colon: u64 = try {
+        std.text.rfind(listen.clone(), ":")?
+    } catch {
+        std.NotFound { .. } => return Result<(str, u16), str>.Err("listen must be host:port"),
+    }
+    let host_raw: str = listen[0..colon].clone()
+    let host: str = if host_raw.len() == 0u64 { "127.0.0.1" } else { host_raw }
+    let port_text: str = listen[colon + 1u64..].clone()
+    let parsed: Result<u64, str> = try {
+        Result<u64, str>.Ok(std.num.parse_u64(port_text)?)
+    } catch {
+        std.Malformed { .. } => Result<u64, str>.Err("listen port is not a number"),
+        std.Overflow { .. } => Result<u64, str>.Err("listen port is too large"),
+    }
+    let port: u64 = match parsed {
+        .Ok(p) => p,
+        .Err(e) => return Result<(str, u16), str>.Err(e),
+    }
+    if port == 0u64 || port > 65535u64 {
+        return Result<(str, u16), str>.Err("listen port must be between 1 and 65535")
+    }
+    let host_bad: bool = try {
+        let _ = std.sys.Ipv4Addr.parse(host.clone())?
+        false
+    } catch {
+        std.Malformed { .. } => true,
+    }
+    if host_bad {
+        return Result<(str, u16), str>.Err("listen host must be an IPv4 address")
+    }
+    Result<(str, u16), str>.Ok((host, port.to_u16()))
+}
+
+pub fn build_plan(config: AppConfig) -> Result<DeployPlan, str> {
+    if config.name.len() == 0u64 {
+        return Result<DeployPlan, str>.Err("name is required")
+    }
+    let listen: Result<(str, u16), str> = parse_listen(config.listen.clone())
+    let (host, port): (str, u16) = match listen {
+        .Ok(v) => v,
+        .Err(e) => return Result<DeployPlan, str>.Err(e),
+    }
+    let actor_types: Vec<str> = []
+    for i in 0..config.actors.len() {
+        let kind: str = config.actors[i].actor_type.clone()
+        if kind.len() == 0u64 {
+            return Result<DeployPlan, str>.Err("actor type is required")
+        }
+        for j in 0..actor_types.len() {
+            if actor_types[j] == kind {
+                return Result<DeployPlan, str>.Err("duplicate actor type: ${kind}")
+            }
+        }
+        actor_types.push(kind)
+    }
+    let agent_names: Vec<str> = []
+    for i in 0..config.agents.len() {
+        let name: str = config.agents[i].name.clone()
+        if name.len() == 0u64 {
+            return Result<DeployPlan, str>.Err("agent name is required")
+        }
+        if config.agents[i].model_url.len() == 0u64 {
+            return Result<DeployPlan, str>.Err("agent ${name} needs model_url")
+        }
+        for j in 0..agent_names.len() {
+            if agent_names[j] == name {
+                return Result<DeployPlan, str>.Err("duplicate agent name: ${name}")
+            }
+        }
+        agent_names.push(name)
+    }
+    let steps: Vec<str> = []
+    steps.push("validate config: ${config.name}")
+    if config.storage.len() == 0u64 {
+        steps.push("storage: memory")
+    } else {
+        steps.push("storage: ${config.storage}")
+    }
+    for i in 0..config.actors.len() {
+        steps.push("register actor ${config.actors[i].actor_type} (initial_state=${config.actors[i].initial_state})")
+    }
+    for i in 0..config.agents.len() {
+        steps.push("configure agent ${config.agents[i].name} -> ${config.agents[i].model_url}")
+    }
+    steps.push("serve HTTP on http://${host}:${port}")
+    if config.ws_port > 0u16 {
+        steps.push("serve WebSocket bridge on ws://${host}:${config.ws_port}/ws/{stream}")
+    } else {
+        steps.push("serve WebSocket bridge: disabled")
+    }
+    Result<DeployPlan, str>.Ok(DeployPlan {
+        app: config.name.clone(),
+        host,
+        port,
+        ws_port: config.ws_port,
+        storage: config.storage.clone(),
+        actor_types,
+        agent_names,
+        steps,
+    })
+}
+
+pub fn render_plan_text(plan: DeployPlan) -> str {
+    let out: str = "deploy plan for ${plan.app}\n"
+    out.push("  http: http://${plan.host}:${plan.port}\n")
+    if plan.ws_port > 0u16 {
+        out.push("  websocket: ws://${plan.host}:${plan.ws_port}/ws/{stream}\n")
+    } else {
+        out.push("  websocket: disabled\n")
+    }
+    if plan.storage.len() == 0u64 {
+        out.push("  storage: memory\n")
+    } else {
+        out.push("  storage: ${plan.storage}\n")
+    }
+    for i in 0..plan.actor_types.len() {
+        out.push("  actor: ${plan.actor_types[i]}\n")
+    }
+    for i in 0..plan.agent_names.len() {
+        out.push("  agent: ${plan.agent_names[i]}\n")
+    }
+    for i in 0..plan.steps.len() {
+        out.push("  ${i + 1u64}. ${plan.steps[i]}\n")
+    }
+    out
+}
+
+pub fn config_dir(path: str) -> str {
+    let idx: u64 = try {
+        std.text.rfind(path.clone(), "/")?
+    } catch {
+        std.NotFound { .. } => return ".",
+    }
+    if idx == 0u64 {
+        "/"
+    } else {
+        path[0..idx].clone()
+    }
+}
+
+pub fn manifest_path(config_path: str) -> str {
+    let dir: str = config_dir(config_path.clone())
+    if dir == "/" {
+        "/.golem/deploy.json"
+    } else {
+        "${dir}/.golem/deploy.json"
+    }
+}
+
+fn ensure_dir(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let made: Result<(), std.sys.IoError> = try {
+        Result<(), std.sys.IoError>.Ok(std.sys.Fs.make_dir_all(path.clone())?)
+    } catch {
+        err => Result<(), std.sys.IoError>.Err(err),
+    }
+    match made {
+        .Ok(_) => Result<(), str>.Ok(()),
+        .Err(_) => Result<(), str>.Err("cannot create deploy directory: ${path}"),
+    }
+}
+
+pub fn apply_deploy(config: AppConfig, plan: DeployPlan, config_path: str, now_ms: u64) -> Result<str, str> needs { std.sys.Fs } {
+    let dir: str = config_dir(config_path.clone())
+    let deploy_dir: str = if dir == "/" { "/.golem" } else { "${dir}/.golem" }
+    match ensure_dir(deploy_dir) {
+        .Ok(_) => {},
+        .Err(e) => return Result<str, str>.Err(e),
+    }
+    let manifest: DeployManifest = DeployManifest {
+        app: plan.app.clone(),
+        host: plan.host.clone(),
+        port: plan.port,
+        ws_port: plan.ws_port,
+        storage: plan.storage.clone(),
+        actors: config.actors.clone(),
+        agents: config.agents.clone(),
+        deployed_at_ms: now_ms,
+        steps: plan.steps.clone(),
+    }
+    let path: str = manifest_path(config_path)
+    let text: str = std.json.encode(manifest)
+    let wrote: Result<(), str> = try {
+        std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(text).view_of())?
+        Result<(), str>.Ok(())
+    } catch {
+        std.sys.IoError { .. } => Result<(), str>.Err("cannot write deploy manifest: ${path}"),
+    }
+    match wrote {
+        .Ok(_) => Result<str, str>.Ok(path),
+        .Err(e) => Result<str, str>.Err(e),
+    }
+}

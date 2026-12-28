@@ -119,6 +119,62 @@ A missing earlier turn returns `409 run_gap`. A turn at or past `max_turns`
 returns `409 turn_limit`. A failed model call returns `502` and records nothing,
 so the same turn can be retried.
 
+## LLM helpers
+
+`durable.host` also exports helpers over the same `AgentDef` and
+`http.Client` services for callers that do not use the `/agents` route:
+
+| Function | Behavior |
+| --- | --- |
+| `llm_chat(agent, messages, tools, retry)` | POST to the chat completions endpoint and parse `content`, `finish_reason`, and `tool_calls`. Retries failed calls up to `retry.max_attempts`. |
+| `llm_structured<T>(agent, input, schema_name, schema_json, retry)` | Send `response_format: json_schema` with `strict: true` and decode `content` as `T` through `std.Json`. Retries failed calls and invalid JSON replies. Invalid schema JSON returns `invalid_schema`; a bad model reply after retries returns `structured_output`. |
+| `llm_tool_loop(agent, messages, tools, max_rounds, retry, dispatch)` | Call the model until it returns no tool calls. Each tool call runs `dispatch(name, arguments)` and the result is added as a `tool` message. Stops with `tool_limit` after `max_rounds`; tool failures return `tool_error`. |
+| `llm_journaled_tool_loop(mut engine, agent, run_id, input, tools, max_rounds, retry, now_ms, dispatch)` | Same loop, with each model round and tool result stored as a `durable.execution.Engine` effect under `<agent>/<run_id>`. Repeating the run replays replies and tool results without calling the model or `dispatch`; changed input returns `history_diverged`. |
+
+`LlmMessage` has constructors `system`, `user`, `assistant`, and `tool`.
+`LlmTool.new(name, description)` uses an empty object schema;
+`LlmTool.with_parameters(name, description, parameters_json)` sets the JSON
+schema. `llm_backoff_ms(attempt, retry)` computes the capped exponential delay
+for callers that schedule their own retries. `LlmRetry` defaults to 3 attempts,
+100 ms base delay, and 2000 ms cap.
+
+```blood
+let tools: Vec<durable.host.LlmTool> = [
+    durable.host.LlmTool.new("lookup".clone(), "Read a value".clone()),
+]
+let answer: durable.host.LlmReply = durable.host.llm_tool_loop(
+    agent.clone(),
+    [durable.host.LlmMessage.user("find x".clone())],
+    tools,
+    4u64,
+    durable.host.LlmRetry.new(3u64),
+    |name: str, args: str| -> Result<str, str> { .Ok("value") },
+)?
+```
+
+## Config-driven server and deploy
+
+`durable.deploy` builds a server from a `golem.yaml` subset:
+`name`, `listen`, `ws_port`, `storage`, `auth_token`, `actors[]`, and
+`agents[]`. `run_cli` handles `plan`, `deploy [--dry-run]`, `serve`, and
+`help`; `deploy` writes `<config_dir>/.golem/deploy.json`. `serve_app`
+registers configured actor types, provides the generic actor handler
+(`get`/`state`, `set`, `echo`, `add`, fallback state set), serves
+`HostExchange` on `listen`, and starts `durable.stream.ws_serve(ws_port)` when
+`ws_port` is not zero. The runnable binary is
+[`examples/golem`](../../examples/golem/README.md):
+
+```sh
+blood build examples_golem.main -o ./golem
+./golem plan examples/golem/golem.yaml
+./golem deploy examples/golem/golem.yaml --dry-run
+./golem deploy examples/golem/golem.yaml
+./golem serve examples/golem/golem.yaml
+```
+
+See [`durable/deploy/README.md`](../../durable/deploy/README.md) for config
+fields, defaults, manifest behavior, and limits.
+
 Examples of the routes:
 
 ```sh
@@ -144,9 +200,10 @@ agent, and Durable Streams on the same exchange.
 - Host routes have no OpenAPI document or generated typed clients.
 - `POST /actors/.../call/...` passes the raw request body as the actor input
   string; JSON fields are not extracted.
-- Agent turns are one request and one reply per turn. There is no streaming
-  output, tool loop, MCP client, sandbox, code generator, or deployment control
-  plane.
+- Agent turns are one request and one reply per turn. The LLM helpers add
+  retries, structured JSON output, and journaled or direct tool loops, but
+  there is no streaming output, MCP client, sandbox, code generator, or
+  hosted deployment control plane.
 - The agent journal uses `durable.execution.Engine`, so it needs `std.sys.Fs`
   and `http.Client` but no other package.
 - `auth_token` is compared as plain text and is not rate limited. Put TLS and
@@ -160,6 +217,8 @@ agent, and Durable Streams on the same exchange.
 blood test durable.host
 ```
 
-The five tests cover actor calls, views, history, idempotency keys, errors,
+The 11 tests cover actor calls, views, history, idempotency keys, errors,
 webhook completion and actor resume, bearer auth, agent turn replay and
-divergence checks, and actor-scoped stream routes on `HostExchange`.
+divergence checks, actor-scoped stream routes on `HostExchange`, backoff,
+structured output, retries, tool loops, and journaled tool replay in
+`llm_tests.blood`.

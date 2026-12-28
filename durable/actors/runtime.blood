@@ -77,11 +77,20 @@ pub fn ActorSystem.load(mut sys: ActorSystem) -> Result<(), ActorError> needs { 
             .Some(snap) => {
                 sys.defs = snap.defs.clone()
                 for i in 0..snap.actors.len() {
-                    let rec: ActorRecord = snap.actors[i].clone()
-                    let key: str = actor_key(rec.actor_type.clone(), rec.actor_id.clone())
-                    sys.actors.insert(key, rec)
+                    let rec: ActorRecord = ActorRecord.normalized(snap.actors[i].clone())
+                    let active: Option<ActiveCall> = match rec.active {
+                        .Some(a) => .Some(ActiveCall.normalized(a.clone())),
+                        .None => .None,
+                    }
+                    let loaded: ActorRecord = ActorRecord { active, ..rec }
+                    let key: str = actor_key(loaded.actor_type.clone(), loaded.actor_id.clone())
+                    sys.actors.insert(key, loaded)
                 }
-                sys.schedules = snap.schedules.clone()
+                let loaded_schedules: Vec<ScheduledCall> = []
+                for i in 0..snap.schedules.len() {
+                    loaded_schedules.push(ScheduledCall.normalized(snap.schedules[i].clone()))
+                }
+                sys.schedules = loaded_schedules
             },
             .None => return .Err(ActorError.internal("actor snapshot is corrupt")),
         }
@@ -326,6 +335,7 @@ fn build_active(q: QueuedCall, base_state: str, now_ms: u64) -> ActiveCall {
         waiting_until_ms: .None,
         waiting_promise: .None,
         wait_kind: "none",
+        wait: .NoWait,
         started_at_ms: now_ms,
     }
 }
@@ -394,24 +404,26 @@ fn finish_active(mut sys: ActorSystem, key: str, ctx: ActorCtx, result: Result<s
         for i in 0..pending_entries.len() {
             mut_active.entries.push(pending_entries[i].clone())
         }
-        mut_active.waiting_until_ms = ctx.wait_until_ms
-        mut_active.waiting_promise = ctx.wait_promise_id.clone()
-        mut_active.wait_kind = if ctx.wait_kind.len() > 0u64 { ctx.wait_kind.clone() } else { "timer" }
+        let wait: WaitKind = WaitKind.from_suspend_request(ctx.wait_kind.clone())
+        let paused: ActiveCall = ActiveCall {
+            waiting_until_ms: ctx.wait_until_ms,
+            waiting_promise: ctx.wait_promise_id.clone(),
+            ..ActiveCall.with_wait(mut_active.clone(), wait)
+        }
         merge_promises(mut mut_rec, ctx.pending_promises.clone())
-        mut_rec.active = .Some(mut_active.clone())
-        mut_rec.status = "waiting"
+        mut_rec.active = .Some(paused.clone())
+        mut_rec = ActorRecord.with_phase(mut_rec, .Waiting)
         mut_rec.updated_at_ms = now_ms
         put_record(mut sys, mut_rec.clone())
         ActorSystem.save(sys)?
-        return .Ok(active_result(mut_rec, mut_active, "waiting", now_ms))
+        return .Ok(active_result(mut_rec, paused, "waiting", now_ms))
     }
     if read_only_violation {
         let err: ActorError = ActorError.new(READ_ONLY_SIDE_EFFECT.clone(), "a read-only method attempted a side effect")
         let call: CompletedCall = make_completed(active.call_key.clone(), active.method.clone(), active.input.clone(), active.input_hash.clone(), false, "", err.clone(), now_ms)
         mut_rec.completed.push(call.clone())
         mut_rec.active = .None
-        mut_rec.blocked = true
-        mut_rec.status = "blocked"
+        mut_rec = ActorRecord.with_phase(mut_rec, .Blocked)
         mut_rec.last_error = err.message.clone()
         mut_rec.failed_state = .Some(active.base_state.clone())
         mut_rec.updated_at_ms = now_ms
@@ -447,7 +459,7 @@ fn finish_active(mut sys: ActorSystem, key: str, ctx: ActorCtx, result: Result<s
     }
     mut_rec.calls = mut_rec.calls + 1u64
     mut_rec.active = .None
-    mut_rec.status = "idle"
+    mut_rec = ActorRecord.with_phase(mut_rec, .Idle)
     mut_rec.last_error = ""
     mut_rec.updated_at_ms = now_ms
     if active.read_only {
@@ -475,8 +487,8 @@ fn finish_active(mut sys: ActorSystem, key: str, ctx: ActorCtx, result: Result<s
 
 fn step_pause_pending(sys: ActorSystem, actor_type: str, actor_id: str) -> bool {
     match get_record(sys, actor_type, actor_id) {
-        .Some(rec) => !rec.blocked && match rec.active {
-            .Some(a) => a.wait_kind == "step",
+        .Some(rec) => !rec.phase.is_blocked() && match rec.active {
+            .Some(a) => a.wait is .Step,
             .None => false,
         },
         .None => false,
@@ -513,20 +525,14 @@ fn run_active(mut sys: ActorSystem, actor_type: str, actor_id: str, now_ms: u64,
 }
 
 fn active_ready(active: ActiveCall, rec: ActorRecord, now_ms: u64) -> bool {
-    if active.wait_kind == "none" {
-        return true
-    }
-    if active.wait_kind == "step" {
-        return true
-    }
-    if active.wait_kind == "timer" {
-        return match active.waiting_until_ms {
+    match active.wait {
+        .NoWait => true,
+        .Step => true,
+        .Timer => match active.waiting_until_ms {
             .Some(until) => now_ms >= until,
             .None => true,
-        }
-    }
-    if active.wait_kind == "promise" {
-        match active.waiting_promise {
+        },
+        .Promise => match active.waiting_promise {
             .Some(pid) => {
                 for i in 0..rec.promises.len() {
                     if rec.promises[i].id == pid && rec.promises[i].completed {
@@ -539,9 +545,7 @@ fn active_ready(active: ActiveCall, rec: ActorRecord, now_ms: u64) -> bool {
                 }
             },
             .None => true,
-        }
-    } else {
-        true
+        },
     }
 }
 
@@ -558,7 +562,7 @@ pub fn ActorSystem.drain(mut sys: ActorSystem, actor_type: str, actor_id: str, n
             .Some(r) => r,
             .None => break,
         }
-        if rec.blocked {
+        if rec.phase.is_blocked() {
             break
         }
         match rec.active {
@@ -585,9 +589,9 @@ pub fn ActorSystem.drain(mut sys: ActorSystem, actor_type: str, actor_id: str, n
                 }
                 let new_active: ActiveCall = build_active(first.clone(), next_rec.state.clone(), now_ms)
                 next_rec.active = .Some(new_active.clone())
-                next_rec.status = "running"
-                next_rec.updated_at_ms = now_ms
-                put_record(mut sys, next_rec.clone())
+                let running_rec: ActorRecord = ActorRecord.with_phase(next_rec, .Running)
+                running_rec.updated_at_ms = now_ms
+                put_record(mut sys, running_rec.clone())
                 ActorSystem.save(sys)?
                 let rep: ActorCallResult = run_active(mut sys, actor_type.clone(), actor_id.clone(), now_ms, handler)?
                 results.push(rep)
@@ -623,6 +627,9 @@ pub fn ActorSystem.call(mut sys: ActorSystem, actor_type: str, actor_id: str, me
     if def.ephemeral {
         mut_rec.state = def.initial_state.clone()
         mut_rec.active = .None
+        mut_rec = ActorRecord.with_phase(mut_rec, .Idle)
+        mut_rec.failed_state = .None
+        mut_rec.last_error = ""
         mut_rec.queue = []
         mut_rec.cache = []
         mut_rec.oplog = []
@@ -630,7 +637,7 @@ pub fn ActorSystem.call(mut sys: ActorSystem, actor_type: str, actor_id: str, me
         mut_rec.promises = []
         mut_rec.next_seq = 0u64
     }
-    if mut_rec.blocked {
+    if mut_rec.phase.is_blocked() {
         return .Ok(ActorCallResult {
             key: match opts.idempotency_key.clone() { .Some(k) => k.clone(), .None => "" },
             actor_type: actor_type.clone(),
@@ -675,7 +682,7 @@ pub fn ActorSystem.call(mut sys: ActorSystem, actor_type: str, actor_id: str, me
             if at > now_ms {
                 let mut_exists: bool = false
                 for i in 0..sys.schedules.len() {
-                    if sys.schedules[i].key == call_key && !sys.schedules[i].cancelled && !sys.schedules[i].fired {
+                    if sys.schedules[i].key == call_key && sys.schedules[i].phase.can_fire() {
                         mut_exists = true
                         break
                     }
@@ -684,7 +691,7 @@ pub fn ActorSystem.call(mut sys: ActorSystem, actor_type: str, actor_id: str, me
                     let sched: ScheduledCall = ScheduledCall {
                         key: call_key.clone(), actor_type: actor_type.clone(), actor_id: actor_id.clone(),
                         method: method.clone(), input: input.clone(), at_ms: at, interval_ms: .None,
-                        fired: false, cancelled: false, created_at_ms: now_ms,
+                        phase: .Pending, fired: false, cancelled: false, created_at_ms: now_ms,
                     }
                     sys.schedules.push(sched)
                 }
@@ -735,7 +742,7 @@ pub fn ActorSystem.call(mut sys: ActorSystem, actor_type: str, actor_id: str, me
     }
     let active: ActiveCall = build_active(q.clone(), mut_rec.state.clone(), now_ms)
     mut_rec.active = .Some(active.clone())
-    mut_rec.status = "running"
+    mut_rec = ActorRecord.with_phase(mut_rec, .Running)
     mut_rec.updated_at_ms = now_ms
     put_record(mut sys, mut_rec.clone())
     ActorSystem.save(sys)?
@@ -794,8 +801,8 @@ pub fn ActorSystem.view(sys: ActorSystem, actor_type: str, actor_id: str) -> Res
         revision: rec.revision.clone(),
         state: rec.state.clone(),
         calls: rec.calls,
-        status: rec.status.clone(),
-        blocked: rec.blocked,
+        status: rec.phase.as_status(),
+        blocked: rec.phase.is_blocked(),
         queue_len: rec.queue.len(),
         active_key,
         active_until_ms: active_until,
@@ -841,7 +848,7 @@ pub fn ActorSystem.list(sys: ActorSystem, actor_type: str) -> Vec<ActorView> {
         let active_until: Option<u64> = match rec.active { .Some(a) => a.waiting_until_ms, .None => .None }
         out.push(ActorView {
             actor_type: rec.actor_type.clone(), actor_id: rec.actor_id.clone(), revision: rec.revision.clone(),
-            state: rec.state.clone(), calls: rec.calls, status: rec.status.clone(), blocked: rec.blocked,
+            state: rec.state.clone(), calls: rec.calls, status: rec.phase.as_status(), blocked: rec.phase.is_blocked(),
             queue_len: rec.queue.len(), active_key, active_until_ms: active_until,
             snapshot_call: rec.snapshot_call, snapshot_at_ms: rec.snapshot_at_ms, fork_parent: rec.fork_parent.clone(),
         })
@@ -859,7 +866,7 @@ pub fn ActorSystem.pending_call(sys: ActorSystem, actor_type: str, actor_id: str
             if a.call_key == key {
                 return .Some(ActorCallResult {
                     key: key.clone(), actor_type: rec.actor_type.clone(), actor_id: rec.actor_id.clone(),
-                    method: a.method.clone(), status: if a.wait_kind == "none" { "running" } else { "waiting" },
+                    method: a.method.clone(), status: if a.wait is .NoWait { "running" } else { "waiting" },
                     ok: false, output: "", error_code: "", error_message: "",
                     until_ms: a.waiting_until_ms, attempts: a.attempts, cached: false, queued: true,
                 })
@@ -986,14 +993,14 @@ pub fn ActorSystem.schedule_call(mut sys: ActorSystem, actor_type: str, actor_id
         .None => opaque_id("sched", [actor_type.clone(), actor_id.clone(), method.clone(), "${at_ms}", "${now_ms}"]),
     }
     for i in 0..sys.schedules.len() {
-        if sys.schedules[i].key == sched_key && !sys.schedules[i].cancelled {
+        if sys.schedules[i].key == sched_key && !(sys.schedules[i].phase is .Cancelled) {
             return .Ok(sys.schedules[i].clone())
         }
     }
     let sched: ScheduledCall = ScheduledCall {
         key: sched_key.clone(), actor_type: actor_type.clone(), actor_id: actor_id.clone(),
         method: method.clone(), input: input.clone(), at_ms, interval_ms: interval_ms,
-        fired: false, cancelled: false, created_at_ms: now_ms,
+        phase: .Pending, fired: false, cancelled: false, created_at_ms: now_ms,
     }
     sys.schedules.push(sched.clone())
     ActorSystem.save(sys)?
@@ -1004,8 +1011,8 @@ pub fn ActorSystem.cancel_schedule(mut sys: ActorSystem, key: str) -> Result<boo
     ActorSystem.load(mut sys)?
     let found: bool = false
     for i in 0..sys.schedules.len() {
-        if sys.schedules[i].key == key && !sys.schedules[i].cancelled {
-            sys.schedules[i].cancelled = true
+        if sys.schedules[i].key == key && sys.schedules[i].phase.can_cancel() {
+            sys.schedules[i] = ScheduledCall.with_phase(sys.schedules[i].clone(), .Cancelled)
             found = true
             break
         }
@@ -1028,7 +1035,7 @@ fn due_actors(mut sys: ActorSystem, now_ms: u64) -> Vec<(str, str)> {
             .Some(a) => active_ready(a.clone(), rec.clone(), now_ms),
             .None => rec.queue.len() > 0u64,
         }
-        if due && !rec.blocked {
+        if due && !rec.phase.is_blocked() {
             out.push((rec.actor_type.clone(), rec.actor_id.clone()))
         }
     }
@@ -1049,7 +1056,7 @@ pub fn ActorSystem.tick(mut sys: ActorSystem, now_ms: u64, handler: |mut ActorCt
     let due_sched: Vec<ScheduledCall> = []
     for i in 0..sys.schedules.len() {
         let s: ScheduledCall = sys.schedules[i].clone()
-        if !s.cancelled && !s.fired && s.at_ms <= now_ms {
+        if s.phase.can_fire() && s.at_ms <= now_ms {
             due_sched.push(s)
         }
     }
@@ -1059,12 +1066,12 @@ pub fn ActorSystem.tick(mut sys: ActorSystem, now_ms: u64, handler: |mut ActorCt
                 match s.interval_ms {
                     .Some(ms) => {
                         if ms == 0u64 {
-                            sys.schedules[i].fired = true
+                            sys.schedules[i] = ScheduledCall.with_phase(sys.schedules[i].clone(), .Fired)
                         } else {
                             sys.schedules[i].at_ms = if s.at_ms > std.u64.MAX - ms { std.u64.MAX } else { s.at_ms + ms }
                         }
                     },
-                    .None => sys.schedules[i].fired = true,
+                    .None => sys.schedules[i] = ScheduledCall.with_phase(sys.schedules[i].clone(), .Fired),
                 }
                 break
             }
@@ -1108,6 +1115,9 @@ pub fn ActorSystem.fork(mut sys: ActorSystem, actor_type: str, actor_id: str, ne
         .Some(r) => r,
         .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
     }
+    if source.phase.is_blocked() {
+        return .Err(ActorError.conflict("actor is blocked; revert before fork"))
+    }
     let phantom: str = if new_id.len() > 0u64 { new_id.clone() } else { opaque_id("fork", [actor_type.clone(), actor_id.clone(), "${now_ms}"]) }
     if get_record(sys, actor_type.clone(), phantom.clone()) is .Some(_) {
         return .Err(ActorError.conflict("actor already exists: ${phantom}"))
@@ -1122,10 +1132,12 @@ pub fn ActorSystem.fork(mut sys: ActorSystem, actor_type: str, actor_id: str, ne
     copy.fork_parent = .Some(actor_id.clone())
     copy.fork_mode = "copy"
     copy.phantom_id = .Some(phantom.clone())
-    copy.status = "idle"
-    copy.created_at_ms = now_ms
-    copy.updated_at_ms = now_ms
-    put_record(mut sys, copy)
+    copy.failed_state = .None
+    copy.last_error = ""
+    let idle_copy: ActorRecord = ActorRecord.with_phase(copy, .Idle)
+    idle_copy.created_at_ms = now_ms
+    idle_copy.updated_at_ms = now_ms
+    put_record(mut sys, idle_copy)
     ActorSystem.save(sys)?
     .Ok(ActorFork { outcome: .Copy, actor_type: actor_type.clone(), actor_id: phantom.clone(), phantom_id: phantom })
 }
@@ -1172,10 +1184,15 @@ pub fn ActorSystem.update_actor(mut sys: ActorSystem, actor_type: str, actor_id:
         mut_rec.snapshot_at_ms = .Some(now_ms)
     }
     mut_rec.revision = new_version.clone()
-    mut_rec.blocked = false
-    mut_rec.last_error = ""
-    mut_rec.updated_at_ms = now_ms
-    put_record(mut sys, mut_rec.clone())
+    let next_phase: ActorPhase = match mut_rec.active {
+        .Some(a) => if a.wait is .NoWait { .Running } else { .Waiting },
+        .None => .Idle,
+    }
+    let unblocked: ActorRecord = ActorRecord.with_phase(mut_rec, next_phase)
+    unblocked.failed_state = .None
+    unblocked.last_error = ""
+    unblocked.updated_at_ms = now_ms
+    put_record(mut sys, unblocked.clone())
     ActorSystem.save(sys)
 }
 
@@ -1195,7 +1212,7 @@ pub fn ActorSystem.update_actor_replay(mut sys: ActorSystem, actor_type: str, ac
     if original.active is .Some(_) || original.queue.len() > 0u64 {
         return .Err(ActorError.conflict("actor must be idle to update by replay"))
     }
-    if original.blocked {
+    if original.phase.is_blocked() {
         return .Err(ActorError.conflict("actor is blocked; revert before update"))
     }
     let calls: Vec<CompletedCall> = original.completed.clone()
@@ -1203,8 +1220,7 @@ pub fn ActorSystem.update_actor_replay(mut sys: ActorSystem, actor_type: str, ac
     fresh.revision = new_version.clone()
     fresh.state = def.initial_state.clone()
     fresh.calls = 0u64
-    fresh.status = "idle"
-    fresh.blocked = false
+    fresh = ActorRecord.with_phase(fresh, .Idle)
     fresh.last_error = ""
     fresh.failed_state = .None
     fresh.active = .None
@@ -1253,19 +1269,18 @@ pub fn ActorSystem.revert(mut sys: ActorSystem, actor_type: str, actor_id: str, 
         .Some(r) => r,
         .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
     }
-    if !mut_rec.blocked {
+    if !mut_rec.phase.is_blocked() {
         return .Ok(false)
     }
     match mut_rec.failed_state {
         .Some(s) => mut_rec.state = s,
         .None => {},
     }
-    mut_rec.blocked = false
     mut_rec.failed_state = .None
     mut_rec.last_error = ""
     mut_rec.cache = []
     mut_rec.active = .None
-    mut_rec.status = "idle"
+    mut_rec = ActorRecord.with_phase(mut_rec, .Idle)
     mut_rec.updated_at_ms = now_ms
     put_record(mut sys, mut_rec.clone())
     ActorSystem.save(sys)?

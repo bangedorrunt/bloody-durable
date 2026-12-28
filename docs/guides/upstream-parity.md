@@ -7,12 +7,12 @@ status. These guides turn the upstream docs and guides into Blood tasks.
 
 | Upstream | Pinned reference | Local guide | Main packages |
 | --- | --- | --- | --- |
-| Golem | [Blood for Golem](https://golemcloud.github.io/blood-golem/) (`docs-2026-12-28`) | [Golem mapping](golem-mapping.md) | `durable.actors`, `durable.host`, `durable.stream`, `durable.workflow`, `durable.execution` |
+| Golem | [Blood for Golem](https://golemcloud.github.io/blood-golem/) (`docs-2026-12-28`) | [Golem mapping](golem-mapping.md) | `durable.actors`, `durable.host`, `durable.stream`, `durable.sql`, `durable.deploy`, `durable.workflow`, `durable.execution` |
 | Rivet Actors | [Rivet docs](https://rivet.dev/docs/actors/) (`docs-2026-12-28`) | [Rivet mapping](rivet-mapping.md) | `durable.actors`, `durable.workflow`, `durable.execution`, `durable.stream` |
 | Durable Streams | [Durable Streams protocol](https://github.com/durable-streams/durable-streams) (`protocol-2026-12-28`) | [Durable streams guide](durable-streams.md) | `durable.stream` |
 | XState | [XState docs](https://stately.ai/docs/xstate) (`6.0.0-beta.15`) | [XState guide](xstate.md) | `xstate` |
 
-Contract version `1`, local version `0.3.0`, updated `2026-12-28`.
+Contract version `1`, local version `0.4.0`, updated `2026-12-28`.
 
 ## Status values
 
@@ -23,7 +23,7 @@ Contract version `1`, local version `0.3.0`, updated `2026-12-28`.
 | `not_hosted` | The upstream feature belongs to a hosted service, not this library. |
 | `missing` | A known gap that needs work. |
 
-The current contract has 21 surfaces: 16 `full`, 5 `adapted`, 0
+The current contract has 25 surfaces: 16 `full`, 9 `adapted`, 0
 `not_hosted`, and 0 `missing`. `parity/contract_tests.blood` checks parsing,
 validation, fingerprint stability, drift, and malformed contracts.
 
@@ -63,7 +63,11 @@ tools, commands, and known limits.
 | `xstate.actors` | XState | `xstate` | `adapted` | `ActorSystem.spawn`, `send`, `advance`, `run`. Deterministic host-driven actors and virtual timers; no async actors or observables. |
 | `streams.actor-http-endpoints` | Golem | `durable.stream` | `adapted` | `actor_stream_path`, `DurableStreamsExchange`, `HostExchange`. Paths `/actors/{type}/{id}/streams/...` map to stream path `actors/{type}/{id}/...`; actor existence is not checked. |
 | `hosted.actor-http-api` | Golem | `durable.host` | `adapted` | `ActorHost`, `ActorHost.New`, `HostExchange`, `HostHandler`. Routes for call, view, history, promises and webhooks with optional bearer-token auth; no JWT issuance, per-actor policies, OpenAPI, or control plane. |
-| `hosted.agent-runtime` | Golem | `durable.host` | `adapted` | `AgentDef`, `AgentTurn`, `AgentRun`, `HostExchange`. Journaled OpenAI-compatible chat turns with replay and input-divergence checks; no sandbox, code generator, tool loop, or deployment control plane. |
+| `hosted.agent-runtime` | Golem | `durable.host` | `adapted` | `AgentDef`, `AgentTurn`, `AgentRun`, `HostExchange`. Journaled OpenAI-compatible chat turns with replay and input-divergence checks; no sandbox, code generator, or MCP client. |
+| `actor.sqlite` | Golem | `durable.sql` | `adapted` | `actor_db_path`, `exec`, `exec_script`, `migrate`, `query`, `query_as`, `scalar_i64`, `scalar_text`, `step_exec`, `step_query`, `check`. Per-actor SQLite at `<root>/actors/<type>/<id>.sqlite` on Blood's `sql`, `sql.sqlite`, and `bsqlite`; no ORM, connection pool, or Postgres/MySQL/Ignite layer. |
+| `streams.websocket-bridge` | Golem | `durable.stream` | `adapted` | `ws_serve`, `ws_stream_url`, `ws_request_stream_path`, `WsStreamConfig`, `http.WsConn`. Separate listener maps `/ws/{stream-path}` frames to stream append/read; no TLS or per-stream auth. |
+| `hosted.llm-helpers` | Golem | `durable.host` | `adapted` | `llm_chat`, `llm_structured`, `llm_tool_loop`, `llm_journaled_tool_loop`, `LlmMessage`, `LlmTool`, `LlmReply`, `LlmRetry`. Retries, JSON-schema output, direct and journaled tool loops; no sandbox, MCP client, or model gateway. |
+| `hosted.yaml-deploy` | Golem | `durable.deploy` | `adapted` | `AppConfig`, `parse_app_config`, `load_app_config`, `build_plan`, `apply_deploy`, `run_cli`, `serve_app`. `golem.yaml` subset, `plan`/`deploy`/`serve`, `.golem/deploy.json` manifest, config-driven server and WebSocket bridge; no `golem-blood` generator, hosted control plane, or OpenAPI. |
 
 ## Use these guides in place of upstream docs
 
@@ -78,7 +82,7 @@ tools, commands, and known limits.
 - **Durable Streams:** Read the [Durable streams guide](durable-streams.md).
   It maps protocol sections 4 through 13 and the upstream docs pages to the
   engine, HTTP server, client, and subscriptions. It also lists the included
-  Golem-shaped reader and writer.
+  reader and writer helpers.
 - **XState:** Read the [XState guide](xstate.md). It maps state machines,
   statecharts, actions, guards, actors, timers, and testing to the Blood core.
   Use JSON machines and JSON AST expressions, not JavaScript.
@@ -93,23 +97,29 @@ The contract records these boundaries. The guides repeat them near each mapped
 topic so that a reader does not expect a hosted feature from a library call.
 
 - **Hosted services:** `durable.host` ships an in-process actor HTTP API,
-  webhook listener, and journaled agent-turn runtime. There is no control
-  plane, dashboard, deployment service, JWT issuance, per-actor policy
-  engine, agent sandbox, or tool loop.
-- **Concurrency and networking:** no built-in network actor mesh, WebSockets,
-  TLS termination, stream-level authorization, or hosted rate limiting.
-  `durable.stream` serves HTTP and SSE. `durable.host` adds optional bearer
-  token auth for actor and agent routes; the embedding server owns TLS,
-  stream auth, and multi-tenant policy.
-- **Storage:** no per-actor SQLite database or SQL layer. Use actor state,
-  file-backed engine snapshots, streams, or a host database behind journaled
-  effects.
+  webhook listener, journaled agent-turn runtime, and LLM helpers with direct
+  and journaled tool loops. `durable.deploy` adds a local `golem.yaml`
+  subset, plan/manifest CLI, and config-driven server. There is no hosted
+  control plane, dashboard, deployment service, JWT issuance, per-actor
+  policy engine, agent sandbox, or MCP client.
+- **Concurrency and networking:** no built-in network actor mesh, TLS
+  termination, stream-level authorization, or hosted rate limiting.
+  `durable.stream` serves HTTP and SSE and provides `ws_serve` as a separate
+  WebSocket bridge listener on `/ws/{stream-path}`. `durable.host` adds
+  optional bearer token auth for actor and agent routes; the embedding server
+  owns TLS, stream auth, and multi-tenant policy.
+- **Storage:** per-actor SQLite lives in `durable.sql` on top of Blood's
+  `sql`, `sql.sqlite`, and `bsqlite` packages. Actor state, engine snapshots,
+  and streams stay file- or memory-backed. There is no ORM, connection pool,
+  hosted SQL service, or Postgres/MySQL/Ignite layer.
 - **JavaScript runtime:** XState expressions and guards are JSON AST values.
   There is no JavaScript evaluation, observables, framework adapter,
   inspector, SCXML, or `xstate/store`.
 - **Golem SDK tooling:** no `golem` service and layer macros, generated HTTP
-  endpoints, OpenAPI output, linear client types, `golem.yaml`, or
-  `golem-blood` build and deploy commands.
+  endpoints, OpenAPI output, linear client types, `golem-blood` project
+  generator, or hosted build/deploy service. `durable.deploy` and
+  [`examples/golem`](../../examples/golem/README.md) provide a local
+  `golem.yaml` subset and `plan`/`deploy`/`serve` CLI.
 - **Durable Streams extras:** no CLI, proxy, state protocol, StreamDB, or
   StreamFS packages.
 

@@ -239,3 +239,75 @@ For example, a workflow can append progress events to a `durable.stream`
 stream, while a separate SSE server streams those events to clients. The
 workflow's steps remain journaled in `durable.execution`, and the stream is
 just the observable projection.
+
+## Per-actor SQLite with journaled steps
+
+Give each actor its own SQLite database and journal writes and reads inside
+handler calls.
+
+```blood
+fn handler(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError>
+    needs { std.sys.Clock, std.sys.Fs } {
+    let _ = durable.sql.step_exec(
+        mut ctx, "/data/app".clone(), "insert".clone(),
+        "INSERT INTO notes(body) VALUES(?)",
+        [durable.sql.SqlValue.text(ctx.input.clone())])?
+    let rows: Vec<Vec<durable.sql.SqlValue>> = durable.sql.step_query(
+        mut ctx, "/data/app".clone(), "count".clone(),
+        "SELECT COUNT(*) FROM notes", [])?
+    let count: i64 = if rows.len() > 0u64 && rows[0].len() > 0u64 {
+        match rows[0][0] {
+            .Int(n) => n,
+            _ => 0i64,
+        }
+    } else {
+        0i64
+    }
+    .Ok("${count}")
+}
+```
+
+Run `durable.sql.migrate` before the first call to create tables. Replay
+returns recorded SQL results without running the statement again. See
+[`durable.sql`](../../durable/sql/README.md).
+
+## Journaled LLM tool loop
+
+Run model tool calls as durable Engine effects under `<agent>/<run_id>`.
+
+```blood
+let tools: Vec<durable.host.LlmTool> = [
+    durable.host.LlmTool.new("lookup".clone(), "Read a value".clone()),
+]
+let reply: durable.host.LlmReply = durable.host.llm_journaled_tool_loop(
+    mut engine,
+    agent.clone(),
+    "run-1".clone(),
+    "find x".clone(),
+    tools,
+    4u64,
+    durable.host.LlmRetry.new(3u64),
+    now_ms,
+    |name: str, args: str| -> Result<str, str> { .Ok("value") },
+)?
+```
+
+Repeating the run with the same input replays model rounds and tool results
+without calling the endpoint or dispatch. Changed input returns
+`history_diverged`. See [Host services guide](host-services.md#llm-helpers).
+
+## WebSocket stream bridge
+
+Expose a stream as a WebSocket endpoint on a separate local port.
+
+```sh
+blood build examples_golem.main -o ./golem
+./golem serve examples/golem/golem.yaml
+# ws://127.0.0.1:8082/ws/chat appends frames to stream "chat"
+```
+
+Frames append bytes to the stream; new stream bytes return as binary frames.
+In code, call `durable.stream.ws_stream_url(host_port, path)` and
+`durable.stream.ws_serve(port)` inside a `provide` with `DurableStreamsShared`
+and `std.tasks.Tasks`. See
+[Durable streams guide](durable-streams.md#websocket-bridge).

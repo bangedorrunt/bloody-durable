@@ -251,6 +251,37 @@ test "schedules fire once or repeat and can be cancelled" {
     }
 }
 
+test "cancel_schedule rejects a fired schedule" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, test_counter_def())?
+        let _: ScheduledCall = ActorSystem.schedule_call(mut sys, "Counter", "sc2", "inc", "", 1000u64, .None, .Some("once"), 0u64)?
+        let fired: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 1000u64, schedule_handler)?
+        assert fired.len() == 1u64 && fired[0].ok
+        assert !ActorSystem.cancel_schedule(mut sys, "once")?
+        let schedules: Vec<ScheduledCall> = ActorSystem.schedules(sys)
+        assert schedules.len() == 1u64
+        assert schedules[0].phase is .Fired && !schedules[0].cancelled
+    }
+}
+
+test "blocked actors reject fork and update clears the block" {
+    provide { std.sys.MemFs } {
+        let sys: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut sys, test_counter_def())?
+        let _: ActorCallResult = ActorSystem.call(mut sys, "Counter", "c1", "side_effect_read", "", 0u64, CallOptions.read_only(.None), read_only_handler)?
+        let blocked: ActorView = ActorSystem.view(sys.clone(), "Counter", "c1")?
+        assert blocked.blocked && blocked.status == "blocked"
+        let fork_res: Result<ActorFork, ActorError> = ActorSystem.fork(mut sys, "Counter", "c1", "c2", 1u64)
+        assert fork_res is .Err(err) && err.code == "conflict"
+        ActorSystem.update_actor(mut sys, "Counter", "c1", "2", false, "", 2u64)?
+        let updated: ActorView = ActorSystem.view(sys.clone(), "Counter", "c1")?
+        assert !updated.blocked && updated.status == "idle" && updated.revision == "2"
+        let ok: ActorCallResult = ActorSystem.call(mut sys, "Counter", "c1", "get", "", 3u64, CallOptions.default(), counter_handler)?
+        assert ok.ok && ok.output == "0"
+    }
+}
+
 test "snapshots, forks, updates and revert work" {
     provide { std.sys.MemFs } {
         let sys: ActorSystem = ActorSystem.new_memory()

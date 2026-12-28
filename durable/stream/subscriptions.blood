@@ -449,7 +449,8 @@ pub fn SubscriptionEngine.new_file(root: str, seed: [u8; 32], base_url: str) -> 
             }
             let engine2: SubscriptionEngine = engine
             for sub in move loaded {
-                engine2.subs.insert(sub.id.clone(), sub)
+                let normalized: Subscription = Subscription.normalized(sub.clone())
+                engine2.subs.insert(normalized.id.clone(), normalized)
             }
             return engine2
         }
@@ -563,7 +564,7 @@ pub fn SubscriptionEngine.create_or_confirm(mut se: SubscriptionEngine, id: str,
     match se.subs.get_view(id.clone()) {
         .Some(existing_view) => {
             let existing: Subscription = existing_view.to_owned()
-            if existing.deleted {
+            if existing.phase.is_deleted() {
                 return .Err(err_conflict("subscription_deleted", "subscription id is tombstoned"))
             }
             if existing.config_hash == hash {
@@ -620,6 +621,7 @@ pub fn SubscriptionEngine.create_or_confirm(mut se: SubscriptionEngine, id: str,
         lease_deadline_ms: .None,
         wake_in_flight: false,
         wake_snapshot: [],
+        phase: .Idle,
         deleted: false,
         status: "active",
         next_attempt_at_ms: .None,
@@ -635,7 +637,7 @@ pub fn SubscriptionEngine.get(se: SubscriptionEngine, id: str) -> Result<Subscri
     match se.subs.get_view(id.clone()) {
         .Some(v) => {
             let sub: Subscription = v.to_owned()
-            if sub.deleted {
+            if sub.phase.is_deleted() {
                 return .Err(err_not_found(id))
             }
             .Ok(sub)
@@ -655,13 +657,7 @@ pub fn SubscriptionEngine.delete(mut se: SubscriptionEngine, id: str, now_ms: u6
     match se.subs.get_view(id.clone()) {
         .Some(v) => {
             let sub: Subscription = v.to_owned()
-            let mut_sub: Subscription = sub
-            mut_sub.deleted = true
-            mut_sub.wake_in_flight = false
-            mut_sub.holder = .None
-            mut_sub.wake_token = .None
-            mut_sub.lease_deadline_ms = .None
-            mut_sub.status = "deleted"
+            let mut_sub: Subscription = Subscription.tombstoned(sub)
             se.subs.insert(id.clone(), mut_sub)
             SubscriptionEngine.save(se)?
             .Ok(())
@@ -755,7 +751,7 @@ pub fn SubscriptionEngine.on_stream_created(mut se: SubscriptionEngine, path: st
         match sub_opt {
             .Some(sub_view) => {
                 let sub: Subscription = sub_view
-                if sub.deleted {
+                if sub.phase.is_deleted() {
                     continue
                 }
                 let matches: bool = is_explicit(sub.clone(), path.clone()) || pattern_matches(sub.clone(), path.clone())
@@ -801,21 +797,15 @@ fn start_wake(mut se: SubscriptionEngine, move mut_sub: Subscription, now_ms: u6
     mut_sub.generation = std.u64.saturating_add(mut_sub.generation, 1u64)
     let wake_id: str = next_wake_id(mut se, mut_sub.id.clone(), now_ms)
     let token: str = wake_token(se, mut_sub.id.clone(), mut_sub.generation, wake_id.clone())
-    mut_sub.wake_id = .Some(wake_id)
-    mut_sub.wake_token = .Some(token)
-    mut_sub.wake_in_flight = true
-    mut_sub.holder = .None
-    mut_sub.lease_deadline_ms = if mut_sub.sub_type == "webhook" {
+    let deadline: Option<u64> = if mut_sub.sub_type == "webhook" {
         .Some(std.u64.saturating_add(now_ms, mut_sub.lease_ttl_ms))
     } else {
         .None
     }
-    mut_sub.wake_snapshot = []
-    mut_sub
+    Subscription.wake_pending(mut_sub, wake_id, token, deadline)
 }
 
 fn reset_retry(move mut_sub: Subscription) -> Subscription {
-    mut_sub.status = "active"
     mut_sub.retry_attempt = 0u64
     mut_sub.next_attempt_at_ms = .None
     mut_sub
@@ -1038,7 +1028,7 @@ pub fn SubscriptionEngine.on_append(mut se: SubscriptionEngine, stream_path: str
             .Some(s) => s,
             .None => continue,
         }
-        if sub.deleted {
+        if sub.phase.is_deleted() {
             continue
         }
         let matches: bool = is_explicit(sub.clone(), stream_path.clone()) || pattern_matches(sub.clone(), stream_path.clone())
@@ -1067,7 +1057,7 @@ pub fn SubscriptionEngine.on_append(mut se: SubscriptionEngine, stream_path: str
                 }
             },
         }
-        let idle: bool = !mut_sub.wake_in_flight && mut_sub.holder is .None
+        let idle: bool = mut_sub.phase is .Idle
         let pending: bool = subscription_pending(mut_sub.clone(), mut_tails.clone())
         if idle && pending {
             mut_sub = reset_retry(start_wake(mut se, move mut_sub, now_ms))
@@ -1097,9 +1087,10 @@ pub fn SubscriptionEngine.claim(mut se: SubscriptionEngine, id: str, worker: str
     if worker.len() == 0u64 {
         return .Err(err_bad_request("invalid_worker", "worker must not be empty"))
     }
-    if mut_sub.holder is .Some(h) {
+    if mut_sub.phase is .Claimed {
         let deadline: u64 = mut_sub.lease_deadline_ms ?? 0u64
         if deadline > now_ms {
+            let held: str = mut_sub.holder ?? ""
             let held_wake: str = match mut_sub.wake_id {
                 .Some(w) => w.clone(),
                 .None => "",
@@ -1112,15 +1103,12 @@ pub fn SubscriptionEngine.claim(mut se: SubscriptionEngine, id: str, worker: str
                 streams: [],
                 lease_ttl_ms: mut_sub.lease_ttl_ms,
                 error_code: "ALREADY_CLAIMED",
-                current_holder: .Some(h.clone()),
+                current_holder: .Some(held),
             })
         }
-        mut_sub.holder = .None
-        mut_sub.wake_token = .None
-        mut_sub.wake_in_flight = false
-        mut_sub.lease_deadline_ms = .None
+        mut_sub = Subscription.wake_cleared(mut_sub)
     }
-    if !mut_sub.wake_in_flight {
+    if mut_sub.phase is .Idle {
         let pending: bool = subscription_pending(mut_sub.clone(), tails.clone())
         if !pending {
             se.subs.insert(id.clone(), mut_sub.clone())
@@ -1136,7 +1124,22 @@ pub fn SubscriptionEngine.claim(mut se: SubscriptionEngine, id: str, worker: str
                 current_holder: .None,
             })
         }
-        mut_sub = reset_retry(start_wake(mut se, move mut_sub, now_ms))
+        let reset: Subscription = reset_retry(mut_sub)
+        mut_sub = start_wake(mut se, move reset, now_ms)
+    }
+    if !(mut_sub.phase is .WakePending) {
+        se.subs.insert(id.clone(), mut_sub.clone())
+        SubscriptionEngine.save(se)?
+        return .Ok(ClaimOutcome {
+            status: 409u16,
+            wake_id: "",
+            generation: mut_sub.generation,
+            token: "",
+            streams: [],
+            lease_ttl_ms: mut_sub.lease_ttl_ms,
+            error_code: "NO_WORK",
+            current_holder: .None,
+        })
     }
     let wake_id: str = match mut_sub.wake_id {
         .Some(w) => w.clone(),
@@ -1146,8 +1149,8 @@ pub fn SubscriptionEngine.claim(mut se: SubscriptionEngine, id: str, worker: str
         .Some(t) => t.clone(),
         .None => "",
     }
-    mut_sub.holder = .Some(worker.clone())
-    mut_sub.lease_deadline_ms = .Some(std.u64.saturating_add(now_ms, mut_sub.lease_ttl_ms))
+    let deadline: u64 = std.u64.saturating_add(now_ms, mut_sub.lease_ttl_ms)
+    mut_sub = Subscription.wake_claimed(mut_sub, worker.clone(), deadline)
     let snapshot: Vec<StreamLink> = subscription_snapshot(mut_sub.clone(), tails.clone())
     mut_sub.wake_snapshot = snapshot.clone()
     se.subs.insert(id.clone(), mut_sub.clone())
@@ -1176,13 +1179,13 @@ fn fenced_outcome(sub: Subscription) -> AckOutcome {
 }
 
 fn validate_fence(sub: Subscription, wake_id: str, generation: u64, token: Option<str>, now_ms: u64) -> bool {
-    if sub.deleted {
+    if sub.phase is .Deleted {
         return false
     }
-    if !sub.wake_in_flight {
+    if sub.sub_type == "pull-wake" && !(sub.phase is .Claimed) {
         return false
     }
-    if sub.sub_type == "pull-wake" && sub.holder is .None {
+    if sub.sub_type == "webhook" && !(sub.phase is .WakePending) {
         return false
     }
     match sub.lease_deadline_ms {
@@ -1260,14 +1263,12 @@ pub fn SubscriptionEngine.ack(mut se: SubscriptionEngine, id: str, wake_id: str,
         SubscriptionEngine.save(se)?
         return .Ok(AckOutcome { ok: true, next_wake: false, fenced: false, error_code: "", current_holder: mut_sub.holder, generation: mut_sub.generation })
     }
-    mut_sub.holder = .None
-    mut_sub.wake_token = .None
-    mut_sub.wake_in_flight = false
-    mut_sub.lease_deadline_ms = .None
+    mut_sub = Subscription.wake_cleared(mut_sub)
     let pending: bool = subscription_pending(mut_sub.clone(), tails.clone())
     let mut_next_wake: bool = false
     if pending {
-        mut_sub = reset_retry(start_wake(mut se, move mut_sub, now_ms))
+        let reset: Subscription = reset_retry(mut_sub)
+        mut_sub = start_wake(mut se, move reset, now_ms)
         let snapshot: Vec<StreamLink> = subscription_snapshot(mut_sub.clone(), tails.clone())
         mut_sub.wake_snapshot = snapshot
         mut_next_wake = true
@@ -1289,15 +1290,12 @@ pub fn SubscriptionEngine.release(mut se: SubscriptionEngine, id: str, wake_id: 
     if !validate_fence(sub.clone(), wake_id, generation, token, now_ms) {
         return .Ok(fenced_outcome(sub))
     }
-    let mut_sub: Subscription = sub
-    mut_sub.holder = .None
-    mut_sub.wake_token = .None
-    mut_sub.wake_in_flight = false
-    mut_sub.lease_deadline_ms = .None
+    let mut_sub: Subscription = Subscription.wake_cleared(sub)
     let pending: bool = subscription_pending(mut_sub.clone(), tails.clone())
     let mut_next_wake: bool = false
     if pending {
-        mut_sub = reset_retry(start_wake(mut se, move mut_sub, now_ms))
+        let reset: Subscription = reset_retry(mut_sub)
+        mut_sub = start_wake(mut se, move reset, now_ms)
         let snapshot: Vec<StreamLink> = subscription_snapshot(mut_sub.clone(), tails.clone())
         mut_sub.wake_snapshot = snapshot
         mut_next_wake = true
@@ -1324,7 +1322,7 @@ pub fn SubscriptionEngine.expire_leases(mut se: SubscriptionEngine, tails: Map<s
             .Some(s) => s,
             .None => continue,
         }
-        if sub.deleted || !sub.wake_in_flight {
+        if !(sub.phase is .WakePending) && !(sub.phase is .Claimed) {
             continue
         }
         if sub.sub_type == "webhook" && sub.next_attempt_at_ms is .Some(_) {
@@ -1338,14 +1336,11 @@ pub fn SubscriptionEngine.expire_leases(mut se: SubscriptionEngine, tails: Map<s
         if deadline > now_ms {
             continue
         }
-        let mut_sub: Subscription = sub
-        mut_sub.holder = .None
-        mut_sub.wake_token = .None
-        mut_sub.wake_in_flight = false
-        mut_sub.lease_deadline_ms = .None
+        let mut_sub: Subscription = Subscription.wake_cleared(sub)
         let pending: bool = subscription_pending(mut_sub.clone(), tails.clone())
         if pending {
-            mut_sub = reset_retry(start_wake(mut se, move mut_sub, now_ms))
+            let reset: Subscription = reset_retry(mut_sub)
+            mut_sub = start_wake(mut se, move reset, now_ms)
             let snapshot: Vec<StreamLink> = subscription_snapshot(mut_sub.clone(), tails.clone())
             mut_sub.wake_snapshot = snapshot.clone()
             match wake_action(se, mut_sub.clone(), snapshot, now_ms) {

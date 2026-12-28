@@ -1,0 +1,13 @@
+name: demo
+listen: 127.0.0.1:8081
+ws_port: 8082
+storage: ""
+actors:
+  - type: Counter
+    initial_state: "0"
+agents:
+  - name: echo
+    model_url: http://127.0.0.1:11434/v1/chat/completions
+    model: llama3.2
+    system_prompt: Answer in one short sentence.
+    max_turns: 8

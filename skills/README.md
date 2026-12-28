@@ -12,7 +12,8 @@ in [`docs/guides/`](../docs/guides/).
 | [`durable-stream`](durable-stream/SKILL.md) | Building streams, SSE, typed clients, subscriptions, or webhooks |
 | [`durable-execution`](durable-execution/SKILL.md) | Building durable runs, leases, retries, parks, signals, cron, or recovery |
 | [`durable-workflow`](durable-workflow/SKILL.md) | Building multi-step workflows with replay, sleeps, signals, sagas, or history |
-| [`durable-host`](durable-host/SKILL.md) | Serving actor HTTP routes, webhooks, journaled agent turns, or shared stream routes |
+| [`durable-host`](durable-host/SKILL.md) | Serving actor HTTP routes, webhooks, journaled agent turns, LLM helpers, or shared stream routes |
+| [`durable-deploy`](durable-deploy/SKILL.md) | Configuring `golem.yaml`, deploy plan/manifest, CLI, and the config-driven server |
 | [`xstate`](xstate/SKILL.md) | Modeling statecharts, JSON machines, deterministic actors, timers, or rejections |
 
 ## Install
@@ -26,6 +27,7 @@ ln -s "$PWD/skills/durable-stream" ~/.agents/skills/durable-stream
 ln -s "$PWD/skills/durable-execution" ~/.agents/skills/durable-execution
 ln -s "$PWD/skills/durable-workflow" ~/.agents/skills/durable-workflow
 ln -s "$PWD/skills/durable-host" ~/.agents/skills/durable-host
+ln -s "$PWD/skills/durable-deploy" ~/.agents/skills/durable-deploy
 ln -s "$PWD/skills/xstate" ~/.agents/skills/xstate
 ```
 

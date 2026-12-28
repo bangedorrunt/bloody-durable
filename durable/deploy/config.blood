@@ -1,0 +1,237 @@
+namespace durable.deploy
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActorConfig {
+    pub actor_type: str
+    pub initial_state: str = "{}"
+    pub version: str = "1"
+    pub ephemeral: bool = false
+    pub snapshot_every: u64 = 0
+    pub snapshot_every_ms: u64 = 0
+    pub max_attempts: u64 = 3
+}
+
+pub fn ActorConfig.default() -> ActorConfig {
+    ActorConfig {
+        actor_type: "",
+        initial_state: "{}",
+        version: "1",
+        ephemeral: false,
+        snapshot_every: 0u64,
+        snapshot_every_ms: 0u64,
+        max_attempts: 3u64,
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AgentConfig {
+    pub name: str
+    pub model_url: str
+    pub model: str = ""
+    pub system_prompt: str = ""
+    pub max_turns: u64 = 8
+    pub api_key: Option<str> = .None
+}
+
+pub fn AgentConfig.default() -> AgentConfig {
+    AgentConfig {
+        name: "",
+        model_url: "",
+        model: "",
+        system_prompt: "",
+        max_turns: 8u64,
+        api_key: .None,
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AppConfig {
+    pub name: str = "app"
+    pub listen: str = "127.0.0.1:8081"
+    pub ws_port: u16 = 8082
+    pub storage: str = ""
+    pub auth_token: Option<str> = .None
+    pub actors: Vec<ActorConfig> = []
+    pub agents: Vec<AgentConfig> = []
+}
+
+pub fn AppConfig.default() -> AppConfig {
+    AppConfig {
+        name: "app",
+        listen: "127.0.0.1:8081",
+        ws_port: 8082u16,
+        storage: "",
+        auth_token: .None,
+        actors: [],
+        agents: [],
+    }
+}
+
+fn yaml_str(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<str> {
+    match doc.get(id, key) {
+        .Some(n) => match doc.as_str(n) {
+            .Some(s) => Option.Some<str>(s),
+            .None => Option.None<str>,
+        },
+        .None => Option.None<str>,
+    }
+}
+
+fn yaml_u64(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<u64> {
+    match doc.get(id, key) {
+        .Some(n) => doc.as_u64(n),
+        .None => Option.None<u64>,
+    }
+}
+
+fn yaml_bool(doc: yaml.Doc, id: yaml.NodeId, key: str) -> Option<bool> {
+    match doc.get(id, key) {
+        .Some(n) => doc.as_bool(n),
+        .None => Option.None<bool>,
+    }
+}
+
+pub fn parse_app_config(text: str) -> Result<AppConfig, str> {
+    let parsed: Result<yaml.Doc, yaml.Error> = try {
+        Result<yaml.Doc, yaml.Error>.Ok(yaml.parse(text.clone())?)
+    } catch {
+        err => Result<yaml.Doc, yaml.Error>.Err(err),
+    }
+    let doc: yaml.Doc = match parsed {
+        .Ok(d) => d,
+        .Err(err) => return Result<AppConfig, str>.Err("yaml error at line ${err.line}, column ${err.col}: ${err.msg}"),
+    }
+    let root: yaml.NodeId = match doc.root_id() {
+        .Some(id) => id,
+        .None => return Result<AppConfig, str>.Ok(AppConfig.default()),
+    }
+    match doc.kind(root) {
+        .Map => {},
+        _ => return Result<AppConfig, str>.Err("config root must be a mapping"),
+    }
+    let actors: Vec<ActorConfig> = []
+    match doc.get(root, "actors") {
+        .Some(seq) => match doc.kind(seq) {
+            .Seq => {
+                let count: u64 = doc.child_count(seq)
+                for i in 0..count {
+                    let item: yaml.NodeId = match doc.at(seq, i) {
+                        .Some(id) => id,
+                        .None => continue,
+                    }
+                    match doc.kind(item) {
+                        .Map => {},
+                        _ => return Result<AppConfig, str>.Err("actors[${i}] must be a mapping"),
+                    }
+                    let kind: str = yaml_str(doc, item, "type") ?? ""
+                    if kind.len() == 0u64 {
+                        return Result<AppConfig, str>.Err("actors[${i}].type is required")
+                    }
+                    actors.push(ActorConfig {
+                        actor_type: kind,
+                        initial_state: yaml_str(doc, item, "initial_state") ?? "{}",
+                        version: yaml_str(doc, item, "version") ?? "1",
+                        ephemeral: yaml_bool(doc, item, "ephemeral") ?? false,
+                        snapshot_every: yaml_u64(doc, item, "snapshot_every") ?? 0u64,
+                        snapshot_every_ms: yaml_u64(doc, item, "snapshot_every_ms") ?? 0u64,
+                        max_attempts: yaml_u64(doc, item, "max_attempts") ?? 3u64,
+                    })
+                }
+            },
+            _ => return Result<AppConfig, str>.Err("actors must be a sequence"),
+        },
+        .None => {},
+    }
+    let agents: Vec<AgentConfig> = []
+    match doc.get(root, "agents") {
+        .Some(seq) => match doc.kind(seq) {
+            .Seq => {
+                let count: u64 = doc.child_count(seq)
+                for i in 0..count {
+                    let item: yaml.NodeId = match doc.at(seq, i) {
+                        .Some(id) => id,
+                        .None => continue,
+                    }
+                    match doc.kind(item) {
+                        .Map => {},
+                        _ => return Result<AppConfig, str>.Err("agents[${i}] must be a mapping"),
+                    }
+                    let name: str = yaml_str(doc, item, "name") ?? ""
+                    let model_url: str = yaml_str(doc, item, "model_url") ?? ""
+                    if name.len() == 0u64 {
+                        return Result<AppConfig, str>.Err("agents[${i}].name is required")
+                    }
+                    if model_url.len() == 0u64 {
+                        return Result<AppConfig, str>.Err("agents[${i}].model_url is required")
+                    }
+                    agents.push(AgentConfig {
+                        name,
+                        model_url,
+                        model: yaml_str(doc, item, "model") ?? "",
+                        system_prompt: yaml_str(doc, item, "system_prompt") ?? "",
+                        max_turns: yaml_u64(doc, item, "max_turns") ?? 8u64,
+                        api_key: yaml_str(doc, item, "api_key"),
+                    })
+                }
+            },
+            _ => return Result<AppConfig, str>.Err("agents must be a sequence"),
+        },
+        .None => {},
+    }
+    let ws: u16 = match yaml_u64(doc, root, "ws_port") {
+        .Some(v) => {
+            if v > 65535u64 {
+                return Result<AppConfig, str>.Err("ws_port must be at most 65535")
+            }
+            v.to_u16()
+        },
+        .None => 8082u16,
+    }
+    Result<AppConfig, str>.Ok(AppConfig {
+        name: yaml_str(doc, root, "name") ?? "app",
+        listen: yaml_str(doc, root, "listen") ?? "127.0.0.1:8081",
+        ws_port: ws,
+        storage: yaml_str(doc, root, "storage") ?? "",
+        auth_token: yaml_str(doc, root, "auth_token"),
+        actors,
+        agents,
+    })
+}
+
+pub fn load_app_config(path: str) -> Result<AppConfig, str> needs { std.sys.Fs } {
+    let text_res: Result<str, str> = try {
+        Result<str, str>.Ok(std.sys.Fs.read_text(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => Result<str, str>.Err("cannot read config: ${path}"),
+        std.Malformed { .. } => Result<str, str>.Err("config is not valid UTF-8: ${path}"),
+    }
+    let text: str = match text_res {
+        .Ok(t) => t,
+        .Err(e) => return Result<AppConfig, str>.Err(e),
+    }
+    parse_app_config(text)
+}
+
+pub fn actor_def_from_config(cfg: ActorConfig) -> durable.actors.ActorDef {
+    durable.actors.ActorDef {
+        actor_type: cfg.actor_type.clone(),
+        version: cfg.version.clone(),
+        initial_state: cfg.initial_state.clone(),
+        ephemeral: cfg.ephemeral,
+        snapshot_every: cfg.snapshot_every,
+        snapshot_every_ms: cfg.snapshot_every_ms,
+        max_attempts: cfg.max_attempts,
+        ..durable.actors.ActorDef.default()
+    }
+}
+
+pub fn agent_def_from_config(cfg: AgentConfig) -> durable.host.AgentDef {
+    durable.host.AgentDef {
+        name: cfg.name.clone(),
+        model_url: cfg.model_url.clone(),
+        model: cfg.model.clone(),
+        system_prompt: cfg.system_prompt.clone(),
+        max_turns: cfg.max_turns,
+        api_key: cfg.api_key.clone(),
+    }
+}

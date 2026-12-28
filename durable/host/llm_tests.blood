@@ -1,0 +1,172 @@
+namespace durable.host
+
+@derive(std.Json, std.Eq, std.Show)
+struct LlmTestAnswer {
+    answer: u64,
+}
+
+fn llm_test_agent() -> AgentDef {
+    AgentDef {
+        name: "echo",
+        model_url: "http://model.local/v1/chat",
+        model: "test-model",
+        system_prompt: "Be brief.",
+        max_turns: 4u64,
+        api_key: .None,
+    }
+}
+
+fn llm_test_chat_route(body: str) -> http.ClientStubConfig {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    let route: http.StubRoute = http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/v1/chat" }, 200u16, headers, std.bytes.of_str(body))
+    http.ClientStubConfig.empty().with_route(route)
+}
+
+fn llm_test_tool_reply() -> str {
+    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"key\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}"
+}
+
+fn llm_test_final_reply(text: str) -> str {
+    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"${text}\"},\"finish_reason\":\"stop\"}]}"
+}
+
+fn llm_test_switch_to_final() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    let route: http.StubRoute = http.StubRoute.ok(
+        http.Method.Post,
+        http.StubMatch.Exact { path: "/v1/chat" },
+        200u16,
+        headers,
+        std.bytes.of_str(llm_test_final_reply("final answer")),
+    )
+    http.ClientStubCtrl.add_route(route)
+}
+
+test "llm backoff doubles and caps" {
+    let retry: LlmRetry = LlmRetry { max_attempts: 4u64, base_delay_ms: 100u64, max_delay_ms: 300u64 }
+    assert llm_backoff_ms(0u64, retry.clone()) == 100u64
+    assert llm_backoff_ms(1u64, retry.clone()) == 200u64
+    assert llm_backoff_ms(2u64, retry.clone()) == 300u64
+    assert llm_backoff_ms(10u64, retry.clone()) == 300u64
+}
+
+test "llm structured output decodes schema json" {
+    provide {
+        http.Client.Stub(llm_test_chat_route("{\"choices\":[{\"message\":{\"content\":\"{\\\"answer\\\":42}\"},\"finish_reason\":\"stop\"}]}")),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        let out: Result<LlmTestAnswer, HostError> = llm_structured<LlmTestAnswer>(
+            llm_test_agent(),
+            "what is the answer?",
+            "answer_schema",
+            "{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"integer\"}},\"required\":[\"answer\"]}",
+            LlmRetry.new(2u64),
+        )
+        let ans: LlmTestAnswer = out?
+        assert ans.answer == 42u64
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "llm structured output rejects bad schema" {
+    provide {
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        let out: Result<LlmTestAnswer, HostError> = llm_structured<LlmTestAnswer>(
+            llm_test_agent(), "q", "bad", "not json", LlmRetry.new(1u64))
+        match out {
+            .Err(err) => assert err.code == "bad_json" || err.code == "invalid_schema",
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "llm chat retries failed model calls" {
+    provide {
+        http.Client.Stub(llm_test_chat_route("upstream failed")),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        let headers: http.ClientHeaders = http.ClientHeaders.new()
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/v1/chat" }, 500u16, headers, std.bytes.of_str("upstream failed")))
+        let out: Result<LlmReply, HostError> = llm_chat(
+            llm_test_agent(),
+            [LlmMessage.user("hello")],
+            [],
+            LlmRetry.new(3u64),
+        )
+        match out {
+            .Err(err) => {
+                assert err.status == 502u16
+                assert std.text.contains(err.message.clone(), "attempts: 3")
+            },
+            .Ok(_) => assert false,
+        }
+        assert http.ClientStubCtrl.request_count() == 3u64
+    }
+}
+
+test "llm tool loop runs tools then returns final reply" {
+    provide {
+        http.Client.Stub(llm_test_chat_route(llm_test_tool_reply())),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        let out: Result<LlmReply, HostError> = llm_tool_loop(
+            llm_test_agent(),
+            [LlmMessage.user("look it up")],
+            [LlmTool.with_parameters("lookup", "Look up a key", "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}}}")],
+            3u64,
+            LlmRetry.new(1u64),
+            |name: str, args: str| -> Result<str, str> {
+                if name == "lookup" && std.text.contains(args.clone(), "\"key\"") {
+                    llm_test_switch_to_final()
+                    .Ok("value for x")
+                } else {
+                    .Err("bad tool call")
+                }
+            },
+        )
+        let reply: LlmReply = out?
+        assert reply.content == "final answer"
+        assert reply.replayed == false
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "llm journaled tool loop replays model and tool effects" {
+    provide {
+        http.Client.Stub(llm_test_chat_route(llm_test_tool_reply())),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        let engine: durable.execution.Engine = durable.execution.Engine.new_memory()
+        let tools: Vec<LlmTool> = [LlmTool.new("lookup", "Look up a key")]
+        let first: Result<LlmReply, HostError> = llm_journaled_tool_loop(
+            mut engine, llm_test_agent(), "r1", "find x", tools.clone(), 3u64, LlmRetry.new(1u64), 1000u64,
+            |_name: str, _args: str| -> Result<str, str> {
+                llm_test_switch_to_final()
+                .Ok("stored value")
+            },
+        )
+        let r1: LlmReply = first?
+        assert r1.content == "final answer"
+        assert !r1.replayed
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let second: Result<LlmReply, HostError> = llm_journaled_tool_loop(
+            mut engine, llm_test_agent(), "r1", "find x", tools.clone(), 3u64, LlmRetry.new(1u64), 1001u64,
+            |_name: str, _args: str| -> Result<str, str> {
+                .Err("dispatch must not run during replay")
+            },
+        )
+        let r2: LlmReply = second?
+        assert r2.content == "final answer"
+        assert r2.replayed
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}

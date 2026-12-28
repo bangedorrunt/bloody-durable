@@ -1,0 +1,48 @@
+namespace durable.sql
+
+@derive(std.Json, std.Eq, std.Show)
+pub enum SqlValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Text(str),
+    Blob(Vec<u8>),
+}
+
+pub fn SqlValue.to_sql(v: SqlValue) -> sql.Val {
+    match v {
+        .Null => sql.null(),
+        .Bool(b) => sql.bool(b),
+        .Int(n) => sql.int(n),
+        .Real(f) => sql.real(f),
+        .Text(s) => sql.text(s),
+        .Blob(bytes) => sql.bytes(bytes),
+    }
+}
+
+pub fn SqlValue.from_sql(v: sql.Val) -> SqlValue {
+    match v {
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Int(n) => .Int(n),
+        .Real(f) => .Real(f),
+        .Text(s) => .Text(s.clone()),
+        .Bytes(bytes) => .Blob(bytes.clone()),
+        .Ext { dialect: _, tag: _, binary: _, bytes } => .Blob(bytes.clone()),
+    }
+}
+
+pub fn SqlValue.text(s: str) -> SqlValue { .Text(s.clone()) }
+pub fn SqlValue.int(n: i64) -> SqlValue { .Int(n) }
+pub fn SqlValue.bool(b: bool) -> SqlValue { .Bool(b) }
+pub fn SqlValue.null() -> SqlValue { .Null }
+
+@derive(std.Json, std.Eq, std.Show)
+struct StepRequest {
+    root: str,
+    actor_type: str,
+    actor_id: str,
+    statement: str,
+    params: Vec<SqlValue>,
+}

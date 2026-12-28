@@ -1,6 +1,6 @@
 ---
 name: durable-stream
-description: Builds and reviews durable streams, HTTP/SSE endpoints, typed clients, and subscriptions with the bloody-durable durable.stream package. Use when a task involves append-only logs, offsets, producers, JSON mode, forks, TTL, SSE, webhooks, or the __ds subscription control plane.
+description: Builds and reviews durable streams, HTTP/SSE endpoints, the WebSocket bridge, typed clients, and subscriptions with the bloody-durable durable.stream package. Use when a task involves append-only logs, offsets, producers, JSON mode, forks, TTL, SSE, WebSockets, webhooks, or the __ds subscription control plane.
 ---
 
 # durable.stream
@@ -8,8 +8,8 @@ description: Builds and reviews durable streams, HTTP/SSE endpoints, typed clien
 ## Overview
 
 `durable.stream` implements the Durable Streams protocol in pure Blood: a
-deterministic in-memory/file-backed engine, HTTP server layers, a typed
-client, and the `__ds` subscription control plane.
+deterministic in-memory/file-backed engine, HTTP server layers, a WebSocket
+bridge, a typed client, and the `__ds` subscription control plane.
 
 Read the full guide at
 [`docs/guides/durable-streams.md`](../../docs/guides/durable-streams.md) and
@@ -20,6 +20,7 @@ the package reference at [`durable/stream/README.md`](../../durable/stream/READM
 - Append-only event logs, replayable journals, or session capture streams.
 - Catch-up, long-poll, or SSE reads.
 - An HTTP server or client for the Durable Streams protocol.
+- A WebSocket stream bridge on `/ws/{stream-path}` using `ws_serve`.
 - Pull-wake workers or Ed25519-signed webhook fan-out.
 - Producers with idempotent dedupe, epoch fencing, and sequence gaps.
 
@@ -27,8 +28,8 @@ the package reference at [`durable/stream/README.md`](../../durable/stream/READM
 
 - You need job leases, retries, parks, or workflow replay; use
   `durable.execution` or `durable.workflow` on top of streams.
-- You need WebSockets or a hosted stream service; this package provides HTTP
-  and SSE layers only.
+- You need a hosted stream service or WebSocket TLS/auth; the bridge is a
+  separate local listener with no TLS or per-stream auth.
 
 ## Workflow
 
@@ -138,7 +139,17 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, s
 Pass an empty root for memory or a directory for persistence. Try live SSE
 with `curl -N 'http://127.0.0.1:8080/demo?offset=now&live=sse'`.
 
-### 5. Use the client and subscriptions
+### 5. Add the WebSocket bridge
+
+`ws_serve(port)` upgrades `GET /ws/{stream-path}` on `127.0.0.1:<port>`; text
+and binary frames append bytes to the stream, and new stream bytes return as
+binary frames. It needs `DurableStreamsShared` and `std.tasks.Tasks` (for
+example `PoolTasks`). Use `ws_stream_url(host_port, path)` and
+`ws_request_stream_path` for path mapping; `http.WsConn` is the client.
+`WsStreamConfig` sets poll interval, frame limit, and handshake limit. Start it
+in a task beside the HTTP server (see `durable/deploy/server.blood`).
+
+### 6. Use the client and subscriptions
 
 ```blood
 let c: durable.stream.Client = durable.stream.Client.new("http://127.0.0.1:8080".clone())
@@ -168,7 +179,7 @@ Claim returns `wake_id`, `generation`, and `token`. Ack with the token and
 stream offsets; stale tokens/generations are fenced. Webhook callbacks are
 Ed25519-signed and auto-ack on `{"done":true}`.
 
-### 6. Test
+### 7. Test
 
 Use `http.Call.Loopback` with `DurableStreamsApp` and a stub client config for
 socket-free tests. Run `blood test durable.stream`.
@@ -182,6 +193,8 @@ socket-free tests. Run `blood test durable.stream`.
   `DurableStreamsApp`.
 - [ ] Subscription configs include the required `pattern`/`streams` and
   `wake_stream` or `webhook.url`.
+- [ ] WebSocket bridge uses `DurableStreamsShared` and `std.tasks.Tasks`;
+  paths start with `/ws/`.
 - [ ] `blood test durable.stream` passes.
 
 ## Common mistakes

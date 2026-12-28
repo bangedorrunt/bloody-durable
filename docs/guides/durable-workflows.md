@@ -1,14 +1,17 @@
 # Durable workflows
 
-`durable.workflow` is a Rivet-workflows-shaped API over `durable.execution`
-and `durable.stream`. It adds workflow definitions, a registry with external
-actions, `WfCtx` handlers with journaled steps, durable sleeps and signals,
-persisted state, version/input pinning, LIFO saga rollback, history, and
-joins.
+`durable.workflow` is a multi-step workflow layer over `durable.execution`
+and `durable.stream`. Its API shape follows Rivet Workflows. It adds workflow
+definitions, a registry with external actions, `WfCtx` handlers with journaled
+steps, durable sleeps and signals, persisted state, version/input pinning,
+LIFO saga rollback, history, and joins.
 
 Use it when a process has named steps and needs replay, durable waits,
-signals, or compensation. For lower-level job control, use
-`durable.execution` directly.
+signals, or compensation. For stateful services and agents, start with
+`durable.actors` and the
+[golden-path example](../../examples/golden_path/README.md). Workflows run on
+`durable.execution`; they do not use actor identity, queues, or promises. For
+lower-level job control, use `durable.execution` directly.
 
 ## Quick start
 

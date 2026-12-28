@@ -1,0 +1,84 @@
+namespace durable.stream
+
+test "websocket bridge maps request paths and urls" {
+    assert ws_stream_url("127.0.0.1:8082", "/chat") == "ws://127.0.0.1:8082/ws/chat"
+    assert ws_stream_url("127.0.0.1:8082", "chat") == "ws://127.0.0.1:8082/ws/chat"
+    let a: Option<str> = ws_request_stream_path("/ws/chat?offset=now")
+    assert a == Option.Some<str>("chat")
+    assert ws_request_stream_path("/ws/") == Option.None<str>
+    assert ws_request_stream_path("/other/chat") == Option.None<str>
+    assert (ws_request_stream_path("/ws/actors/Counter/tea/streams/events") == Option.Some<str>("actors/Counter/tea/streams/events"))
+}
+
+priv fn ws_test_server(listener: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, DurableStreamsShared } {
+    let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+        Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Net.accept(listener)?)
+    } catch {
+        err => Result<std.os.Fd, std.sys.IoError>.Err(err),
+    }
+    match accepted {
+        .Ok(fd) => {
+            ws_run_session(move fd, WsStreamConfig.default())
+            ""
+        },
+        .Err(_) => "accept failed",
+    }
+}
+
+test "websocket bridge round-trips bytes over loopback" {
+    provide {
+        DurableStreamsShared.New("", [7u8; 32], "http://127.0.0.1:0"),
+        std.sys.MemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Empty,
+        http.LiteralLookup,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let url: str = ws_stream_url("127.0.0.1:${port}", "chat")
+        let (cli_err, srv_err): (str, str) = scope {
+            let srv: std.tasks.Task<str, std.tasks.NoError> = fork {
+                ws_test_server(listener)
+            }
+            let ce: str = try {
+                let cfg: http.WsDialConfig = http.WsDialConfig {
+                    allow_insecure: true,
+                    allow_private_ips: true,
+                    connect_timeout_ms: 5_000u64,
+                }
+                let dl: u64 = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+                let conn: http.WsConn = http.WsConn.connect(url.clone(), [], Option.None, cfg)?
+                defer conn.close(http.WsClose.normal(), 5_000u64)
+                assert conn.phase() is http.WsPhase.Open
+                conn.send_text("hello", dl)?
+                let got: bool = match conn.next_event(dl)? {
+                    Option.Some(http.WsEvent.Message(http.WsMessage.Binary(bytes))) => {
+                        assert std.text.from_utf8_lossy(bytes) == "hello"
+                        true
+                    },
+                    _ => false,
+                }
+                assert got
+                ""
+            } catch {
+                err => {
+                    let msg: str = "client failed"
+                    err.show(mut msg)
+                    msg
+                },
+            }
+            let se: str = match std.tasks.Task.join<str, std.tasks.NoError>(move srv) {
+                .Ok(msg) => msg,
+                .Err(_) => "server task failed",
+            }
+            (ce, se)
+        }
+        assert cli_err == ""
+        assert srv_err == ""
+    }
+}

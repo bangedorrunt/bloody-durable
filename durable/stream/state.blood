@@ -1,0 +1,140 @@
+//! Explicit SSE connection and subscription wake phases, with projections to
+//! the public status fields stored in snapshots and JSON payloads.
+
+namespace durable.stream
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SsePhase {
+    Connecting
+    Open
+    Done
+}
+
+pub fn SsePhase.is_done(phase: SsePhase) -> bool {
+    phase is .Done
+}
+
+@derive(std.Json, std.Default, std.Eq, std.Show, Copy)
+pub enum SubscriptionPhase {
+    @std.Default(default)
+    Idle
+    WakePending
+    Claimed
+    RetryScheduled
+    Deleted
+}
+
+pub fn SubscriptionPhase.as_status(phase: SubscriptionPhase) -> str {
+    match phase {
+        .Idle => "active",
+        .WakePending => "active",
+        .Claimed => "active",
+        .RetryScheduled => "failed",
+        .Deleted => "deleted",
+    }
+}
+
+pub fn SubscriptionPhase.is_deleted(phase: SubscriptionPhase) -> bool {
+    phase is .Deleted
+}
+
+pub fn SubscriptionPhase.in_flight(phase: SubscriptionPhase) -> bool {
+    phase is .WakePending || phase is .Claimed
+}
+
+priv fn SubscriptionPhase.from_parts(deleted: bool, wake_in_flight: bool, has_holder: bool, has_retry: bool) -> SubscriptionPhase {
+    if deleted {
+        .Deleted
+    } else if has_retry && !wake_in_flight {
+        .RetryScheduled
+    } else if has_holder {
+        .Claimed
+    } else if wake_in_flight {
+        .WakePending
+    } else {
+        .Idle
+    }
+}
+
+pub fn Subscription.with_phase(sub: Subscription, phase: SubscriptionPhase) -> Subscription {
+    Subscription {
+        phase,
+        status: phase.as_status(),
+        deleted: phase.is_deleted(),
+        wake_in_flight: phase.in_flight(),
+        ..sub.clone()
+    }
+}
+
+pub fn Subscription.normalized(sub: Subscription) -> Subscription {
+    let phase: SubscriptionPhase = SubscriptionPhase.from_parts(
+        sub.deleted,
+        sub.wake_in_flight,
+        sub.holder is .Some(_),
+        sub.next_attempt_at_ms is .Some(_),
+    )
+    Subscription.with_phase(sub, phase)
+}
+
+pub fn Subscription.wake_cleared(sub: Subscription) -> Subscription {
+    let cleared: Subscription = Subscription {
+        wake_id: .None,
+        wake_token: .None,
+        holder: .None,
+        lease_deadline_ms: .None,
+        wake_snapshot: [],
+        next_attempt_at_ms: .None,
+        ..sub.clone()
+    }
+    Subscription.with_phase(cleared, .Idle)
+}
+
+pub fn Subscription.wake_pending(sub: Subscription, wake_id: str, token: str, lease_deadline_ms: Option<u64>) -> Subscription {
+    let pending: Subscription = Subscription {
+        wake_id: .Some(wake_id.clone()),
+        wake_token: .Some(token.clone()),
+        holder: .None,
+        lease_deadline_ms,
+        wake_snapshot: [],
+        next_attempt_at_ms: .None,
+        ..sub.clone()
+    }
+    Subscription.with_phase(pending, .WakePending)
+}
+
+pub fn Subscription.wake_claimed(sub: Subscription, worker: str, lease_deadline_ms: u64) -> Subscription {
+    let claimed: Subscription = Subscription {
+        holder: .Some(worker.clone()),
+        lease_deadline_ms: .Some(lease_deadline_ms),
+        ..sub.clone()
+    }
+    Subscription.with_phase(claimed, .Claimed)
+}
+
+pub fn Subscription.wake_retry_scheduled(sub: Subscription, next_attempt_at_ms: u64, retry_attempt: u64) -> Subscription {
+    let retry: Subscription = Subscription {
+        wake_id: .None,
+        wake_token: .None,
+        holder: .None,
+        lease_deadline_ms: .None,
+        wake_snapshot: [],
+        next_attempt_at_ms: .Some(next_attempt_at_ms),
+        retry_attempt,
+        ..sub.clone()
+    }
+    Subscription.with_phase(retry, .RetryScheduled)
+}
+
+pub fn Subscription.tombstoned(sub: Subscription) -> Subscription {
+    let dead: Subscription = Subscription {
+        wake_id: .None,
+        wake_token: .None,
+        holder: .None,
+        lease_deadline_ms: .None,
+        wake_snapshot: [],
+        next_attempt_at_ms: .None,
+        retry_attempt: 0u64,
+        ..sub.clone()
+    }
+    Subscription.with_phase(dead, .Deleted)
+}

@@ -20,6 +20,9 @@ Guides: [host services guide](../../docs/guides/host-services.md),
   input returns `409 history_diverged`.
 - **Optional bearer auth**: `ActorHost.New(..., .Some(token))` requires
   `Authorization: Bearer <token>` on actor and agent routes.
+- **LLM helpers**: `llm_chat` with retries, `llm_structured<T>` JSON-schema
+  output, `llm_tool_loop`, and `llm_journaled_tool_loop` over the same Engine
+  journal and `http.Client` service.
 - **Shared stream routes**: `HostExchange` delegates stream routes to
   `durable.stream.exchange_handle`, including
   `/actors/{type}/{id}/streams/...` path mapping, and keeps the worker body
@@ -32,7 +35,9 @@ Guides: [host services guide](../../docs/guides/host-services.md),
 | `types.blood` | `HostError`, `AgentDef`, `AgentTurn`, `AgentTurnRecord`, `AgentRun`, `WebhookDelivery` |
 | `host.blood` | `HostHandler` and `ActorHost` services, the `ActorHost.New` layer, agent turn journal, and model HTTP call |
 | `http.blood` | `HostExchange` `http.Exchange` layer with host routes and stream delegation |
+| `llm.blood` | `LlmMessage`, `LlmTool`, `LlmToolCall`, `LlmReply`, `LlmRetry`, `llm_backoff_ms`, `llm_chat`, `llm_structured`, `llm_tool_loop`, `llm_journaled_tool_loop` |
 | `host_tests.blood` | Five loopback tests for actor API, webhooks, auth, agent replay, and stream routes |
+| `llm_tests.blood` | Six tests for backoff, structured output, retries, direct tool loop, and journaled replay |
 
 ## Quick start
 
@@ -81,9 +86,10 @@ A full runnable server is in
   issuance, per-actor policy, tenant isolation, or custom CORS policy.
 - Actor call input is the raw request body string. JSON fields are not
   extracted.
-- Agent turns call one chat completions endpoint per turn. No streaming
-  output, tool loop, MCP client, sandbox, code generator, or deployment
-  control plane.
+- Agent turns call one chat completions endpoint per turn. LLM helpers add
+  retries, structured output, and tool loops, but there is no streaming
+  output, MCP client, sandbox, code generator, or hosted deployment control
+  plane.
 - Webhook routes use the unguessable promise id and do not require the bearer
   token.
 - Actor-scoped stream paths map onto `actors/{type}/{id}/...` without checking
@@ -95,6 +101,7 @@ A full runnable server is in
 blood test durable.host
 ```
 
-The five tests cover actor calls, views, history, idempotency keys, errors,
+The 11 tests cover actor calls, views, history, idempotency keys, errors,
 webhook completion and actor resume, bearer auth, agent turn replay and
-divergence checks, and actor-scoped stream routes.
+divergence checks, actor-scoped stream routes, and the LLM helpers in
+`llm_tests.blood`.

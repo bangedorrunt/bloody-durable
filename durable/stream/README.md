@@ -30,6 +30,10 @@ Agent skill: [`skills/durable-stream/SKILL.md`](../../skills/durable-stream/SKIL
   offset, initial `control` event, `data` + `control` on appends, closure
   event, ~60 s reconnect deadline, inherited-then-fork data on forked streams,
   and automatic base64 for binary content.
+- **WebSocket bridge**: `ws_serve(port)` upgrades `/ws/{stream-path}`, appends
+  text/binary frames to the stream, and returns stream bytes as binary frames;
+  path helpers `ws_stream_url` and `ws_request_stream_path`; client uses
+  `http.WsConn`.
 - **Subscriptions (`__ds`)**: glob-matched stream sets, pull-wake claim/ack/
   release with generation fencing and lease expiry, webhook delivery with
   Ed25519-signed callbacks, auto-ack, retry with backoff, and JWKS.
@@ -53,13 +57,15 @@ Agent skill: [`skills/durable-stream/SKILL.md`](../../skills/durable-stream/SKIL
 | `subscriptions.blood` | Subscription config, glob matching, claim/ack/release, webhooks, JWKS |
 | `protocol.blood` | HTTP request parsing and response encoding |
 | `server.blood` | `DurableStreamsShared` state, `DurableStreamsApp` `http.App` layer, `DurableStreamsExchange` live-SSE `http.Exchange` layer, `DurableStreamsWorker`, `__ds` routes, and actor-scoped `/actors/{type}/{id}/streams/...` path mapping |
+| `ws.blood` | `WsStreamConfig`, `ws_stream_url`, `ws_request_stream_path`, `ws_serve`, WebSocket handshake/frame loop over shared stream state |
 | `client.blood` | Typed HTTP client over `http.Call` |
-| `durable_io.blood` | Golem-shaped `DurableReader` / `DurableWriter` and `HttpDurableReader` / `HttpDurableWriter` with limits, batching and retries |
+| `durable_io.blood` | `DurableReader` / `DurableWriter` and `HttpDurableReader` / `HttpDurableWriter` with limits, batching and retries |
 | `engine_tests.blood` | Engine behavior tests (24) |
 | `durable_io_tests.blood` | Reader/writer, HTTP reader/writer, sequence repair, epoch bump and limit tests (5) |
 | `server_tests.blood` | Loopback HTTP server/client, exchange, and actor-scoped path tests (10) |
 | `verify_tests.blood` | `pkg/verify` models, mutation gates, property tests (11) |
 | `regression_tests.blood` | Protocol, server, auth, retry, and fork regressions (14) |
+| `ws_tests.blood` | Path mapping and loopback WebSocket frame round trip (2) |
 
 ## Quick start
 
@@ -142,6 +148,20 @@ let r: durable.stream.ReadOutcome = durable.stream.Client.read(c, "events/a".clo
 Client methods need `http.Call`; in tests or examples provide
 `http.Call.Loopback` together with `DurableStreamsApp` to run without sockets.
 
+### WebSocket bridge
+
+```blood
+let base_url: str = durable.stream.ws_stream_url("127.0.0.1:8082", "chat")
+// Inside a provide block with DurableStreamsShared and std.tasks.Tasks:
+// let _ = fork { let _ = durable.stream.ws_serve(8082u16) }
+```
+
+`ws_serve(port)` upgrades `GET /ws/{stream-path}`, appends text and binary
+frames to the stream, and sends new stream bytes back as binary frames. Paths
+are validated by `ws_request_stream_path`. `WsStreamConfig` sets the poll
+interval, frame limit, and handshake limit. The bridge needs
+`DurableStreamsShared` and `std.tasks.Tasks`; it has no TLS or auth.
+
 ## Protocol surface
 
 | Area | Endpoints / behavior |
@@ -154,7 +174,7 @@ Client methods need `http.Call`; in tests or examples provide
 
 ## Verification
 
-`blood test durable.stream` runs 64 tests. The official
+`blood test durable.stream` runs 66 tests. The official
 `@durable-streams/server-conformance-tests@0.3.7` suite passed 332 tests with
 6 skipped against this server and against the upstream
 `@durable-streams/server@0.3.9` reference server (both exit 0; the 6 skipped
@@ -194,6 +214,8 @@ are opt-in subscription API checks):
     boundaries, glob matching, cursor monotonicity, RFC3339 round-trip,
     webhook signature tamper rejection, and durable writer/reader round-trip
     across batch boundaries.
+- **WebSocket tests (2)**: URL and request path mapping, and a loopback
+  `http.WsConn` text send that receives the appended bytes as a binary frame.
 - **Regression tests (14)**: `header_true` ignores non-true values and 304
   carries `Stream-Cursor`, timeout saturation and empty-worker rejection,
   `read_has_data` on empty JSON arrays, truncated-log recovery and uncommitted

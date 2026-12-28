@@ -7,10 +7,12 @@ description: Builds and reviews durable multi-step workflows with the bloody-dur
 
 ## Overview
 
-`durable.workflow` is a Rivet-workflows-shaped API over `durable.execution`
-and `durable.stream`: definitions, a registry with actions, `WfCtx` handlers,
-journaled steps, replay, durable sleeps and signals, persisted state,
-version/input pinning, LIFO saga rollback, history, and joins.
+`durable.workflow` is a multi-step workflow layer over `durable.execution`
+and `durable.stream`, with an API shape that follows Rivet Workflows:
+definitions, a registry with actions, `WfCtx` handlers, journaled steps,
+replay, durable sleeps and signals, persisted state, version/input pinning,
+LIFO saga rollback, history, and joins. Workflows do not inherit actor
+identity, queues, or promises; use `durable.actors` for stateful services.
 
 Read the full guide at
 [`docs/guides/durable-workflows.md`](../../docs/guides/durable-workflows.md)

@@ -20,7 +20,7 @@ blood run examples
 
 `blood run examples` runs the stream, execution, workflow, actor, and xstate
 demos, plus a loopback HTTP client/server round trip. The repository currently
-has 483 tests across the seven packages.
+has 501 tests across the nine packages.
 
 To run the Durable Streams HTTP server:
 
@@ -40,34 +40,77 @@ blood build examples_host.main -o ./durable-host
 curl -X POST http://127.0.0.1:8081/actors/Counter/demo/call/add -d 3
 ```
 
+To run the config-driven server:
+
+```sh
+blood build examples_golem.main -o ./golem
+./golem plan examples/golem/golem.yaml
+./golem deploy examples/golem/golem.yaml
+./golem serve examples/golem/golem.yaml
+# in another shell:
+curl -X POST http://127.0.0.1:8081/actors/Counter/demo/call/add -d 3
+```
+
+The sample `golem.yaml` starts the actor HTTP API on `127.0.0.1:8081` and the
+WebSocket bridge on `ws://127.0.0.1:8082/ws/{stream}`. See
+[`durable/deploy`](../../durable/deploy/README.md) and
+[`examples/golem`](../../examples/golem/README.md).
+
+To run the golden-path durable actor (typed JSON state, durable step, restart
+recovery, and approval wait):
+
+```sh
+blood build examples_golden_path.main -o ./golden-path
+./golden-path
+```
+
+It writes under `.golden_path/` and resets that directory on each run. See
+[`examples/golden_path`](../../examples/golden_path/README.md).
+
 ## Choose a package
+
+`durable.actors` is the main model. Start there for stateful services, agents,
+and approval flows. Use `durable.workflow` for long multi-step jobs.
 
 | If the problem is... | Use | Start with |
 | --- | --- | --- |
-| An append-only log, event feed, replayable journal, SSE endpoint, or webhook fan-out | `durable.stream` | [Durable streams guide](durable-streams.md) |
-| A background job that must survive retries, crashes, leases, parks, or cron ticks | `durable.execution` | [Durable execution guide](durable-execution.md) |
-| A multi-step business process with named steps, sleeps, signals, sagas, and history | `durable.workflow` | [Durable workflows guide](durable-workflows.md) |
-| Addressable durable actors with Rivet call verbs, snapshots, promises, and retries | `durable.actors` | [Durable actors guide](durable-actors.md) |
-| Hosted actor HTTP routes, webhooks, bearer auth, or journaled agent turns | `durable.host` | [Host services guide](host-services.md) |
+| A stateful service, agent, or approval flow that survives restarts | `durable.actors` | [Golden-path example](../../examples/golden_path/README.md), [Durable actors guide](durable-actors.md) |
+| A multi-step job with named steps, sleeps, signals, sagas, and history | `durable.workflow` | [Durable workflows guide](durable-workflows.md) |
+| An append-only log, event feed, replayable journal, SSE endpoint, WebSocket stream, or typed client | `durable.stream` | [Durable streams guide](durable-streams.md) |
+| Hosted actor HTTP routes, webhooks, bearer auth, journaled agent turns, or LLM helpers | `durable.host` | [Host services guide](host-services.md) |
+| Per-actor SQLite databases or journaled SQL steps | `durable.sql` | [`durable.sql`](../../durable/sql/README.md) |
+| `golem.yaml` config, deploy plan/manifest, or a config-driven server | `durable.deploy` | [`durable.deploy`](../../durable/deploy/README.md), [`examples/golem`](../../examples/golem/README.md) |
+| Lower-level runs, leases, retries, parks, cron ticks, and journals | `durable.execution` | [Durable execution guide](durable-execution.md) |
 | Finite modes, guards, parallel states, timers, or deterministic statechart actors | `xstate` | [XState guide](xstate.md) |
 | Upstream tracking across Golem, Rivet Actors, Durable Streams, and XState | `parity` | [Parity contract](../../parity/README.md) |
 
-The packages compose naturally:
+The packages share concepts and some storage primitives. They do not share one
+runtime:
 
-- `durable.stream` is the storage and transport layer.
-- `durable.execution` adds run state, leases, retries, journals, and recovery.
-- `durable.workflow` is a workflow-shaped API over `durable.execution`.
-- `durable.actors` is the Golem-shaped actor layer; pair it with
-  `durable.stream` for reader/writer I/O.
-- `durable.host` serves actor routes, webhooks, agent turns, and streams on one
-  `HostExchange`; it depends on `durable.actors`, `durable.execution`, and
-  `durable.stream`.
+- `durable.actors` is the main model. It keeps one state string, snapshots, an
+  oplog of host calls and durable steps, promises, and schedules per actor.
+  Pair it with `durable.sql` for per-actor SQLite, `durable.host` to serve
+  routes, and `durable.deploy` for a config-driven server.
+- `durable.workflow` runs on `durable.execution`. It adds workflow
+  definitions, replay, sleeps, signals, and sagas. It does not inherit actor
+  identity, queues, or promises.
+- `durable.stream` is the append-only log and transport layer. It backs
+  streams, journal streams, and the host WebSocket bridge.
+- `durable.execution` holds lower-level runs, leases, fences, retries, parks,
+  signals, cron, and journals. Use it directly for job control, or through
+  `durable.workflow`.
+- `durable.host` serves actor routes, webhooks, agent turns, LLM helpers, and
+  streams on one `HostExchange`; it depends on `durable.actors`,
+  `durable.execution`, and `durable.stream`.
+- `durable.deploy` parses `golem.yaml`, builds deploy plans and manifests, and
+  runs a config-driven server using `durable.host`, `durable.stream`, and
+  `durable.actors`.
 - `xstate` models statechart-shaped flows and can be driven by any of the
   above; it does not depend on the durable packages.
 - `parity` records the sync contract and has no runtime dependency on the
   other packages.
 
-## Coming from another platform
+## Compatibility
 
 | If you use... | Start with |
 | --- | --- |
@@ -79,6 +122,56 @@ The packages compose naturally:
 | Parity status, surface list, and gaps | [Upstream docs parity](upstream-parity.md) |
 
 ## Minimal tour
+
+### Durable actor
+
+```blood
+fn draft(input: str) -> Result<str, durable.actors.ActorError> {
+    .Ok("order for ${input}")
+}
+
+fn handler(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+    let summary: str = ctx.durable_step("draft", "Draft", ctx.input.clone(), draft)?
+    ctx.set_state(summary.clone())
+    .Ok(summary)
+}
+
+let sys: durable.actors.ActorSystem = durable.actors.ActorSystem.new_file("/var/lib/app/actors")
+durable.actors.ActorSystem.register(mut sys, durable.actors.ActorDef.new("Order", "{}"))?
+let result: durable.actors.ActorCallResult = durable.actors.ActorSystem.call(
+    mut sys, "Order", "order-1", "draft", "2 widgets", 1000u64,
+    durable.actors.CallOptions.default(), handler)?
+```
+
+Each completed durable step is a save point. The runtime persists the active
+call and replays the handler until it returns or waits. For restart recovery
+and an approval promise, see
+[`examples/golden_path`](../../examples/golden_path/README.md).
+
+### Durable workflow
+
+```blood
+fn step_ok(input: str) -> Result<str, str> {
+    .Ok("out:${input}")
+}
+
+fn hello(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
+    let a: str = ctx.step("greet", "world", step_ok)?
+    let b: str = ctx.step("shout", a.clone(), step_ok)?
+    .Ok("${a}|${b}")
+}
+
+let e: durable.execution.Engine = durable.execution.Engine.new_memory()
+let def: durable.workflow.WorkflowDef = durable.workflow.workflow_def("hello".clone(), "".clone())
+let res: durable.workflow.WorkflowResult = durable.workflow.run_workflow(
+    mut e,
+    def,
+    "wf-1".clone(),
+    "in".clone(),
+    1000u64,
+    hello,
+)?
+```
 
 ### Durable stream
 
@@ -135,31 +228,6 @@ let rep: durable.execution.RunReport = durable.execution.execute_run(
 )?
 ```
 
-### Durable workflow
-
-```blood
-fn step_ok(input: str) -> Result<str, str> {
-    .Ok("out:${input}")
-}
-
-fn hello(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
-    let a: str = ctx.step("greet", "world", step_ok)?
-    let b: str = ctx.step("shout", a.clone(), step_ok)?
-    .Ok("${a}|${b}")
-}
-
-let e: durable.execution.Engine = durable.execution.Engine.new_memory()
-let def: durable.workflow.WorkflowDef = durable.workflow.workflow_def("hello".clone(), "".clone())
-let res: durable.workflow.WorkflowResult = durable.workflow.run_workflow(
-    mut e,
-    def,
-    "wf-1".clone(),
-    "in".clone(),
-    1000u64,
-    hello,
-)?
-```
-
 ### XState machine
 
 ```blood
@@ -190,6 +258,8 @@ Dep { name: "durable.execution", caps: [.Clock, .Fs, .Net, .Process, .Random, .S
 Dep { name: "durable.workflow", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 Dep { name: "durable.actors", caps: [.Fs] }
 Dep { name: "durable.host", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+Dep { name: "durable.sql", caps: [.Clock, .Fs, .Stdio] }
+Dep { name: "durable.deploy", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
 Dep { name: "xstate" }
 Dep { name: "parity" }
 ```
@@ -225,8 +295,9 @@ complete `Package` example with grants. After editing `package.blood`, run
   persist under a directory you choose.
 - `durable.stream`, `durable.execution`, `durable.workflow`, and `durable.host`
   declare `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random`, and `.Scheduler`
-  capabilities. `durable.actors` needs only `.Fs`. `xstate` is pure and needs
-  no capabilities.
+  capabilities. `durable.actors` needs only `.Fs`; `durable.sql` declares
+  `.Clock`, `.Fs`, and `.Stdio`; `durable.deploy` adds `.Env` and `.Stdio`;
+  `xstate` is pure and needs no capabilities.
 - HTTP server/client code needs the `http` capabilities and grants shown in
   the root README. The examples use `http.Call.Loopback` for socket-free tests.
 
@@ -234,8 +305,8 @@ complete `Package` example with grants. After editing `package.blood`, run
 
 - Read the package guide for the layer you are using.
 - Copy a pattern from [Recipes](recipes.md).
-- If you are coming from Rivet, read [Rivet mapping](rivet-mapping.md).
-- If you are coming from Golem, read [Golem mapping](golem-mapping.md).
+- For compatibility with Rivet or Golem, read [Rivet mapping](rivet-mapping.md)
+  or [Golem mapping](golem-mapping.md).
 - For all four upstream guides and gaps, read
   [Upstream docs parity](upstream-parity.md).
 - Before sending a change, run the checks in

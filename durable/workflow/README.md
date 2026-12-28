@@ -1,9 +1,14 @@
 # durable.workflow
 
-A Rivet-workflows-shaped API in pure Blood on top of `durable.execution` and
-`durable.stream`: workflow definitions, a registry with external actions,
-`run(ctx)` handlers with journaled steps, durable sleeps, signals, persisted
-state, version/input pinning, LIFO saga rollback, history and joins.
+A multi-step workflow layer in pure Blood on top of `durable.execution` and
+`durable.stream`, with an API shape that follows Rivet Workflows: workflow
+definitions, a registry with external actions, `run(ctx)` handlers with
+journaled steps, durable sleeps, signals, persisted state, version/input
+pinning, LIFO saga rollback, history and joins.
+
+For stateful services and agents, start with `durable.actors` and the
+[golden-path example](../../examples/golden_path/README.md). Workflows run on
+`durable.execution` and do not inherit actor identity, queues, or promises.
 
 No Rust, C, or FFI.
 

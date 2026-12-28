@@ -1,6 +1,6 @@
 {
   "contract_version": "1",
-  "local_version": "0.3.0",
+  "local_version": "0.4.0",
   "updated_at": "2026-12-28",
   "sources": [
     {
@@ -216,7 +216,43 @@
       "local_symbols": ["AgentDef", "AgentTurn", "AgentRun", "HostExchange"],
       "status": "adapted",
       "tests": ["durable/host/host_tests.blood"],
-      "notes": "HostExchange serves POST /agents/{agent_id}/runs/{run_id}/turns/{turn} and GET /agents/{agent_id}/runs/{run_id}. Turns call an OpenAI-compatible chat completions endpoint and record each reply as a journaled Engine effect; replay returns the recorded reply and rejects changed input. No sandbox, code generator, tool loop or deployment control plane is included."
+      "notes": "HostExchange serves POST /agents/{agent_id}/runs/{run_id}/turns/{turn} and GET /agents/{agent_id}/runs/{run_id}. Turns call an OpenAI-compatible chat completions endpoint and record each reply as a journaled Engine effect; replay returns the recorded reply and rejects changed input. No sandbox, code generator, MCP client or hosted control plane is included."
+    },
+    {
+      "id": "actor.sqlite",
+      "upstream": "golem",
+      "local_package": "durable.sql",
+      "local_symbols": ["actor_db_path", "exec", "exec_script", "migrate", "query", "query_as", "scalar_i64", "scalar_text", "step_exec", "step_query", "check", "SqlValue"],
+      "status": "adapted",
+      "tests": ["durable/sql/sql_tests.blood"],
+      "notes": "Per-actor SQLite at <root>/actors/<type>/<id>.sqlite on Blood's sql, sql.sqlite and bsqlite packages. Direct exec/query/migrate helpers plus journaled step_exec and step_query replay. No ORM, connection pool, Postgres, MySQL or Ignite layer."
+    },
+    {
+      "id": "streams.websocket-bridge",
+      "upstream": "golem",
+      "local_package": "durable.stream",
+      "local_symbols": ["ws_serve", "ws_stream_url", "ws_request_stream_path", "WsStreamConfig", "http.WsConn"],
+      "status": "adapted",
+      "tests": ["durable/stream/ws_tests.blood"],
+      "notes": "Separate WebSocket listener maps /ws/{stream-path} text and binary frames to stream append/read; stream bytes return as binary frames. No TLS or per-stream authorization in the bridge."
+    },
+    {
+      "id": "hosted.llm-helpers",
+      "upstream": "golem",
+      "local_package": "durable.host",
+      "local_symbols": ["llm_chat", "llm_structured", "llm_tool_loop", "llm_journaled_tool_loop", "LlmMessage", "LlmTool", "LlmToolCall", "LlmReply", "LlmRetry"],
+      "status": "adapted",
+      "tests": ["durable/host/llm_tests.blood"],
+      "notes": "OpenAI-compatible helpers with retries, JSON-schema structured output, a direct tool loop and a journaled tool loop over durable.execution.Engine effects. No sandbox, MCP client, streaming output or model gateway."
+    },
+    {
+      "id": "hosted.yaml-deploy",
+      "upstream": "golem",
+      "local_package": "durable.deploy",
+      "local_symbols": ["AppConfig", "parse_app_config", "load_app_config", "build_plan", "apply_deploy", "run_cli", "serve_app"],
+      "status": "adapted",
+      "tests": ["durable/deploy/deploy_tests.blood"],
+      "notes": "Golem-like golem.yaml subset, plan/deploy/serve CLI, .golem/deploy.json manifest and config-driven server with generic actor handler and WebSocket bridge. No golem-blood project generator, hosted control plane, OpenAPI or JWT issuance."
     }
   ]
 }

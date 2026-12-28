@@ -1,0 +1,545 @@
+namespace durable.host
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LlmMessage {
+    pub role: str
+    pub content: str
+    pub tool_call_id: str = ""
+    pub tool_name: str = ""
+    pub tool_calls_json: str = ""
+}
+
+pub fn LlmMessage.system(content: str) -> LlmMessage {
+    LlmMessage { role: "system", content: content.clone(), ..LlmMessage.default() }
+}
+
+pub fn LlmMessage.user(content: str) -> LlmMessage {
+    LlmMessage { role: "user", content: content.clone(), ..LlmMessage.default() }
+}
+
+pub fn LlmMessage.assistant(content: str) -> LlmMessage {
+    LlmMessage { role: "assistant", content: content.clone(), ..LlmMessage.default() }
+}
+
+pub fn LlmMessage.tool(tool_call_id: str, name: str, content: str) -> LlmMessage {
+    LlmMessage {
+        role: "tool",
+        content: content.clone(),
+        tool_call_id: tool_call_id.clone(),
+        tool_name: name.clone(),
+        tool_calls_json: "",
+    }
+}
+
+pub fn LlmMessage.default() -> LlmMessage {
+    LlmMessage {
+        role: "user",
+        content: "",
+        tool_call_id: "",
+        tool_name: "",
+        tool_calls_json: "",
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LlmTool {
+    pub name: str
+    pub description: str = ""
+    pub parameters_json: str = "{\"type\":\"object\",\"properties\":{}}"
+}
+
+pub fn LlmTool.new(name: str, description: str) -> LlmTool {
+    LlmTool { name: name.clone(), description: description.clone(), ..LlmTool.default() }
+}
+
+pub fn LlmTool.with_parameters(name: str, description: str, parameters_json: str) -> LlmTool {
+    LlmTool { name: name.clone(), description: description.clone(), parameters_json: parameters_json.clone() }
+}
+
+pub fn LlmTool.default() -> LlmTool {
+    LlmTool { name: "", description: "", parameters_json: "{\"type\":\"object\",\"properties\":{}}" }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LlmToolCall {
+    pub id: str
+    pub name: str
+    pub arguments: str
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LlmReply {
+    pub content: str
+    pub finish_reason: str = ""
+    pub tool_calls: Vec<LlmToolCall> = []
+    pub tool_calls_json: str = ""
+    pub raw: str = ""
+    pub attempts: u64 = 1
+    pub replayed: bool = false
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LlmRetry {
+    pub max_attempts: u64 = 3
+    pub base_delay_ms: u64 = 100
+    pub max_delay_ms: u64 = 2000
+}
+
+pub fn LlmRetry.default() -> LlmRetry {
+    LlmRetry { max_attempts: 3u64, base_delay_ms: 100u64, max_delay_ms: 2000u64 }
+}
+
+pub fn LlmRetry.new(max_attempts: u64) -> LlmRetry {
+    LlmRetry { max_attempts, base_delay_ms: 100u64, max_delay_ms: 2000u64 }
+}
+
+/// Delay before retry attempt `attempt` (zero based), capped at `max_delay_ms`.
+pub fn llm_backoff_ms(attempt: u64, retry: LlmRetry) -> u64 {
+    let shift: u64 = if attempt > 32u64 { 32u64 } else { attempt }
+    let factor: u64 = 1u64 << shift
+    let delay: u64 = retry.base_delay_ms.saturating_mul(factor)
+    if delay > retry.max_delay_ms {
+        retry.max_delay_ms
+    } else {
+        delay
+    }
+}
+
+fn llm_json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let b = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        b.push(items[i].clone())
+    }
+    std.json.Value.List { items: b }
+}
+
+fn llm_value_from_str(text: str) -> Result<std.json.Value, HostError> {
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        Result<std.json.Value, std.json.Bad>.Ok(std.json.Value.parse(text.clone())?)
+    } catch {
+        err => Result<std.json.Value, std.json.Bad>.Err(err),
+    }
+    match parsed {
+        .Ok(v) => Result<std.json.Value, HostError>.Ok(v),
+        .Err(_) => Result<std.json.Value, HostError>.Err(HostError.new("bad_json", "invalid JSON", 400u16)),
+    }
+}
+
+fn llm_messages_json(messages: Vec<LlmMessage>) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for i in 0..messages.len() {
+        let m: LlmMessage = messages[i].clone()
+        let obj = std.json.object()
+        obj.push("role", std.json.Value.Str { value: m.role.clone() })
+        if m.role == "assistant" && m.tool_calls_json.len() > 0u64 {
+            if m.content.len() > 0u64 {
+                obj.push("content", std.json.Value.Str { value: m.content.clone() })
+            } else {
+                obj.push("content", std.json.Value.Null)
+            }
+            match llm_value_from_str(m.tool_calls_json.clone()) {
+                .Ok(v) => obj.push("tool_calls", v),
+                .Err(_) => {},
+            }
+        } else {
+            obj.push("content", std.json.Value.Str { value: m.content.clone() })
+        }
+        if m.tool_call_id.len() > 0u64 {
+            obj.push("tool_call_id", std.json.Value.Str { value: m.tool_call_id.clone() })
+        }
+        if m.role == "tool" && m.tool_name.len() > 0u64 {
+            obj.push("name", std.json.Value.Str { value: m.tool_name.clone() })
+        }
+        out.push(obj.finish())
+    }
+    llm_json_list(out)
+}
+
+fn llm_tools_json(tools: Vec<LlmTool>) -> Result<std.json.Value, HostError> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..tools.len() {
+        let t: LlmTool = tools[i].clone()
+        let fn_obj = std.json.object()
+        fn_obj.push("name", std.json.Value.Str { value: t.name.clone() })
+        fn_obj.push("description", std.json.Value.Str { value: t.description.clone() })
+        match llm_value_from_str(t.parameters_json.clone()) {
+            .Ok(schema) => fn_obj.push("parameters", schema),
+            .Err(_) => return Result<std.json.Value, HostError>.Err(HostError.new("bad_tool", "tool ${t.name} has invalid parameters_json", 400u16)),
+        }
+        let tool_obj = std.json.object()
+        tool_obj.push("type", std.json.Value.Str { value: "function" })
+        tool_obj.push("function", fn_obj.finish())
+        out.push(tool_obj.finish())
+    }
+    Result<std.json.Value, HostError>.Ok(llm_json_list(out))
+}
+
+fn llm_request_body(agent: AgentDef, messages: Vec<LlmMessage>, tools: Vec<LlmTool>, response_format: Option<std.json.Value>) -> Result<str, HostError> {
+    let obj = std.json.object()
+    obj.push("model", std.json.Value.Str { value: agent.model.clone() })
+    obj.push("messages", llm_messages_json(messages))
+    if tools.len() > 0u64 {
+        match llm_tools_json(tools) {
+            .Ok(v) => obj.push("tools", v),
+            .Err(e) => return Result<str, HostError>.Err(e),
+        }
+    }
+    match response_format {
+        .Some(v) => obj.push("response_format", v),
+        .None => {},
+    }
+    Result<str, HostError>.Ok(std.json.encode(obj.finish()))
+}
+
+fn llm_parse_reply(text: str) -> Result<LlmReply, HostError> {
+    let parsed: Result<std.json.Value, HostError> = llm_value_from_str(text.clone())
+    let root: std.json.Value = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return Result<LlmReply, HostError>.Err(HostError.upstream("model_format", "model reply is not valid JSON")),
+    }
+    let choice: std.json.Value = match root.get_view("choices") {
+        .Some(ch) => match ch {
+            .List { items } => {
+                if items.len() == 0u64 {
+                    return Result<LlmReply, HostError>.Err(HostError.upstream("model_format", "model reply has no choices"))
+                }
+                items[0].clone()
+            },
+            _ => return Result<LlmReply, HostError>.Err(HostError.upstream("model_format", "choices is not a list")),
+        },
+        .None => return Result<LlmReply, HostError>.Err(HostError.upstream("model_format", "model reply has no choices")),
+    }
+    let finish_reason: str = match choice.get_view("finish_reason") {
+        .Some(v) => match v {
+            .Str { value } => value.clone(),
+            _ => "",
+        },
+        .None => "",
+    }
+    let message: std.json.Value = match choice.get_view("message") {
+        .Some(m) => m.to_owned(),
+        .None => return Result<LlmReply, HostError>.Err(HostError.upstream("model_format", "model reply has no message")),
+    }
+    let content: str = match message.get_view("content") {
+        .Some(c) => match c {
+            .Str { value } => value.clone(),
+            .Null => "",
+            _ => "",
+        },
+        .None => "",
+    }
+    let calls: Vec<LlmToolCall> = []
+    let calls_json: str = match message.get_view("tool_calls") {
+        .Some(tc) => match tc {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item: std.json.Value = items[i].clone()
+                    let id: str = match item.get_view("id") {
+                        .Some(v) => match v {
+                            .Str { value } => value.clone(),
+                            _ => "",
+                        },
+                        .None => "",
+                    }
+                    match item.get_view("function") {
+                        .Some(f) => {
+                            let name: str = match f.get_view("name") {
+                                .Some(v) => match v {
+                                    .Str { value } => value.clone(),
+                                    _ => "",
+                                },
+                                .None => "",
+                            }
+                            let args: str = match f.get_view("arguments") {
+                                .Some(v) => match v {
+                                    .Str { value } => value.clone(),
+                                    _ => v.clone().encode(),
+                                },
+                                .None => "{}",
+                            }
+                            calls.push(LlmToolCall { id: id.clone(), name: name.clone(), arguments: args })
+                        },
+                        .None => {},
+                    }
+                }
+                std.json.encode(tc.clone())
+            },
+            _ => "",
+        },
+        .None => "",
+    }
+    Result<LlmReply, HostError>.Ok(LlmReply {
+        content,
+        finish_reason,
+        tool_calls: calls,
+        tool_calls_json: calls_json,
+        raw: text.clone(),
+        attempts: 1u64,
+        replayed: false,
+    })
+}
+
+fn llm_post(agent: AgentDef, body: str) -> Result<http.ClientResponse, HostError> needs { http.Client } {
+    let req: http.ClientRequest = model_request(agent, body)?
+    let resp: Result<http.ClientResponse, http.ClientError> = try {
+        Result<http.ClientResponse, http.ClientError>.Ok(http.Client.execute(req)?)
+    } catch {
+        err => Result<http.ClientResponse, http.ClientError>.Err(err),
+    }
+    match resp {
+        .Ok(r) => Result<http.ClientResponse, HostError>.Ok(r),
+        .Err(_) => Result<http.ClientResponse, HostError>.Err(HostError.upstream("model_transport", "model request failed")),
+    }
+}
+
+fn llm_send_once(agent: AgentDef, body: str) -> Result<LlmReply, HostError> needs { http.Client } {
+    let resp: http.ClientResponse = llm_post(agent, body)?
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        return Result<LlmReply, HostError>.Err(HostError.upstream("model_error", "model returned HTTP ${resp.status}"))
+    }
+    let text: str = std.text.from_utf8_lossy(resp.body)
+    if text.len() == 0u64 {
+        return Result<LlmReply, HostError>.Err(HostError.upstream("model_empty", "model returned no content"))
+    }
+    llm_parse_reply(text)
+}
+
+fn llm_send_body(agent: AgentDef, body: str, retry: LlmRetry) -> Result<LlmReply, HostError> needs { http.Client } {
+    let max_attempts: u64 = if retry.max_attempts == 0u64 { 1u64 } else { retry.max_attempts }
+    let mut_attempt: u64 = 0u64
+    let last: HostError = HostError.internal("model request failed")
+    while mut_attempt < max_attempts {
+        mut_attempt += 1u64
+        match llm_send_once(agent.clone(), body.clone()) {
+            .Ok(reply) => {
+                return Result<LlmReply, HostError>.Ok(LlmReply { attempts: mut_attempt, ..reply })
+            },
+            .Err(err) => {
+                let final: bool = err.code == "model_config" || mut_attempt >= max_attempts
+                if final {
+                    last = HostError {
+                        code: err.code.clone(),
+                        message: "${err.message} (attempts: ${mut_attempt})",
+                        status: err.status,
+                    }
+                } else {
+                    last = err
+                }
+            },
+        }
+    }
+    Result<LlmReply, HostError>.Err(last)
+}
+
+/// Calls an OpenAI-compatible chat completions endpoint with retries. Tool
+/// calls in the reply are returned for the caller to run and add back as
+/// [[LlmMessage.tool]] messages.
+pub fn llm_chat(agent: AgentDef, messages: Vec<LlmMessage>, tools: Vec<LlmTool>, retry: LlmRetry) -> Result<LlmReply, HostError> needs { http.Client } {
+    let body: str = llm_request_body(agent.clone(), messages, tools, Option.None<std.json.Value>)?
+    llm_send_body(agent, body, retry)
+}
+
+/// Runs a chat completion and decodes `content` as JSON with `response_format`
+/// `json_schema`. Retries failed calls and invalid JSON replies.
+pub fn llm_structured<T: std.Json>(agent: AgentDef, input: str, schema_name: str, schema_json: str, retry: LlmRetry) -> Result<T, HostError> needs { http.Client } {
+    let schema: std.json.Value = match llm_value_from_str(schema_json) {
+        .Ok(v) => v,
+        .Err(_) => return Result<T, HostError>.Err(HostError.new("invalid_schema", "schema_json is not valid JSON", 400u16)),
+    }
+    let js = std.json.object()
+    js.push("name", std.json.Value.Str { value: schema_name.clone() })
+    js.push("schema", schema)
+    js.push("strict", std.json.Value.Bool { value: true })
+    let rf = std.json.object()
+    rf.push("type", std.json.Value.Str { value: "json_schema" })
+    rf.push("json_schema", js.finish())
+    let sys_text: str = if agent.system_prompt.len() > 0u64 {
+        "${agent.system_prompt}\nReturn only JSON that matches the provided schema."
+    } else {
+        "Return only JSON that matches the provided schema."
+    }
+    let messages: Vec<LlmMessage> = [LlmMessage.system(sys_text), LlmMessage.user(input.clone())]
+    let body: str = llm_request_body(agent.clone(), messages, [], Option.Some<std.json.Value>(rf.finish()))?
+    let max_attempts: u64 = if retry.max_attempts == 0u64 { 1u64 } else { retry.max_attempts }
+    let mut_attempt: u64 = 0u64
+    let last_msg: str = "structured output failed"
+    while mut_attempt < max_attempts {
+        mut_attempt += 1u64
+        match llm_send_once(agent.clone(), body.clone()) {
+            .Ok(reply) => {
+                let decoded: Result<T, std.json.Bad> = try {
+                    Result<T, std.json.Bad>.Ok(std.json.decode<T>(reply.content.clone())?)
+                } catch {
+                    err => Result<T, std.json.Bad>.Err(err),
+                }
+                match decoded {
+                    .Ok(v) => return Result<T, HostError>.Ok(v),
+                    .Err(_) => {
+                        last_msg = "model reply did not match schema ${schema_name}"
+                    },
+                }
+            },
+            .Err(err) => {
+                if err.code == "model_config" {
+                    return Result<T, HostError>.Err(err)
+                }
+                last_msg = err.message.clone()
+            },
+        }
+    }
+    Result<T, HostError>.Err(HostError.upstream("structured_output", "${last_msg} (attempts: ${mut_attempt})"))
+}
+
+/// Calls the model until it returns a reply with no tool calls. Each tool call
+/// runs `dispatch(name, arguments)` and the result is added to the transcript.
+pub fn llm_tool_loop(
+    agent: AgentDef,
+    messages: Vec<LlmMessage>,
+    tools: Vec<LlmTool>,
+    max_rounds: u64,
+    retry: LlmRetry,
+    dispatch: |str, str| -> Result<str, str>,
+) -> Result<LlmReply, HostError> needs { http.Client } {
+    if max_rounds == 0u64 {
+        return Result<LlmReply, HostError>.Err(HostError.new("bad_value", "max_rounds must be at least 1", 400u16))
+    }
+    let conversation: Vec<LlmMessage> = messages.clone()
+    for _round in 0..max_rounds {
+        let reply: LlmReply = llm_chat(agent.clone(), conversation.clone(), tools.clone(), retry.clone())?
+        if reply.tool_calls.len() == 0u64 {
+            return Result<LlmReply, HostError>.Ok(reply)
+        }
+        conversation.push(LlmMessage {
+            role: "assistant",
+            content: reply.content.clone(),
+            tool_call_id: "",
+            tool_name: "",
+            tool_calls_json: reply.tool_calls_json.clone(),
+        })
+        for i in 0..reply.tool_calls.len() {
+            let call: LlmToolCall = reply.tool_calls[i].clone()
+            let result: str = match dispatch(call.name.clone(), call.arguments.clone()) {
+                .Ok(v) => v,
+                .Err(e) => return Result<LlmReply, HostError>.Err(HostError.upstream("tool_error", "tool ${call.name} failed: ${e}")),
+            }
+            conversation.push(LlmMessage.tool(call.id.clone(), call.name.clone(), result))
+        }
+    }
+    Result<LlmReply, HostError>.Err(HostError.conflict("tool_limit", "model still requested tools after ${max_rounds} rounds"))
+}
+
+fn llm_record_effect(mut engine: durable.execution.Engine, run_key: str, step: str, input_hash: str, output: str, attempts: u64, now_ms: u64) -> Result<(), HostError> needs { std.sys.Fs } {
+    let rec: durable.execution.EffectRecord = durable.execution.EffectRecord {
+        key: durable.execution.effect_key(run_key.clone(), step.clone()),
+        run_key: run_key.clone(),
+        step: step.clone(),
+        input_hash: input_hash.clone(),
+        status: "completed",
+        output: output.clone(),
+        error: "",
+        attempts,
+        recorded_at_ms: now_ms,
+    }
+    match durable.execution.Engine.record_effect(mut engine, rec, now_ms) {
+        .Ok(_) => Result<(), HostError>.Ok(()),
+        .Err(e) => Result<(), HostError>.Err(HostError.internal(e.message)),
+    }
+}
+
+/// Like [[llm_tool_loop]], but records every model reply and tool result as
+/// `durable.execution.Engine` effects under `<agent>/<run_id>`. Repeating the
+/// same run and transcript replays stored replies and skips `dispatch`.
+pub fn llm_journaled_tool_loop(
+    mut engine: durable.execution.Engine,
+    agent: AgentDef,
+    run_id: str,
+    input: str,
+    tools: Vec<LlmTool>,
+    max_rounds: u64,
+    retry: LlmRetry,
+    now_ms: u64,
+    dispatch: |str, str| -> Result<str, str>,
+) -> Result<LlmReply, HostError> needs { std.sys.Fs, http.Client } {
+    if max_rounds == 0u64 {
+        return Result<LlmReply, HostError>.Err(HostError.new("bad_value", "max_rounds must be at least 1", 400u16))
+    }
+    match durable.execution.Engine.load(mut engine) {
+        .Ok(_) => {},
+        .Err(e) => return Result<LlmReply, HostError>.Err(HostError.internal(e.message)),
+    }
+    let run_key: str = "${agent.name}/${run_id}"
+    let conversation: Vec<LlmMessage> = []
+    if agent.system_prompt.len() > 0u64 {
+        conversation.push(LlmMessage.system(agent.system_prompt.clone()))
+    }
+    conversation.push(LlmMessage.user(input.clone()))
+    for round in 0..max_rounds {
+        let transcript: str = std.json.encode(conversation.clone())
+        let hash: str = durable.execution.input_hash(transcript)
+        let model_step: str = "llm:round:${round}"
+        let stored: Option<durable.execution.EffectRecord> = durable.execution.Engine.get_effect(engine, run_key.clone(), model_step.clone())
+        let reply: LlmReply = match stored {
+            .Some(rec) => {
+                if rec.input_hash != hash {
+                    return Result<LlmReply, HostError>.Err(HostError.conflict("history_diverged", "recorded model round ${round} input differs"))
+                }
+                if rec.status != "completed" {
+                    return Result<LlmReply, HostError>.Err(HostError.upstream("model_error", rec.error.clone()))
+                }
+                let decoded: Result<LlmReply, std.json.Bad> = try {
+                    Result<LlmReply, std.json.Bad>.Ok(std.json.decode<LlmReply>(rec.output.clone())?)
+                } catch {
+                    err => Result<LlmReply, std.json.Bad>.Err(err),
+                }
+                match decoded {
+                    .Ok(r) => LlmReply { replayed: true, ..r },
+                    .Err(_) => return Result<LlmReply, HostError>.Err(HostError.internal("recorded model reply is corrupt")),
+                }
+            },
+            .None => {
+                let fresh: LlmReply = llm_chat(agent.clone(), conversation.clone(), tools.clone(), retry.clone())?
+                let encoded: str = std.json.encode(fresh.clone())
+                llm_record_effect(mut engine, run_key.clone(), model_step.clone(), hash.clone(), encoded, fresh.attempts, now_ms)?
+                fresh
+            },
+        }
+        if reply.tool_calls.len() == 0u64 {
+            return Result<LlmReply, HostError>.Ok(reply)
+        }
+        conversation.push(LlmMessage {
+            role: "assistant",
+            content: reply.content.clone(),
+            tool_call_id: "",
+            tool_name: "",
+            tool_calls_json: reply.tool_calls_json.clone(),
+        })
+        for i in 0..reply.tool_calls.len() {
+            let call: LlmToolCall = reply.tool_calls[i].clone()
+            let tool_step: str = "llm:tool:${round}:${i}"
+            let tool_input: str = "${call.id}|${call.name}|${call.arguments}"
+            let tool_hash: str = durable.execution.input_hash(tool_input)
+            let tool_rec: Option<durable.execution.EffectRecord> = durable.execution.Engine.get_effect(engine, run_key.clone(), tool_step.clone())
+            let result: str = match tool_rec {
+                .Some(rec) => {
+                    if rec.input_hash != tool_hash {
+                        return Result<LlmReply, HostError>.Err(HostError.conflict("history_diverged", "recorded tool ${call.name} input differs"))
+                    }
+                    if rec.status != "completed" {
+                        return Result<LlmReply, HostError>.Err(HostError.upstream("tool_error", rec.error.clone()))
+                    }
+                    rec.output.clone()
+                },
+                .None => {
+                    let out: str = match dispatch(call.name.clone(), call.arguments.clone()) {
+                        .Ok(v) => v,
+                        .Err(e) => return Result<LlmReply, HostError>.Err(HostError.upstream("tool_error", "tool ${call.name} failed: ${e}")),
+                    }
+                    llm_record_effect(mut engine, run_key.clone(), tool_step.clone(), tool_hash.clone(), out.clone(), 1u64, now_ms)?
+                    out
+                },
+            }
+            conversation.push(LlmMessage.tool(call.id.clone(), call.name.clone(), result))
+        }
+    }
+    Result<LlmReply, HostError>.Err(HostError.conflict("tool_limit", "model still requested tools after ${max_rounds} rounds"))
+}

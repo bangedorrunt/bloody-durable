@@ -1,0 +1,134 @@
+//! Explicit actor lifecycle, wait and schedule phases plus projections to the
+//! public status fields used by snapshots and views.
+
+namespace durable.actors
+
+@derive(std.Json, std.Default, std.Eq, std.Show, Copy)
+pub enum ActorPhase {
+    @std.Default(default)
+    Idle
+    Running
+    Waiting
+    Blocked
+}
+
+pub fn ActorPhase.as_status(phase: ActorPhase) -> str {
+    match phase {
+        .Idle => "idle",
+        .Running => "running",
+        .Waiting => "waiting",
+        .Blocked => "blocked",
+    }
+}
+
+pub fn ActorPhase.is_blocked(phase: ActorPhase) -> bool {
+    phase is .Blocked
+}
+
+priv fn ActorPhase.from_parts(status: str, blocked: bool, has_active: bool) -> ActorPhase {
+    if blocked || status == "blocked" {
+        .Blocked
+    } else if status == "waiting" {
+        .Waiting
+    } else if status == "running" || has_active {
+        .Running
+    } else {
+        .Idle
+    }
+}
+
+pub fn ActorRecord.with_phase(rec: ActorRecord, phase: ActorPhase) -> ActorRecord {
+    ActorRecord {
+        phase,
+        status: phase.as_status(),
+        blocked: phase.is_blocked(),
+        ..rec.clone()
+    }
+}
+
+pub fn ActorRecord.normalized(rec: ActorRecord) -> ActorRecord {
+    let phase: ActorPhase = ActorPhase.from_parts(rec.status.clone(), rec.blocked, rec.active is .Some(_))
+    ActorRecord.with_phase(rec, phase)
+}
+
+@derive(std.Json, std.Default, std.Eq, std.Show, Copy)
+pub enum WaitKind {
+    @std.Default(default)
+    NoWait
+    Step
+    Timer
+    Promise
+}
+
+pub fn WaitKind.as_str(kind: WaitKind) -> str {
+    match kind {
+        .NoWait => "none",
+        .Step => "step",
+        .Timer => "timer",
+        .Promise => "promise",
+    }
+}
+
+pub fn WaitKind.from_str(kind: str) -> WaitKind {
+    match kind {
+        "step" => .Step,
+        "timer" => .Timer,
+        "promise" => .Promise,
+        _ => .NoWait,
+    }
+}
+
+pub fn WaitKind.from_suspend_request(kind: str) -> WaitKind {
+    if kind.len() == 0u64 {
+        .Timer
+    } else {
+        WaitKind.from_str(kind)
+    }
+}
+
+pub fn ActiveCall.with_wait(call: ActiveCall, wait: WaitKind) -> ActiveCall {
+    ActiveCall { wait, wait_kind: wait.as_str(), ..call.clone() }
+}
+
+pub fn ActiveCall.normalized(call: ActiveCall) -> ActiveCall {
+    ActiveCall.with_wait(call, WaitKind.from_str(call.wait_kind))
+}
+
+@derive(std.Json, std.Default, std.Eq, std.Show, Copy)
+pub enum SchedulePhase {
+    @std.Default(default)
+    Pending
+    Fired
+    Cancelled
+}
+
+priv fn SchedulePhase.from_fields(fired: bool, cancelled: bool) -> SchedulePhase {
+    if cancelled {
+        .Cancelled
+    } else if fired {
+        .Fired
+    } else {
+        .Pending
+    }
+}
+
+pub fn SchedulePhase.can_fire(phase: SchedulePhase) -> bool {
+    phase is .Pending
+}
+
+pub fn SchedulePhase.can_cancel(phase: SchedulePhase) -> bool {
+    phase is .Pending
+}
+
+pub fn ScheduledCall.with_phase(sched: ScheduledCall, phase: SchedulePhase) -> ScheduledCall {
+    ScheduledCall {
+        phase,
+        fired: phase is .Fired,
+        cancelled: phase is .Cancelled,
+        ..sched.clone()
+    }
+}
+
+pub fn ScheduledCall.normalized(sched: ScheduledCall) -> ScheduledCall {
+    ScheduledCall.with_phase(sched, SchedulePhase.from_fields(sched.fired, sched.cancelled))
+}

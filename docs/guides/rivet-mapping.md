@@ -7,8 +7,9 @@ signals. The pinned source and contract status live in
 [`parity/contract.json`](../../parity/contract.json).
 
 This repository is not a hosted platform. It has no control plane, dashboard,
-JavaScript runtime, per-actor SQLite database, or network actor mesh.
-`durable.host` adds an in-process actor HTTP API, webhook listener and
+JavaScript runtime, or network actor mesh. `durable.sql` gives each actor its
+own SQLite database through Blood's built-in `sql`, `sql.sqlite`, and `bsqlite`
+packages. `durable.host` adds an in-process actor HTTP API, webhook listener and
 journaled agent turns. Engines are deterministic, time is passed in as
 `now_ms`, and storage is in memory or file-backed. The contract tracks one
 Rivet surface, `execution.leases-parks`, as `full`; the other topics below
@@ -20,9 +21,9 @@ are adapted library features with the limits stated here.
 | --- | --- | --- | --- |
 | Actors overview and quickstart | Define an actor type and call it by type and key | [Durable actors guide](durable-actors.md#actor-quick-start) | Plain Blood handler and `ActorDef`, not `actor(...)` in TypeScript. |
 | Actions | `ActorSystem.call`, `action`, `send`; nested action names as method strings such as `users.add` | [Durable actors guide](durable-actors.md#call-verbs) | One call runs at a time and later calls queue. Rivet actions can run in parallel and interleave at `await`. |
-| Keys, input, state | `ActorDef.new`, `actor_id`, `ActorCtx.state`, `ActorCtx.input`, `set_state` | [Durable actors guide](durable-actors.md#model) | State is a string in memory or `actors.json`, not a SQLite database. Build compound keys as strings or a typed key prefix. |
+| Keys, input, state | `ActorDef.new`, `actor_id`, `ActorCtx.state`, `ActorCtx.input`, `set_state` | [Durable actors guide](durable-actors.md#model) | State is a string in memory or `actors.json`. Each actor also has its own SQLite file through `durable.sql.actor_db_path`; build compound keys as strings or a typed key prefix. |
 | Errors and types | `ActorError` codes, `Result`, `Refined` input checks | [Durable actors guide](durable-actors.md#retries) | There is no `UserError` metadata type; use error codes and JSON in `ActorError.message`. |
-| Events, connections, realtime | `durable.stream` append, catch-up, long-poll, SSE, and subscriptions | [Durable streams guide](durable-streams.md) | No WebSocket layer or `connect()` broadcast. Use SSE, long-poll, or host HTTP routes. |
+| Events, connections, realtime | `durable.stream` append, catch-up, long-poll, SSE, subscriptions, and the `ws_serve` WebSocket bridge | [Durable streams guide](durable-streams.md) | `ws_serve` maps `/ws/{stream-path}` frames to stream append/read, but there is no `connect()` broadcast or presence service. Use SSE, long-poll, WebSockets, or host HTTP routes. |
 | Schedule | `ActorSystem.schedule_call`, `cancel_schedule`, `tick`; cron via `durable.execution` | [Durable actors guide](durable-actors.md#schedules) and [Recipes: cron](recipes.md#scheduled-cron-jobs) | Explicit `now_ms` drives calls. No timezone-aware actor cron binding. |
 | Workflows | `WorkflowDef`, `WfCtx`, `run_workflow`, `run_registered`, `run_workflow_saga` | [Durable workflows guide](durable-workflows.md) | One worker pass per `run_workflow` call. A scheduler drives sleeps and wakes. |
 | Lifecycle | `ActorSystem.register`, `create`, `delete`, `view`, `revert`, blocked actors | [Durable actors guide](durable-actors.md#read-and-inspect) | No `onWake`, `onSleep`, `onDestroy`, or connection hooks. Register before calls; read or delete actors explicitly. |
@@ -30,10 +31,10 @@ are adapted library features with the limits stated here.
 | Testing | `blood test`, examples, `durable/actors/verify_tests.blood`, `durable/stream/verify_tests.blood` | [Testing and verification](testing-and-verification.md) | Blood tests and model/property checks, not the `rivetkit` test harness. |
 | Request handlers, HTTP server, requests | `durable.host.HostExchange`, `durable.stream.DurableStreamsApp` or `DurableStreamsExchange` | [Host services guide](host-services.md), [Durable streams guide](durable-streams.md#http-server) | `HostExchange` serves actor call, view, history, promise, webhook and agent routes. OpenAPI generation and custom routers are not included. |
 | Authentication, JWT, permissions, CORS | `HostExchange` optional bearer token; embedding server and subscription bearer tokens/JWKS | [Host services guide](host-services.md), [Durable streams guide](durable-streams.md#subscriptions-and-webhooks) | `ActorHost.New` accepts one bearer token for `/actors/*`, `/actors/*/promises`, `/agents/*`; JWT issuance, per-actor permissions, custom CORS policy and multi-tenant policies are host concerns. Subscription claim/callback tokens and webhook signatures are included. |
-| SQLite, Drizzle, profiling | Host database behind journaled effects; actor state and file-backed streams | [Durable execution guide](durable-execution.md#journal-and-recovery) | No SQLite database per actor. Put SQL work behind `ctx.step` or `host_call` for replay safety. |
-| Durable agents, agent SDKs, secure code execution, MCP | `durable.host` agent turns plus `durable.workflow`, `durable.stream`, and `xstate` | [Host services guide](host-services.md) | `HostExchange` journals OpenAI-compatible chat turns with replay and divergence checks. No model gateway, agent sandbox, code generator, tool loop, or MCP service. |
-| Deploy, workers, pools, limits, observability | Build a Blood binary; choose memory or file storage; use event and history queries | [Getting started](getting-started.md) and [Durable execution guide](durable-execution.md) | No cloud control plane, dashboard, or autoscaling pool. |
-| Registry and configuration | Register definitions in code with `ActorDef`, `WorkflowDef`, and `setup` | [Durable actors guide](durable-actors.md) and [Durable workflows guide](durable-workflows.md) | No external registry config file or hosted routing. |
+| SQLite, Drizzle, profiling | Per-actor SQLite with `durable.sql`; journaled SQL with `step_exec` / `step_query` | [Durable actors guide](durable-actors.md), [`durable.sql`](../../durable/sql/README.md) | Blood ships `sql`, `sql.sqlite`, and `bsqlite`. `durable.sql` puts each actor's database at `<root>/actors/<type>/<id>.sqlite`. There is no Drizzle ORM or profiling UI. |
+| Durable agents, agent SDKs, secure code execution, MCP | `durable.host` agent turns and LLM helpers plus `durable.workflow`, `durable.stream`, and `xstate` | [Host services guide](host-services.md) | `HostExchange` journals OpenAI-compatible chat turns; `llm_tool_loop` and `llm_journaled_tool_loop` run tool loops with replay. No model gateway, agent sandbox, code generator, or MCP service. |
+| Deploy, workers, pools, limits, observability | Build a Blood binary; choose memory or file storage; use event and history queries; use `durable.deploy` for a `golem.yaml` subset and local plan/manifest CLI | [Getting started](getting-started.md), [Durable execution guide](durable-execution.md), and [`durable.deploy`](../../durable/deploy/README.md) | No cloud control plane, dashboard, or autoscaling pool. |
+| Registry and configuration | Register definitions in code with `ActorDef`, `WorkflowDef`, and `setup`; `durable.deploy` reads actors from a `golem.yaml` subset | [Durable actors guide](durable-actors.md), [Durable workflows guide](durable-workflows.md), and [`durable.deploy`](../../durable/deploy/README.md) | No workflow registry file or hosted routing. |
 
 ## Rivet guide topics
 
@@ -42,19 +43,19 @@ the same kind of app in Blood.
 
 | Rivet guide group | Guides in this group | Local starting point |
 | --- | --- | --- |
-| Agents | durable AI agents, personal agent, subagents, multi-agent system, agent workflows, AI workflows | [Host services guide](host-services.md), [Durable workflows guide](durable-workflows.md), [XState guide](xstate.md). `durable.host` journals chat turns against an OpenAI-compatible endpoint; no tool loop or multi-agent mesh. |
+| Agents | durable AI agents, personal agent, subagents, multi-agent system, agent workflows, AI workflows | [Host services guide](host-services.md), [Durable workflows guide](durable-workflows.md), [XState guide](xstate.md). `durable.host` journals chat turns against an OpenAI-compatible endpoint and provides direct and journaled tool loops; no multi-agent mesh. |
 | Agent coordination | agent-to-agent, agent schedules, branch conversations | `durable.actors` calls and queues, workflow signals, `durable.stream` streams. There is no network actor mesh or hosted RPC. |
 | Workflows and background jobs | workflows, cron jobs, webhook delivery | [Durable workflows guide](durable-workflows.md), [Durable execution guide](durable-execution.md), [Recipes: cron](recipes.md#scheduled-cron-jobs) |
-| Realtime and multiplayer | chat room, collaborative text editor, games and multiplayer apps | [Durable streams guide](durable-streams.md#sse) with JSON mode, SSE, subscriptions, and `xstate` for local state. No WebSocket transport or presence service. |
+| Realtime and multiplayer | chat room, collaborative text editor, games and multiplayer apps | [Durable streams guide](durable-streams.md#sse) with JSON mode, SSE, subscriptions, the `ws_serve` WebSocket bridge, and `xstate` for local state. No `connect()` broadcast or presence service. |
 | Human-in-the-loop and webhooks | human-in-the-loop, handle webhooks, webhook delivery, connect Slack/Discord/GitHub/Linear | [Recipes: approval](recipes.md#human-in-the-loop-approval), [Recipes: webhooks](recipes.md#reliable-webhook-fan-out). Write connectors as Blood HTTP functions and journaled steps. |
 | Coding agents and sandboxes | run Claude Code, run Codex, run OpenCode, run AMP, agent sandboxes | No local guide. Host the runtime outside these packages and call it through a durable step. |
-| Data and multi-tenant apps | per-tenant database, app examples | `durable.stream` stream paths, actor type/id keys, actor state, or a host database behind journaled steps. No per-actor SQLite. |
+| Data and multi-tenant apps | per-tenant database, app examples | `durable.sql` per-actor SQLite, `durable.stream` stream paths, actor type/id keys, or actor state. |
 
 ## Concept map
 
 | Rivet concept or topic | In bloody-durable | Where to start |
 | --- | --- | --- |
-| Actor as a stateful, addressable unit | `durable.actors` for Golem-shaped durable actors; `xstate.ActorSystem` for in-process statechart actors | [Durable actors guide](durable-actors.md), [XState guide](xstate.md) |
+| Actor as a stateful, addressable unit | `durable.actors` for durable actors; `xstate.ActorSystem` for in-process statechart actors | [Durable actors guide](durable-actors.md), [XState guide](xstate.md) |
 | Actions and keys | `ActorSystem.call`, `action`, `send`; `(actor_type, actor_id)` names one actor | [Durable actors guide](durable-actors.md#call-verbs) |
 | Workflows with durable steps | `durable.workflow` on `durable.execution` | [Durable workflows guide](durable-workflows.md) |
 | Durable steps and replay | `WfCtx.step` / `RunCtx.step` journaled effects; `run_effect`; `ActorCtx.durable_step` for actors | [Durable workflows guide](durable-workflows.md#replay-and-pinning), [Durable execution guide](durable-execution.md#journal-and-recovery) |
@@ -142,8 +143,10 @@ Rivet's realtime guides push updates to clients. `durable.stream` provides:
 - A typed `Client` over `http.Call`.
 - JSON mode, producers, forks, TTL, and the `__ds` subscription control plane.
 
-The package has no WebSocket layer. Use SSE or the HTTP protocol directly. See
-the [Durable streams guide](durable-streams.md).
+`durable.stream.ws_serve(port)` adds a WebSocket bridge on `/ws/{stream-path}`:
+frames append to the stream and stream bytes return as binary frames. It has
+no `connect()` broadcast or presence service. See the
+[Durable streams guide](durable-streams.md#websocket-bridge).
 
 ## Cron, approvals, and webhooks
 
@@ -169,11 +172,13 @@ the [Durable streams guide](durable-streams.md).
 - A hosted control plane, dashboard, registry file, or cloud runtime.
 - A JavaScript or TypeScript execution environment. XState expressions are
   JSON AST values. Blood handlers are plain functions.
-- SQLite-backed per-actor storage or a built-in SQL layer. Use file-backed
-  engines or a host database behind journaled effects.
-- A hosted actor HTTP gateway, actor WebSocket connections, request handlers,
-  or an agent runtime. Bind your own HTTP server to the actor runtime and
-  workflow functions.
+- Drizzle ORM, profiling, and hosted database services. `durable.sql` gives
+  each actor a SQLite database with journaled `step_exec` / `step_query`
+  helpers on top of Blood's `sql`, `sql.sqlite`, and `bsqlite` packages.
+- A hosted actor HTTP gateway, `connect()` WebSocket broadcast, or presence
+  service. `durable.host` provides an in-process `HostExchange` and
+  `durable.stream.ws_serve` provides a stream WebSocket bridge; bind your own
+  HTTP server for custom routes and hosted policy.
 - Built-in TLS, JWT issuance, CORS, authentication, or stream-level
   authorization. `durable.stream` ships subscription bearer tokens, JWKS, and
   webhook signatures; the host owns stream auth and TLS.

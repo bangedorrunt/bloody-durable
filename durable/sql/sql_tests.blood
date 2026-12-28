@@ -1,0 +1,128 @@
+namespace durable.sql.tests
+
+const ROOT: str = "/data/sql"
+const ACTOR_TYPE: str = "Note"
+const ACTOR_ID: str = "n1"
+
+@derive(sql.Row)
+struct NoteRow {
+    pub body: str,
+}
+
+test "sqlite actor paths stay inside the actor root" {
+    let path: str = durable.sql.actor_db_path(ROOT.clone(), ACTOR_TYPE.clone(), ACTOR_ID.clone())
+    assert path == "/data/sql/actors/Note/n1.sqlite"
+    let evil: str = durable.sql.actor_db_path(ROOT.clone(), "../Note", "a/b")
+    assert !std.text.contains(evil.clone(), "..")
+    assert std.text.starts_with(evil.clone(), "/data/sql/actors/h_")
+    let dot: str = durable.sql.actor_db_path("/", "T", "..")
+    assert std.text.starts_with(dot.clone(), "/actors/T/h_")
+}
+
+test "sqlite actor exec, query, typed rows and integrity check" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        durable.sql.exec_script(ROOT.clone(), ACTOR_TYPE.clone(), ACTOR_ID.clone(),
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)")?
+        let inserted: i64 = durable.sql.exec(
+            ROOT.clone(), ACTOR_TYPE.clone(), ACTOR_ID.clone(),
+            "INSERT INTO notes(body) VALUES(?)", [durable.sql.SqlValue.text("hello")])?
+        assert inserted == 1i64
+        let all: Vec<Vec<durable.sql.SqlValue>> = durable.sql.query(
+            ROOT.clone(), ACTOR_TYPE.clone(), ACTOR_ID.clone(),
+            "SELECT id, body FROM notes", [])?
+        assert all.len() == 1u64 && all[0].len() == 2u64
+        match all[0][0] {
+            .Int(n) => assert n == 1i64,
+            _ => assert false,
+        }
+        assert durable.sql.scalar_i64(ROOT.clone(), ACTOR_TYPE.clone(), ACTOR_ID.clone(),
+            "SELECT COUNT(*) FROM notes", [])? == 1i64
+        assert durable.sql.scalar_text(ROOT.clone(), ACTOR_TYPE.clone(), ACTOR_ID.clone(),
+            "SELECT body FROM notes WHERE id = ?", [durable.sql.SqlValue.int(1i64)])? == "hello"
+        let typed: Vec<NoteRow> = durable.sql.query_as<NoteRow>(
+            ROOT.clone(), ACTOR_TYPE.clone(), ACTOR_ID.clone(),
+            "SELECT body FROM notes", [])?
+        assert typed.len() == 1u64 && typed[0].body.clone() == "hello"
+        let status: str = durable.sql.check(ROOT.clone(), ACTOR_TYPE.clone(), ACTOR_ID.clone())?
+        assert status == "ok"
+    }
+}
+
+test "sqlite actor databases are isolated per actor" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        durable.sql.exec_script(ROOT.clone(), "Note", "a",
+            "CREATE TABLE t(v TEXT)")?
+        durable.sql.exec_script(ROOT.clone(), "Note", "b",
+            "CREATE TABLE t(v TEXT)")?
+        let _ = durable.sql.exec(ROOT.clone(), "Note", "a",
+            "INSERT INTO t(v) VALUES(?)", [durable.sql.SqlValue.text("alpha")])?
+        let _ = durable.sql.exec(ROOT.clone(), "Note", "b",
+            "INSERT INTO t(v) VALUES(?)", [durable.sql.SqlValue.text("beta")])?
+        assert durable.sql.scalar_text(ROOT.clone(), "Note", "a",
+            "SELECT v FROM t", [])? == "alpha"
+        assert durable.sql.scalar_text(ROOT.clone(), "Note", "b",
+            "SELECT v FROM t", [])? == "beta"
+    }
+}
+
+test "sqlite actor migrations run once" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let migrations: Vec<sql.Migration> = [
+            sql.Migration { version: 1i64, name: "create_notes", up: "CREATE TABLE notes(body TEXT)" },
+            sql.Migration { version: 2i64, name: "add_tag", up: "ALTER TABLE notes ADD COLUMN tag TEXT" },
+        ]
+        let first: u64 = durable.sql.migrate(ROOT.clone(), ACTOR_TYPE.clone(), ACTOR_ID.clone(), migrations.clone())?
+        assert first == 2u64
+        let second: u64 = durable.sql.migrate(ROOT.clone(), ACTOR_TYPE.clone(), ACTOR_ID.clone(), migrations.clone())?
+        assert second == 0u64
+        let _ = durable.sql.exec(ROOT.clone(), ACTOR_TYPE.clone(), ACTOR_ID.clone(),
+            "INSERT INTO notes(body, tag) VALUES(?, ?)",
+            [durable.sql.SqlValue.text("m"), durable.sql.SqlValue.text("t")])?
+        assert durable.sql.scalar_text(ROOT.clone(), ACTOR_TYPE.clone(), ACTOR_ID.clone(),
+            "SELECT tag FROM notes", [])? == "t"
+    }
+}
+
+fn sql_actor_handler(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    let _ = durable.sql.step_exec(mut ctx, ROOT.clone(), "insert",
+        "INSERT INTO journal(body) VALUES(?)", [durable.sql.SqlValue.text(ctx.input.clone())])?
+    let rows: Vec<Vec<durable.sql.SqlValue>> = durable.sql.step_query(mut ctx, ROOT.clone(), "count",
+        "SELECT COUNT(*) FROM journal", [])?
+    let count: i64 = if rows.len() > 0u64 && rows[0].len() > 0u64 {
+        match rows[0][0] {
+            .Int(n) => n,
+            _ => 0i64,
+        }
+    } else {
+        0i64
+    }
+    .Ok("${count}")
+}
+
+test "journaled sql steps run once and replay recorded results" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let sys: durable.actors.ActorSystem = durable.actors.ActorSystem.new_memory()
+        let _ = durable.actors.ActorSystem.register(mut sys, durable.actors.ActorDef.new("Journal", ""))?
+        durable.sql.exec_script(ROOT.clone(), "Journal", "j1",
+            "CREATE TABLE journal(body TEXT)")?
+        let opts: durable.actors.CallOptions = durable.actors.CallOptions.default()
+        let first: durable.actors.ActorCallResult = durable.actors.ActorSystem.call(
+            mut sys, "Journal", "j1", "write", "one", 1u64, opts.clone(),
+            { mut ctx: durable.actors.ActorCtx => durable.sql.tests.sql_actor_handler(mut ctx) })?
+        assert first.ok && first.output.clone() == "1"
+        let second: durable.actors.ActorCallResult = durable.actors.ActorSystem.call(
+            mut sys, "Journal", "j1", "write", "two", 2u64, opts.clone(),
+            { mut ctx: durable.actors.ActorCtx => durable.sql.tests.sql_actor_handler(mut ctx) })?
+        assert second.ok && second.output.clone() == "2"
+        assert durable.sql.scalar_i64(ROOT.clone(), "Journal", "j1",
+            "SELECT COUNT(*) FROM journal", [])? == 2i64
+        let hist: durable.actors.ActorHistory = durable.actors.ActorSystem.history(sys, "Journal", "j1")?
+        let step_count: u64 = 0u64
+        for i in 0..hist.oplog.len() {
+            if hist.oplog[i].kind == "step" {
+                step_count += 1u64
+            }
+        }
+        assert step_count == 4u64
+    }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "examples_golem"
+    version: "0.1.0"
+    entry: "examples_golem.main"
+    deps: [
+        Dep { name: "durable.deploy", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

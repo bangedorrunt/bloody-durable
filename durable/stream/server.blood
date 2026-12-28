@@ -144,7 +144,7 @@ fn collect_tails(mut st: ServerState, now_ms: u64) -> Map<str, str> needs { std.
 fn has_due_lease(se: SubscriptionEngine, now_ms: u64) -> bool {
     for entry in se.subs.entries() {
         let sub: Subscription = entry.1.clone()
-        if sub.deleted || !sub.wake_in_flight {
+        if !(sub.phase is .WakePending) && !(sub.phase is .Claimed) {
             continue
         }
         if sub.sub_type == "webhook" && sub.next_attempt_at_ms is .Some(_) {
@@ -226,7 +226,7 @@ fn deliver_webhook(mut st: ServerState, sub_id: str, now_ms: u64) needs { std.sy
         .Some(s) => s,
         .None => return,
     }
-    if sub.deleted || sub.sub_type != "webhook" {
+    if sub.phase is .Deleted || sub.sub_type != "webhook" {
         return
     }
     let wake_id: str = match sub.wake_id {
@@ -252,10 +252,12 @@ fn deliver_webhook(mut st: ServerState, sub_id: str, now_ms: u64) needs { std.sy
         .Some(resp) => {
             let done: bool = response_done(resp.body)
             if resp.status >= 200u16 && resp.status < 300u16 {
-                let mut_sub: Subscription = sub.clone()
-                mut_sub.status = "active"
-                mut_sub.retry_attempt = 0u64
-                mut_sub.next_attempt_at_ms = .None
+                let delivered: Subscription = Subscription {
+                    retry_attempt: 0u64,
+                    next_attempt_at_ms: .None,
+                    ..sub.clone()
+                }
+                let mut_sub: Subscription = Subscription.with_phase(delivered, .WakePending)
                 let _ = try { SubscriptionEngine.save_with(mut st.subs, mut_sub)?; true } catch {
                     StreamError { .. } => false,
                 }
@@ -283,11 +285,9 @@ fn deliver_webhook(mut st: ServerState, sub_id: str, now_ms: u64) needs { std.sy
 }
 
 fn schedule_retry(mut st: ServerState, sub: Subscription, now_ms: u64) needs { std.sys.Fs } {
-    let mut_sub: Subscription = sub
-    mut_sub.status = "failed"
-    mut_sub.retry_attempt = std.u64.saturating_add(mut_sub.retry_attempt, 1u64)
+    let attempt: u64 = std.u64.saturating_add(sub.retry_attempt, 1u64)
     let mut_backoff: u64 = 1000u64
-    let shift: u64 = if mut_sub.retry_attempt > 6u64 { 6u64 } else { mut_sub.retry_attempt - 1u64 }
+    let shift: u64 = if attempt > 6u64 { 6u64 } else { attempt - 1u64 }
     for _ in 0..shift {
         mut_backoff = std.u64.saturating_mul(mut_backoff, 2u64)
     }
@@ -295,13 +295,8 @@ fn schedule_retry(mut st: ServerState, sub: Subscription, now_ms: u64) needs { s
         mut_backoff = 60000u64
     }
     let jitter: u64 = (now_ms % 200u64) * mut_backoff / 1000u64
-    mut_sub.next_attempt_at_ms = .Some(std.u64.saturating_add(std.u64.saturating_add(now_ms, mut_backoff), jitter))
-    mut_sub.holder = .None
-    mut_sub.wake_token = .None
-    mut_sub.wake_in_flight = false
-    mut_sub.lease_deadline_ms = .None
-    mut_sub.wake_id = .None
-    mut_sub.wake_snapshot = []
+    let next_at: u64 = std.u64.saturating_add(std.u64.saturating_add(now_ms, mut_backoff), jitter)
+    let mut_sub: Subscription = Subscription.wake_retry_scheduled(sub, next_at, attempt)
     let _ = try { SubscriptionEngine.save_with(mut st.subs, mut_sub)?; true } catch {
         StreamError { .. } => false,
     }
@@ -316,7 +311,7 @@ fn dispatch_wake(mut st: ServerState, sub_id: str, now_ms: u64) needs { std.sys.
         .Some(s) => s,
         .None => return,
     }
-    if sub.deleted || !sub.wake_in_flight {
+    if sub.phase is .Deleted || !(sub.phase is .WakePending) {
         return
     }
     if sub.sub_type == "webhook" {
@@ -336,7 +331,7 @@ fn process_due_webhooks(mut st: ServerState, now_ms: u64) needs { std.sys.Fs, ht
     let ids: Vec<str> = []
     for entry in st.subs.subs.entries() {
         let sub: Subscription = entry.1.clone()
-        if sub.deleted || sub.sub_type != "webhook" {
+        if sub.phase is .Deleted || sub.sub_type != "webhook" || !(sub.phase is .RetryScheduled) {
             continue
         }
         match sub.next_attempt_at_ms {
@@ -360,16 +355,12 @@ fn process_due_webhooks(mut st: ServerState, now_ms: u64) needs { std.sys.Fs, ht
             .Some(s) => s,
             .None => continue,
         }
-        if sub.deleted || sub.sub_type != "webhook" {
+        if sub.phase is .Deleted || sub.sub_type != "webhook" || !(sub.phase is .RetryScheduled) {
             continue
         }
-        let mut_sub: Subscription = sub
-        if !mut_sub.wake_in_flight {
-            mut_sub = start_wake(mut st.subs, move mut_sub, now_ms)
-            let snapshot: Vec<StreamLink> = subscription_snapshot(mut_sub.clone(), tails.clone())
-            mut_sub.wake_snapshot = snapshot
-        }
-        mut_sub.next_attempt_at_ms = .None
+        let mut_sub: Subscription = start_wake(mut st.subs, move sub, now_ms)
+        let snapshot: Vec<StreamLink> = subscription_snapshot(mut_sub.clone(), tails.clone())
+        mut_sub.wake_snapshot = snapshot
         let _ = try { SubscriptionEngine.save_with(mut st.subs, mut_sub)?; true } catch {
             StreamError { .. } => false,
         }
@@ -943,7 +934,6 @@ pub fn exchange_pull_with(move state: std.sync.Shared<std.sync.Mutex<ServerState
                 let updated: SseLive = SseLive {
                     offset: step.next_offset.clone(),
                     cursor: step.cursor.clone(),
-                    done: false,
                     closed: step.closed,
                     ..lv.clone()
                 }

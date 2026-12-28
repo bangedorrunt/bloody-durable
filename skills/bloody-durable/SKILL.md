@@ -1,13 +1,15 @@
 ---
 name: bloody-durable
-description: Guides work in the bloody-durable Blood repository and its durable stream, execution, workflow, actor, host, and XState packages. Use when a task involves durable streams, durable jobs, workflow replay, sagas, cron, SSE, webhooks, actors, host HTTP routes, agent turns, statecharts, or choosing between the Blood packages.
+description: Guides work in the bloody-durable Blood repository and its durable stream, execution, workflow, actor, host, SQL, deploy, and XState packages. Use when a task involves durable streams, durable jobs, workflow replay, sagas, cron, SSE, WebSockets, webhooks, actors, SQLite, host HTTP routes, LLM helpers, golem.yaml deploy, statecharts, or choosing between the Blood packages.
 ---
 
 # bloody-durable
 
 ## Overview
 
-`bloody-durable` is a pure-Blood workspace with seven packages:
+`bloody-durable` is a pure-Blood library workspace with nine packages.
+`durable.actors` is the main model; `durable.workflow` is a separate layer on
+`durable.execution`.
 
 - `durable.stream` — append-only streams, HTTP/SSE server layers, typed
   client, subscriptions, and webhooks.
@@ -15,11 +17,15 @@ description: Guides work in the bloody-durable Blood repository and its durable 
   signals, cron, journal, recovery, and journaled effects.
 - `durable.workflow` — workflow definitions, registry, `WfCtx`, replay,
   version/input pinning, saga rollback, history, and joins.
-- `durable.actors` — Golem-shaped durable actors with Rivet call verbs,
-  FIFO queues, replay, step save points, snapshots, promises, schedules,
-  retries, forks, and phantom ids.
+- `durable.actors` — main model: durable actors with call verbs, FIFO
+  queues, replay, step save points, snapshots, promises, schedules, retries,
+  forks, and phantom ids.
 - `durable.host` — HTTP host for actor routes, webhooks, bearer auth,
-  journaled agent turns, and shared Durable Streams routes.
+  journaled agent turns, LLM helpers, and shared Durable Streams routes.
+- `durable.sql` — per-actor SQLite databases and journaled SQL steps on
+  Blood's `sql`, `sql.sqlite`, and `bsqlite`.
+- `durable.deploy` — `golem.yaml` config, deploy plan/manifest, CLI, and a
+  config-driven actor/agent/stream/WebSocket server.
 - `xstate` — Blood-native XState v6 core: JSON machines, pure transitions,
   deterministic actors, timers, rejections, and Mermaid.
 - `parity` — versioned upstream sync contract for Golem, Rivet Actors,
@@ -60,7 +66,9 @@ adding dependencies or capabilities.
 | Durable job with leases, retries, parks, signals, cron, recovery | `durable.execution` | [`docs/guides/durable-execution.md`](../../docs/guides/durable-execution.md) |
 | Named multi-step workflow with replay, sleeps, signals, saga, history | `durable.workflow` | [`docs/guides/durable-workflows.md`](../../docs/guides/durable-workflows.md) |
 | Addressable actor with call verbs, state, snapshots, promises, retries | `durable.actors` | [`docs/guides/durable-actors.md`](../../docs/guides/durable-actors.md) |
-| Actor HTTP API, webhooks, bearer auth, journaled agent turns | `durable.host` | [`docs/guides/host-services.md`](../../docs/guides/host-services.md) |
+| Actor HTTP API, webhooks, bearer auth, journaled agent turns, LLM helpers | `durable.host` | [`docs/guides/host-services.md`](../../docs/guides/host-services.md) |
+| Per-actor SQLite or journaled SQL steps | `durable.sql` | [`durable/sql/README.md`](../../durable/sql/README.md) |
+| `golem.yaml`, deploy plan/manifest, or a config-driven server | `durable.deploy` | [`durable/deploy/README.md`](../../durable/deploy/README.md) |
 | State machine, guards, parallel/history states, deterministic actors | `xstate` | [`docs/guides/xstate.md`](../../docs/guides/xstate.md) |
 
 If the task is a workflow that also exposes live progress, combine
@@ -73,7 +81,8 @@ effects, keep the model in `xstate` and put effects in
 - Package skill: [`durable-stream`](../durable-stream/SKILL.md),
   [`durable-execution`](../durable-execution/SKILL.md),
   [`durable-workflow`](../durable-workflow/SKILL.md),
-  [`durable-host`](../durable-host/SKILL.md), or
+  [`durable-host`](../durable-host/SKILL.md),
+  [`durable-deploy`](../durable-deploy/SKILL.md), or
   [`xstate`](../xstate/SKILL.md).
 - Recipes: [`docs/guides/recipes.md`](../../docs/guides/recipes.md).
 - Rivet translation: [`docs/guides/rivet-mapping.md`](../../docs/guides/rivet-mapping.md).

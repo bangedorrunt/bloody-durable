@@ -229,6 +229,7 @@ pub struct ActiveCall {
     pub waiting_until_ms: Option<u64>,
     pub waiting_promise: Option<str>,
     pub wait_kind: str,
+    @std.Json(default: true) pub wait: WaitKind,
     pub started_at_ms: u64,
 }
 
@@ -261,6 +262,7 @@ pub struct ActorRecord {
     pub revision: str,
     pub state: str,
     pub calls: u64,
+    @std.Json(default: true) pub phase: ActorPhase,
     pub status: str,
     pub blocked: bool,
     pub last_error: str,
@@ -289,6 +291,7 @@ pub fn ActorRecord.new(def: ActorDef, actor_id: str, now_ms: u64) -> ActorRecord
         revision: def.version.clone(),
         state: def.initial_state.clone(),
         calls: 0u64,
+        phase: .Idle,
         status: "idle",
         blocked: false,
         last_error: "",
@@ -348,6 +351,7 @@ pub struct ScheduledCall {
     pub input: str,
     pub at_ms: u64,
     pub interval_ms: Option<u64>,
+    @std.Json(default: true) pub phase: SchedulePhase,
     pub fired: bool,
     pub cancelled: bool,
     pub created_at_ms: u64,

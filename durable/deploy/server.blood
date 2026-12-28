@@ -1,0 +1,158 @@
+namespace durable.deploy
+
+fn deploy_parse_u64_or(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s.clone())? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+fn app_actor_handler(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+    if ctx.method == "get" || ctx.method == "state" {
+        return .Ok(ctx.state.clone())
+    }
+    if ctx.method == "set" {
+        ctx.set_state(ctx.input.clone())
+        return .Ok(ctx.state.clone())
+    }
+    if ctx.method == "echo" {
+        return .Ok(ctx.input.clone())
+    }
+    if ctx.method == "add" {
+        let cur: u64 = deploy_parse_u64_or(ctx.state.clone(), 0u64)
+        let by: u64 = deploy_parse_u64_or(ctx.input.clone(), 0u64)
+        ctx.set_state("${cur + by}")
+        return .Ok(ctx.state.clone())
+    }
+    ctx.set_state(ctx.input.clone())
+    .Ok(ctx.state.clone())
+}
+
+pub layer DeployAppHandler: durable.host.HostHandler {
+    fn handle(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+        app_actor_handler(mut ctx)
+    }
+}
+
+fn deploy_host_ipv4(host: str) -> std.sys.Ipv4Addr {
+    match (try { Option.Some<std.sys.Ipv4Addr>(std.sys.Ipv4Addr.parse(host.clone())?) } catch {
+        std.Malformed { .. } => Option.None<std.sys.Ipv4Addr>,
+    }) {
+        .Some(ip) => ip,
+        .None => std.sys.Ipv4Addr.LOCALHOST,
+    }
+}
+
+/// Runs the config-driven actor host: registers configured actors, configures
+/// configured agents, serves `HostExchange` on the configured port and starts
+/// the WebSocket stream bridge when `ws_port` is not zero.
+pub fn serve_app(config: AppConfig) -> Result<(), str> needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Threads,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+} {
+    let plan: DeployPlan = match build_plan(config.clone()) {
+        .Ok(p) => p,
+        .Err(e) => return Result<(), str>.Err(e),
+    }
+    let seed: [u8; 32] = [7u8; 32]
+    let base: str = "http://${plan.host}:${plan.port}"
+    let ip: std.sys.Ipv4Addr = deploy_host_ipv4(plan.host.clone())
+    let storage: str = config.storage.clone()
+    let stream_root: str = if storage.len() == 0u64 { "" } else { "${storage}/streams" }
+    let agents: Vec<durable.host.AgentDef> = []
+    for i in 0..config.agents.len() {
+        agents.push(agent_def_from_config(config.agents[i].clone()))
+    }
+    let actor_defs: Vec<durable.actors.ActorDef> = []
+    for i in 0..config.actors.len() {
+        actor_defs.push(actor_def_from_config(config.actors[i].clone()))
+    }
+    std.sys.Stdio.eprintln("durable.deploy app ${config.name} listening on http://${plan.host}:${plan.port}")
+    if plan.ws_port > 0u16 {
+        std.sys.Stdio.eprintln("durable.deploy websocket bridge on ws://${plan.host}:${plan.ws_port}/ws/{stream}")
+    }
+    let ws_port: u16 = plan.ws_port
+    let port: u16 = plan.port
+    let bound: Result<std.os.Fd, std.sys.IoError> = try {
+        Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Net.listen(std.sys.SocketAddr.v4(ip, port), std.sys.ListenOptions { backlog: 128i32 })?)
+    } catch {
+        err => Result<std.os.Fd, std.sys.IoError>.Err(err),
+    }
+    let listener: std.os.Fd = match bound {
+        .Ok(fd) => fd,
+        .Err(err) => return Result<(), str>.Err("http listen failed: ${err.kind}"),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        durable.stream.DurableStreamsShared.New(stream_root.clone(), seed, base.clone()),
+        durable.stream.DurableStreamsWorker,
+        http.Client.Live,
+        http.Ticker.None,
+        http.SseHub.None,
+        http.PipeLane.None,
+        DeployAppHandler,
+        durable.host.ActorHost.New(storage.clone(), base.clone(), agents.clone(), config.auth_token.clone()),
+    } {
+        for i in 0..actor_defs.len() {
+            match durable.host.ActorHost.register(actor_defs[i].clone()) {
+                .Ok(_) => {},
+                .Err(err) => return Result<(), str>.Err("cannot register actor: ${err.message}"),
+            }
+        }
+        let pool_res: Result<http.WorkerPool, str> = try {
+            Result<http.WorkerPool, str>.Ok(http.WorkerPool.new(http.WorkerConfig {
+                offload: http.OffloadOptions { max_in_flight: 32u64 },
+                workers: 4u64,
+                max_response_bytes: 0u64,
+            })?)
+        } catch {
+            _ => Result<http.WorkerPool, str>.Err("cannot create worker pool"),
+        }
+        let pool: http.WorkerPool = match pool_res {
+            .Ok(p) => p,
+            .Err(e) => return Result<(), str>.Err(e),
+        }
+        defer pool.release()
+        scope {
+            let t_pool = fork { pool.run() }
+            let t_ws = fork {
+                if ws_port > 0u16 {
+                    let _ = durable.stream.ws_serve(ws_port)
+                }
+            }
+            defer {
+                pool.close()
+                let _ = std.tasks.Task.join_ok<()>(move t_pool)
+                let _ = std.tasks.Task.join_ok<()>(move t_ws)
+            }
+            provide {
+                durable.host.HostExchange,
+                http.WorkerLane.FromPool(pool),
+            } {
+                let served: Result<(), str> = try {
+                    http.serve_exchange_on(listener, http.ServeOptions {
+                        tick_ms: Option.Some<u64>(5u64),
+                        drain_ms: 5000u64,
+                    })?
+                    Result<(), str>.Ok(())
+                } catch {
+                    std.sys.IoError { .. } => Result<(), str>.Err("http server failed"),
+                    _ => Result<(), str>.Err("http server failed"),
+                }
+                match served {
+                    .Ok(_) => Result<(), str>.Ok(()),
+                    .Err(e) => Result<(), str>.Err(e),
+                }
+            }
+        }
+    }
+}

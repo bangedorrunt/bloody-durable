@@ -1,6 +1,6 @@
 ---
 name: durable-host
-description: Serves actors over HTTP, completes actor webhooks, records journaled agent turns, and shares a Durable Streams exchange with the bloody-durable durable.host package. Use when a task involves HostHandler, ActorHost, HostExchange, /actors routes, webhook completion, AgentDef, agent run journals, bearer tokens, or combining host and stream routes.
+description: Serves actors over HTTP, completes actor webhooks, records journaled agent turns, runs LLM helpers, and shares a Durable Streams exchange with the bloody-durable durable.host package. Use when a task involves HostHandler, ActorHost, HostExchange, /actors routes, webhook completion, AgentDef, agent run journals, llm_chat, llm_structured, llm_tool_loop, llm_journaled_tool_loop, bearer tokens, or combining host and stream routes.
 ---
 
 # durable-host
@@ -21,14 +21,15 @@ the runnable server at [`examples/host/main.blood`](../../examples/host/main.blo
 - A task needs HTTP routes for actor calls, actor views, history, or promises.
 - A webhook should complete a promise and resume a waiting actor.
 - An OpenAI-compatible chat model should run as a journaled agent turn with
-  replay and divergence checks.
+  replay and divergence checks, or through `llm_chat`, `llm_structured<T>`,
+  `llm_tool_loop`, or `llm_journaled_tool_loop`.
 - One exchange must serve actor routes, agent routes, webhooks, and Durable
   Streams (including `/actors/{type}/{id}/streams/...` paths).
 
 **Do NOT use when:**
 
-- You need JWT issuance, per-actor policies, OpenAPI, a tool loop, a sandbox,
-  or a deployment control plane; those are outside this package.
+- You need JWT issuance, per-actor policies, OpenAPI, a sandbox, MCP, or a
+  hosted deployment control plane; those are outside this package.
 - You need only an actor library without HTTP; use `durable.actors` directly.
 - You need only Durable Streams without actor routes; use `durable.stream`.
 
@@ -108,7 +109,23 @@ to `model_url` through `http.Client`, reads
 `"<agent>/<run_id>"` at step `"turn:<n>"`. The same turn and input replays
 without an HTTP call.
 
-### 5. Verify
+### 5. LLM helpers
+
+- `llm_chat(agent, messages, tools, retry)` posts to the chat completions
+  endpoint and parses content and tool calls, retrying up to
+  `LlmRetry.max_attempts`.
+- `llm_structured<T>(agent, input, schema_name, schema_json, retry)` sends
+  `response_format: json_schema` with strict mode and decodes `T`; invalid
+  schema JSON returns `invalid_schema`.
+- `llm_tool_loop(agent, messages, tools, max_rounds, retry, dispatch)` runs
+  each tool call and adds a `tool` message until the model stops; tool errors
+  return `tool_error`, and too many rounds return `tool_limit`.
+- `llm_journaled_tool_loop(mut engine, agent, run_id, input, tools,
+  max_rounds, retry, now_ms, dispatch)` records model rounds and tool results
+  as Engine effects under `<agent>/<run_id>`; replay skips the model and
+  dispatch, and changed input returns `history_diverged`.
+
+### 6. Verify
 
 ```sh
 blood check

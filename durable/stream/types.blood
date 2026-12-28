@@ -266,8 +266,7 @@ pub struct SseLive {
     pub cursor: Option<str>
     pub deadline_ms: u64
     pub base64: bool
-    pub started: bool
-    pub done: bool
+    pub phase: SsePhase
     pub closed: bool
 }
 
@@ -321,6 +320,7 @@ pub struct Subscription {
     pub lease_deadline_ms: Option<u64>
     pub wake_in_flight: bool
     pub wake_snapshot: Vec<StreamLink>
+    @std.Json(default: true) pub phase: SubscriptionPhase,
     pub deleted: bool
     pub status: str
     pub next_attempt_at_ms: Option<u64>

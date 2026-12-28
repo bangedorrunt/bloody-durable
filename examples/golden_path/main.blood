@@ -1,0 +1,82 @@
+namespace examples_golden_path
+
+const ROOT: str = ".golden_path/actors"
+const ACTOR_TYPE: str = "Approval"
+const ACTOR_ID: str = "order-1001"
+
+@derive(std.Json)
+struct OrderState {
+    status: str,
+    summary: str,
+    decision: str,
+}
+
+fn draft_summary(input: str) -> Result<str, durable.actors.ActorError> {
+    let clean: str = std.text.trim(input)
+    .Ok("order for ${clean}")
+}
+
+fn approval_handler(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+    if ctx.method != "start" {
+        return .Ok(ctx.state.clone())
+    }
+    let summary: str = ctx.durable_step("draft", "DraftSummary", ctx.input.clone(), draft_summary)?
+    ctx.sleep(2000u64)?
+    let hook: durable.actors.WebhookHandle = ctx.new_promise("approval")?
+    let decision: str = ctx.await_promise(hook.id)?
+    let state: OrderState = OrderState {
+        status: "approved",
+        summary,
+        decision,
+    }
+    ctx.set_state(std.json.encode(state))
+    .Ok(ctx.state.clone())
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, durable.actors.ActorError, std.json.Bad } {
+    std.sys.Fs.remove_tree(ROOT)?
+    let def: durable.actors.ActorDef = durable.actors.ActorDef.new(
+        ACTOR_TYPE,
+        std.json.encode(OrderState { status: "new", summary: "", decision: "" }))
+    let sys: durable.actors.ActorSystem = durable.actors.ActorSystem.new_file(ROOT)
+    durable.actors.ActorSystem.register(mut sys, def)?
+
+    let started: durable.actors.ActorCallResult = durable.actors.ActorSystem.call(
+        mut sys, ACTOR_TYPE, ACTOR_ID, "start", "2 widgets", 1000u64,
+        durable.actors.CallOptions.default(), approval_handler)?
+    assert started.status == "waiting"
+    std.sys.Stdio.eprintln("1. start at t=1000: status=${started.status}")
+    std.sys.Stdio.eprintln("   recorded step `draft`; timer set for t=2000")
+
+    let reopened: durable.actors.ActorSystem = durable.actors.ActorSystem.new_file(ROOT)
+    durable.actors.ActorSystem.load(mut reopened)?
+    let recovered: Vec<durable.actors.ActorCallResult> = durable.actors.ActorSystem.recover(
+        mut reopened, 2000u64, approval_handler)?
+    assert recovered.len() == 1u64 && recovered[0].status == "waiting"
+    let prompts: Vec<durable.actors.PromiseRecord> = durable.actors.ActorSystem.promises_for(
+        reopened, ACTOR_TYPE, ACTOR_ID)
+    assert prompts.len() == 1u64 && !prompts[0].completed
+    let promise_id: str = prompts[0].id.clone()
+    std.sys.Stdio.eprintln("2. restart at t=2000: status=${recovered[0].status}, timer resumed")
+    std.sys.Stdio.eprintln("   waiting for approval on promise ${promise_id}")
+
+    let resumed: durable.actors.ActorSystem = durable.actors.ActorSystem.new_file(ROOT)
+    durable.actors.ActorSystem.load(mut resumed)?
+    assert durable.actors.ActorSystem.complete_promise(
+        mut resumed, promise_id, "approved by Sam", 2500u64)?
+    let results: Vec<durable.actors.ActorCallResult> = durable.actors.ActorSystem.resume(
+        mut resumed, ACTOR_TYPE, ACTOR_ID, 2600u64, approval_handler)?
+    assert results.len() == 1u64 && results[0].ok && results[0].status == "completed"
+    let raw: str = durable.actors.ActorSystem.state_of(resumed, ACTOR_TYPE, ACTOR_ID)?
+    let final_state: OrderState = std.json.decode<OrderState>(raw)?
+    assert final_state.status == "approved"
+    assert final_state.summary == "order for 2 widgets"
+    assert final_state.decision == "approved by Sam"
+    let hist: durable.actors.ActorHistory = durable.actors.ActorSystem.history(
+        resumed, ACTOR_TYPE, ACTOR_ID)?
+    assert hist.oplog.len() == 1u64 && hist.oplog[0].kind == "step"
+    assert hist.completed.len() == 1u64 && hist.calls == 1u64
+    std.sys.Stdio.eprintln("3. restart at t=2600 + approval: status=${final_state.status}")
+    std.sys.Stdio.eprintln("   summary=${final_state.summary}; decision=${final_state.decision}")
+    std.sys.Stdio.eprintln("   oplog entries=${hist.oplog.len()}; completed calls=${hist.calls}")
+}

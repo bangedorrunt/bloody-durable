@@ -1,0 +1,500 @@
+namespace durable.stream
+
+@derive(std.Eq, Copy)
+enum WsFragmentPhase {
+    Complete
+    Fragmented { opcode: u8 }
+}
+
+/// WebSocket bridge configuration: bytes sent on a WebSocket connection are
+/// appended to the stream at `/ws/{stream-path}`, and stream bytes are sent
+/// back as binary WebSocket frames.
+pub struct WsStreamConfig {
+    pub poll_interval_ms: u64 = 20u64
+    pub max_frame_bytes: u64 = 1_048_576u64
+    pub max_handshake_bytes: u64 = 8_192u64
+}
+
+pub fn WsStreamConfig.default() -> WsStreamConfig {
+    WsStreamConfig {
+        poll_interval_ms: 20u64,
+        max_frame_bytes: 1_048_576u64,
+        max_handshake_bytes: 8_192u64,
+    }
+}
+
+pub fn ws_stream_url(host_port: str, stream_path: str) -> str {
+    let p: str = if std.text.starts_with(stream_path.clone(), "/") {
+        stream_path[1..].clone()
+    } else {
+        stream_path.clone()
+    }
+    "ws://${host_port}/ws/${p}"
+}
+
+pub fn ws_request_stream_path(request_target: str) -> Option<str> {
+    let q: u64 = std.text.find(request_target.clone(), "?") ?? request_target.len
+    let path: str = request_target[0..q].clone()
+    if !std.text.starts_with(path.clone(), "/ws/") {
+        return Option.None<str>
+    }
+    let stream_path: str = path[4..].clone()
+    if stream_path.len() == 0u64 {
+        return Option.None<str>
+    }
+    Option.Some<str>(stream_path)
+}
+
+fn ws_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn ws_io_text(err: std.sys.IoError) -> str {
+    let out: str = "io error"
+    err.show(mut out)
+    out
+}
+
+fn ws_ascii_lower(s: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            buf.push_byte(b + 32u8)
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+fn ws_header_value(text: str, name: str) -> Option<str> {
+    let lines: Vec<str> = std.text.split(text.clone(), "\r\n")
+    let want: str = ws_ascii_lower(name.clone())
+    for i in 1..lines.len() {
+        let line: str = lines[i].clone()
+        let colon: u64 = std.text.find(line.clone(), ":") ?? 0u64
+        if colon > 0u64 {
+            let key: str = ws_ascii_lower(line[0..colon].clone())
+            if key == want {
+                let value: str = std.text.trim(line[colon + 1u64..].clone())
+                return Option.Some<str>(value)
+            }
+        }
+    }
+    Option.None<str>
+}
+
+fn ws_find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 {
+        return Option.None<u64>
+    }
+    for i in 0u64..(buf.len - 3u64) {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return Option.Some<u64>(i + 4u64)
+        }
+    }
+    Option.None<u64>
+}
+
+fn ws_send_all(fd: std.os.Fd, bytes: [u8]) -> Result<(), str> needs { std.sys.Net } {
+    try {
+        std.sys.Net.send(fd, bytes)?
+        Result<(), str>.Ok(())
+    } catch {
+        err => Result<(), str>.Err(ws_io_text(err)),
+    }
+}
+
+fn ws_send_frame(fd: std.os.Fd, opcode: u8, payload: [u8]) -> Result<(), str> needs { std.sys.Net } {
+    let encoded: std.bytes.Bytes = http.ws_encode_frame(true, opcode, payload, Option.None<[u8; 4]>)
+    ws_send_all(fd, encoded.view_of())
+}
+
+fn ws_poll_readable(mut poll: std.sys.Poller, fd: std.os.Fd, timeout_ns: u64) -> Result<bool, str> needs { std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    try {
+        let _ = std.sys.Poll.wait(mut poll, mut events, Option.Some<u64>(timeout_ns))?
+        Result<bool, str>.Ok(events.len() > 0u64)
+    } catch {
+        err => Result<bool, str>.Err(ws_io_text(err)),
+    }
+}
+
+fn ws_handshake(fd: std.os.Fd, mut poll: std.sys.Poller, mut rx: std.bytes.Bytes, cfg: WsStreamConfig) -> Result<Option<str>, str> needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        match ws_find_header_end(rx.view_of()) {
+            .Some(_) => break,
+            .None => {},
+        }
+        if rx.len() > cfg.max_handshake_bytes {
+            let _ = ws_send_all(fd, std.bytes.of_str("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").view_of())
+            return Result<Option<str>, str>.Ok(Option.None<str>)
+        }
+        match ws_poll_readable(mut poll, fd, 5_000_000_000u64) {
+            .Ok(false) => return Result<Option<str>, str>.Ok(Option.None<str>),
+            .Ok(true) => {},
+            .Err(e) => return Result<Option<str>, str>.Err(e.clone()),
+        }
+        let n: u64 = try {
+            std.sys.Net.recv_upto(fd, mut rx, 4096u64)?
+        } catch {
+            err => return Result<Option<str>, str>.Err(ws_io_text(err)),
+        }
+        if n == 0u64 {
+            return Result<Option<str>, str>.Ok(Option.None<str>)
+        }
+    }
+    let header_end: u64 = match ws_find_header_end(rx.view_of()) {
+        .Some(i) => i,
+        .None => return Result<Option<str>, str>.Ok(Option.None<str>),
+    }
+    let header_text: str = std.text.from_utf8_lossy(rx.view_range(0u64, header_end))
+    let lines: Vec<str> = std.text.split(header_text.clone(), "\r\n")
+    if lines.len() == 0u64 {
+        let _ = ws_send_all(fd, std.bytes.of_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").view_of())
+        return Result<Option<str>, str>.Ok(Option.None<str>)
+    }
+    let request_line: str = lines[0].clone()
+    let parts: Vec<str> = std.text.split(request_line, " ")
+    if parts.len() < 3u64 || parts[0] != "GET" {
+        let _ = ws_send_all(fd, std.bytes.of_str("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").view_of())
+        return Result<Option<str>, str>.Ok(Option.None<str>)
+    }
+    let stream_path: str = match ws_request_stream_path(parts[1].clone()) {
+        .Some(p) => p,
+        .None => {
+            let _ = ws_send_all(fd, std.bytes.of_str("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").view_of())
+            return Result<Option<str>, str>.Ok(Option.None<str>)
+        },
+    }
+    let key: str = match ws_header_value(header_text.clone(), "Sec-WebSocket-Key") {
+        .Some(v) => v,
+        .None => {
+            let _ = ws_send_all(fd, std.bytes.of_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").view_of())
+            return Result<Option<str>, str>.Ok(Option.None<str>)
+        },
+    }
+    let accept: str = http.websocket_accept_key(key)
+    if accept.len() == 0u64 {
+        let _ = ws_send_all(fd, std.bytes.of_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").view_of())
+        return Result<Option<str>, str>.Ok(Option.None<str>)
+    }
+    let response: str = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+    match ws_send_all(fd, std.bytes.of_str(response).view_of()) {
+        .Ok(_) => {},
+        .Err(e) => return Result<Option<str>, str>.Err(e),
+    }
+    rx.consume(header_end)
+    Result<Option<str>, str>.Ok(Option.Some<str>(stream_path))
+}
+
+fn ws_ensure_stream(stream_path: str) -> Result<(), str> needs { DurableStreamsShared, std.sys.Fs, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<ServerState>> = DurableStreamsShared.server_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let now_ms: u64 = ws_now_ms()
+    let out: Result<(), StreamError> = std.sync.Shared.with_mutex<ServerState, Result<(), StreamError>>(state, { mut st: ServerState =>
+        ServerState.ensure_loaded(mut st)
+        match Engine.create(mut st.engine, stream_path.clone(), CreateOptions {
+            content_type: Option.Some<str>("application/octet-stream"),
+            ..CreateOptions.empty()
+        }, now_ms) {
+            .Ok(_) => Result<(), StreamError>.Ok(()),
+            .Err(err) => Result<(), StreamError>.Err(err),
+        }
+    })
+    match out {
+        .Ok(_) => Result<(), str>.Ok(()),
+        .Err(err) => Result<(), str>.Err(err.message.clone()),
+    }
+}
+
+fn ws_append(stream_path: str, payload: Vec<u8>) -> Result<(), str> needs { DurableStreamsShared, std.sys.Fs, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<ServerState>> = DurableStreamsShared.server_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let now_ms: u64 = ws_now_ms()
+    let out: Result<AppendOutcome, StreamError> = std.sync.Shared.with_mutex<ServerState, Result<AppendOutcome, StreamError>>(state, { mut st: ServerState =>
+        ServerState.ensure_loaded(mut st)
+        Engine.append(mut st.engine, stream_path.clone(), payload, AppendOptions {
+            content_type: Option.Some<str>("application/octet-stream"),
+            ..AppendOptions.empty()
+        }, now_ms)
+    })
+    match out {
+        .Ok(o) => {
+            if o.status == 200u16 || o.status == 204u16 {
+                Result<(), str>.Ok(())
+            } else {
+                Result<(), str>.Err("stream is closed")
+            }
+        },
+        .Err(err) => Result<(), str>.Err(err.message.clone()),
+    }
+}
+
+fn ws_read_batch(stream_path: str, offset: str) -> Result<Option<ReadOutcome>, str> needs { DurableStreamsShared, std.sys.Fs, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<ServerState>> = DurableStreamsShared.server_state()
+    defer std.sync.Shared.release_mutex(move state)
+    let now_ms: u64 = ws_now_ms()
+    let out: Result<ReadOutcome, StreamError> = std.sync.Shared.with_mutex<ServerState, Result<ReadOutcome, StreamError>>(state, { mut st: ServerState =>
+        ServerState.ensure_loaded(mut st)
+        Engine.read(mut st.engine, stream_path.clone(), ReadOptions {
+            offset: Option.Some<str>(offset.clone()),
+            live: .CatchUp,
+            cursor: Option.None<str>,
+            if_none_match: Option.None<str>,
+            timeout_ms: 25000u64,
+        }, now_ms)
+    })
+    match out {
+        .Ok(r) => Result<Option<ReadOutcome>, str>.Ok(Option.Some<ReadOutcome>(r)),
+        .Err(err) => Result<Option<ReadOutcome>, str>.Err(err.message.clone()),
+    }
+}
+
+fn ws_poll_open() -> Result<std.sys.Poller, str> needs { std.sys.Poll } {
+    try {
+        Result<std.sys.Poller, str>.Ok(std.sys.Poll.open()?)
+    } catch {
+        err => Result<std.sys.Poller, str>.Err(ws_io_text(err)),
+    }
+}
+
+fn ws_run_session(move fd: std.os.Fd, cfg: WsStreamConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, DurableStreamsShared } {
+    defer std.sys.Net.close_quiet(move fd)
+    let poll: std.sys.Poller = match ws_poll_open() {
+        .Ok(p) => p,
+        .Err(_) => return,
+    }
+    defer {
+        let _ = try std.sys.Poll.close(mut poll)
+    }
+    let registered: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        Result<(), std.sys.IoError>.Ok(())
+    } catch {
+        err => Result<(), std.sys.IoError>.Err(err),
+    }
+    match registered {
+        .Ok(_) => {},
+        .Err(_) => return,
+    }
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let stream: str = match ws_handshake(fd, mut poll, mut rx, cfg.clone()) {
+        .Ok(opt) => match opt {
+            .Some(p) => p,
+            .None => return,
+        },
+        .Err(_) => return,
+    }
+    match ws_ensure_stream(stream.clone()) {
+        .Ok(_) => {},
+        .Err(_) => {
+            let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xf3u8])
+            return
+        },
+    }
+    let mut_offset: str = format_offset(0u64)
+    let mut_phase: WsFragmentPhase = .Complete
+    let mut_frag: Vec<u8> = []
+    let mut_closed: bool = false
+    while !mut_closed {
+        let readable: bool = match ws_poll_readable(mut poll, fd, cfg.poll_interval_ms * 1_000_000u64) {
+            .Ok(r) => r,
+            .Err(_) => break,
+        }
+        if readable {
+            let got_res: Result<u64, std.sys.IoError> = try {
+                Result<u64, std.sys.IoError>.Ok(std.sys.Net.recv_upto(fd, mut rx, 65_536u64)?)
+            } catch {
+                err => Result<u64, std.sys.IoError>.Err(err),
+            }
+            match got_res {
+                .Ok(0u64) => break,
+                .Ok(_) => {},
+                .Err(err) => {
+                    if err.kind is std.sys.IoKind.WouldBlock {
+                    } else {
+                        break
+                    }
+                },
+            }
+            let mut_frame_loop: bool = true
+            while mut_frame_loop && !mut_closed {
+                match http.ws_decode_frame(rx.view_of(), cfg.max_frame_bytes) {
+                    .Incomplete => mut_frame_loop = false,
+                    .Malformed => {
+                        let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xeau8])
+                        mut_closed = true
+                        mut_frame_loop = false
+                    },
+                    .TooLarge { .. } => {
+                        let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xf1u8])
+                        mut_closed = true
+                        mut_frame_loop = false
+                    },
+                    .Frame { frame, consumed } => {
+                        rx.consume(consumed)
+                        let payload: Vec<u8> = frame.payload.clone()
+                        if !frame.masked {
+                            let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xeau8])
+                            mut_closed = true
+                            mut_frame_loop = false
+                        } else if frame.opcode == http.WS_OPCODE_PING {
+                            let _ = ws_send_frame(fd, http.WS_OPCODE_PONG, payload.view_of())
+                        } else if frame.opcode == http.WS_OPCODE_PONG {
+                            let _ = payload
+                        } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                            let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, payload.view_of())
+                            mut_closed = true
+                            mut_frame_loop = false
+                        } else if frame.opcode == http.WS_OPCODE_TEXT || frame.opcode == http.WS_OPCODE_BINARY {
+                            if !(mut_phase is .Complete) {
+                                let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xeau8])
+                                mut_closed = true
+                                mut_frame_loop = false
+                            } else if !frame.fin {
+                                mut_phase = .Fragmented { opcode: frame.opcode }
+                                mut_frag = payload.clone()
+                            } else if frame.opcode == http.WS_OPCODE_TEXT && !std.bytes.is_valid_utf8(payload.view_of()) {
+                                let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xefu8])
+                                mut_closed = true
+                                mut_frame_loop = false
+                            } else {
+                                match ws_append(stream.clone(), payload) {
+                                    .Ok(_) => {},
+                                    .Err(_) => {
+                                        let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xf3u8])
+                                        mut_closed = true
+                                        mut_frame_loop = false
+                                    },
+                                }
+                            }
+                        } else if frame.opcode == http.WS_OPCODE_CONTINUATION {
+                            match mut_phase {
+                                .Complete => {
+                                    let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xeau8])
+                                    mut_closed = true
+                                    mut_frame_loop = false
+                                },
+                                .Fragmented { opcode } => {
+                                    mut_frag.push_bytes(payload.view_of())
+                                    if frame.fin {
+                                        let full: Vec<u8> = mut_frag.clone()
+                                        mut_phase = .Complete
+                                        mut_frag = []
+                                        if full.len() > cfg.max_frame_bytes {
+                                            let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xf1u8])
+                                            mut_closed = true
+                                            mut_frame_loop = false
+                                        } else if opcode == http.WS_OPCODE_TEXT && !std.bytes.is_valid_utf8(full.view_of()) {
+                                            let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xefu8])
+                                            mut_closed = true
+                                            mut_frame_loop = false
+                                        } else {
+                                            match ws_append(stream.clone(), full) {
+                                                .Ok(_) => {},
+                                                .Err(_) => {
+                                                    let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xf3u8])
+                                                    mut_closed = true
+                                                    mut_frame_loop = false
+                                                },
+                                            }
+                                        }
+                                    }
+                                },
+                            }
+                        } else {
+                            let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xeau8])
+                            mut_closed = true
+                            mut_frame_loop = false
+                        }
+                    },
+                }
+            }
+        }
+        if mut_closed {
+            break
+        }
+        match ws_read_batch(stream.clone(), mut_offset.clone()) {
+            .Ok(opt) => match opt {
+                .Some(out) => {
+                    let body: Vec<u8> = out.body.clone()
+                    if body.len() > 0u64 {
+                        match ws_send_frame(fd, http.WS_OPCODE_BINARY, body.view_of()) {
+                            .Ok(_) => {
+                                mut_offset = out.next_offset.clone()
+                            },
+                            .Err(_) => {
+                                mut_closed = true
+                            },
+                        }
+                    } else {
+                        mut_offset = out.next_offset.clone()
+                    }
+                    if out.closed {
+                        let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xe8u8])
+                        mut_closed = true
+                    }
+                },
+                .None => {
+                    mut_closed = true
+                },
+            },
+            .Err(_) => {
+                let _ = ws_send_frame(fd, http.WS_OPCODE_CLOSE, [0x03u8, 0xf3u8])
+                mut_closed = true
+            },
+        }
+    }
+}
+
+/// Starts the WebSocket stream bridge on `127.0.0.1:<port>`. Each connection
+/// upgrades at `/ws/{stream-path}` and runs in its own task; the function
+/// blocks until the listener fails or the process stops.
+pub fn ws_serve(port: u16) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, DurableStreamsShared } {
+    let bound: Result<std.os.Fd, std.sys.IoError> = try {
+        Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 32i32 })?)
+    } catch {
+        err => Result<std.os.Fd, std.sys.IoError>.Err(err),
+    }
+    let listener: std.os.Fd = match bound {
+        .Ok(fd) => fd,
+        .Err(err) => return Result<(), str>.Err("ws listen failed: ${err.kind}"),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let mut_fail: str = ""
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let mut_stop: bool = false
+        while !mut_stop {
+            let accepted: Result<std.os.Fd, std.sys.IoError> = try {
+                Result<std.os.Fd, std.sys.IoError>.Ok(std.sys.Net.accept(listener)?)
+            } catch {
+                err => Result<std.os.Fd, std.sys.IoError>.Err(err),
+            }
+            match accepted {
+                .Ok(fd) => {
+                    let raw: i32 = std.os.into_raw(move fd)
+                    let task: std.tasks.Task<(), std.tasks.NoError> = fork {
+                        let sfd: std.os.Fd = std.os.from_raw(raw)
+                        ws_run_session(move sfd, WsStreamConfig.default())
+                    }
+                    tasks.push(task)
+                },
+                .Err(err) => {
+                    mut_fail = "ws accept failed: ${err.kind}"
+                    mut_stop = true
+                },
+            }
+        }
+        tasks.drain_with(|move task: std.tasks.Task<(), std.tasks.NoError>| {
+            let _ = std.tasks.Task.join_ok<()>(move task)
+        })
+    }
+    if mut_fail.len() > 0u64 {
+        Result<(), str>.Err(mut_fail)
+    } else {
+        Result<(), str>.Ok(())
+    }
+}

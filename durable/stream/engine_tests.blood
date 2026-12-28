@@ -355,9 +355,9 @@ test "live sse connects at tail, streams appends and closes" {
         let _ = create_bytes(mut e, "live", 1000u64)?
         let _ = append_text(mut e, "live", "a", 1001u64)?
         let live: SseLive = Engine.sse_live_open(mut e, "live", .Some("now"), .None, 1002u64, 60000u64)?
-        assert !live.base64 && live.offset == format_offset(1u64)
+        assert !live.base64 && live.offset == format_offset(1u64) && live.phase is .Connecting
         let s0: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1002u64)?
-        assert !s0.done && std.text.contains(s0.frames.clone(), "event: control")
+        assert !s0.done && live.phase is .Open && std.text.contains(s0.frames.clone(), "event: control")
         assert std.text.contains(s0.frames.clone(), "\"upToDate\":true")
         assert std.text.contains(s0.frames.clone(), "\"streamNextOffset\":\"${format_offset(1u64)}\"")
         assert !std.text.contains(s0.frames.clone(), "event: data")
@@ -369,8 +369,10 @@ test "live sse connects at tail, streams appends and closes" {
         assert std.text.contains(s1.frames.clone(), "\"streamCursor\":")
         let _ = Engine.close(mut e, "live", 1004u64)?
         let s2: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1004u64)?
-        assert s2.done && std.text.contains(s2.frames.clone(), "\"streamClosed\":true")
+        assert s2.done && live.phase is .Done && std.text.contains(s2.frames.clone(), "\"streamClosed\":true")
         assert !std.text.contains(s2.frames.clone(), "\"streamCursor\":")
+        let s3: SseLiveStep = Engine.sse_live_step(mut e, mut live, 1005u64)?
+        assert s3.done && s3.frames.len() == 0u64
     }
 }
 

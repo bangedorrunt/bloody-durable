@@ -346,7 +346,6 @@ fn run_workflow_core(mut e: durable.execution.Engine, def: WorkflowDef, key: str
         pending_effects: [],
         steps: [],
         park_until: .None,
-        parked: false,
     }
     let ctx: WfCtx = WfCtx {
         inner,
@@ -370,19 +369,18 @@ fn run_workflow_core(mut e: durable.execution.Engine, def: WorkflowDef, key: str
         let rec: durable.execution.EffectRecord = ctx.inner.pending_effects[i].clone()
         durable.execution.Engine.record_effect(mut e, rec, now_ms)?
     }
-    if ctx.inner.parked {
-        let until: u64 = match ctx.inner.park_until {
-            .Some(u) => u,
-            .None => now_ms,
-        }
-        let park_out: durable.execution.ParkOutcome = durable.execution.Engine.park_until(mut e, key.clone(), until, 0u64, now_ms, .None)?
-        match park_out {
-            .Wait { until_ms, .. } => {
-                return .Ok(result_of(key, def, .Sleeping, "", "", attempts, generation, .Some(until_ms), ctx.inner.state.clone(), ctx.inner.steps.clone()))
-            },
-            .ResumeNow { .. } => {},
-            .RefusedOverCeiling { .. } => {},
-        }
+    match ctx.inner.park_until {
+        .Some(until) => {
+            let park_out: durable.execution.ParkOutcome = durable.execution.Engine.park_until(mut e, key.clone(), until, 0u64, now_ms, .None)?
+            match park_out {
+                .Wait { until_ms, .. } => {
+                    return .Ok(result_of(key, def, .Sleeping, "", "", attempts, generation, .Some(until_ms), ctx.inner.state.clone(), ctx.inner.steps.clone()))
+                },
+                .ResumeNow { .. } => {},
+                .RefusedOverCeiling { .. } => {},
+            }
+        },
+        .None => {},
     }
     match result {
         .Ok(output) => {

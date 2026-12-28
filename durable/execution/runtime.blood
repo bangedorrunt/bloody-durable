@@ -47,7 +47,6 @@ pub struct RunCtx {
     pub pending_effects: Vec<EffectRecord>
     pub steps: Vec<StepLogEntry>
     pub park_until: Option<u64>
-    pub parked: bool
 }
 
 fn record_pending(mut ctx: RunCtx, rec: EffectRecord) {
@@ -206,7 +205,6 @@ pub fn RunCtx.step_retry(mut ctx: RunCtx, name: str, input: str, max_attempts: u
 pub fn RunCtx.park(mut ctx: RunCtx, until_ms: u64) -> bool {
     if until_ms > ctx.now_ms {
         ctx.park_until = .Some(until_ms)
-        ctx.parked = true
         true
     } else {
         false
@@ -404,7 +402,6 @@ pub fn execute_run(mut e: Engine, key: str, now_ms: u64, opts: StartOptions, pol
         pending_effects: [],
         steps: [],
         park_until: .None,
-        parked: false,
     }
     let result: Result<str, str> = handler(mut ctx)
     let consumed_ids: Vec<str> = []
@@ -418,21 +415,20 @@ pub fn execute_run(mut e: Engine, key: str, now_ms: u64, opts: StartOptions, pol
         Engine.consume_signals(mut e, key.clone(), consumed_ids)?
     }
     persist_pending(mut e, ctx, now_ms)?
-    if ctx.parked {
-        let until: u64 = match ctx.park_until {
-            .Some(u) => u,
-            .None => now_ms,
-        }
-        let park_out: ParkOutcome = Engine.park_until(mut e, key.clone(), until, 0u64, now_ms, .None)?
-        match park_out {
-            .Wait { until_ms, .. } => {
-                return .Ok(report(key, "parked", attempts, generation, .Some(until_ms), "", ""))
-            },
-            .ResumeNow { .. } => {},
-            .RefusedOverCeiling { asked_secs, ceiling_secs } => {
-                return .Ok(report(key, "parked", attempts, generation, .None, "", "park refused: ${asked_secs} > ${ceiling_secs}"))
-            },
-        }
+    match ctx.park_until {
+        .Some(until) => {
+            let park_out: ParkOutcome = Engine.park_until(mut e, key.clone(), until, 0u64, now_ms, .None)?
+            match park_out {
+                .Wait { until_ms, .. } => {
+                    return .Ok(report(key, "parked", attempts, generation, .Some(until_ms), "", ""))
+                },
+                .ResumeNow { .. } => {},
+                .RefusedOverCeiling { asked_secs, ceiling_secs } => {
+                    return .Ok(report(key, "parked", attempts, generation, .None, "", "park refused: ${asked_secs} > ${ceiling_secs}"))
+                },
+            }
+        },
+        .None => {},
     }
     match result {
         .Ok(output) => {

@@ -164,6 +164,75 @@ pub fn ActorCtx.durable_step(mut ctx: ActorCtx, name: str, effect: str, input: s
     }
 }
 
+/// Return the recorded result for the next step when the next oplog entry
+/// matches. A match advances `ctx.position`; a mismatch returns a `bad_value`
+/// error. Returns `None` when no recorded entry is next.
+pub fn ActorCtx.replay_step(mut ctx: ActorCtx, name: str, effect: str, input: str) -> Option<Result<str, ActorError>> {
+    if ctx.suspended {
+        return .Some(.Err(ActorError.suspend()))
+    }
+    let hash: str = input_hash(input)
+    match next_expected(ctx.clone()) {
+        .Some(rec) => {
+            if rec.kind != "step" || rec.name != name || rec.effect != effect || rec.input_hash != hash {
+                return .Some(.Err(ActorError.bad_value("durable step `${name}` diverged from the oplog")))
+            }
+            ctx.position = ctx.position + 1u64
+            if rec.status == "completed" {
+                .Some(.Ok(rec.output.clone()))
+            } else {
+                .Some(.Err(ActorError.new(rec.error_code.clone(), rec.error_message.clone())))
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// Record a step that already ran and suspend the invocation. The runtime
+/// persists the pending entry and resumes the handler by replay.
+pub fn ActorCtx.record_step(mut ctx: ActorCtx, name: str, effect: str, input: str, result: Result<str, ActorError>) -> Result<str, ActorError> {
+    if ctx.suspended {
+        return .Err(ActorError.suspend())
+    }
+    let hash: str = input_hash(input)
+    let entry: OplogEntry = match result {
+        .Ok(out) => OplogEntry {
+            seq: ctx_next_seq(ctx),
+            call_key: ctx.call_key.clone(),
+            kind: "step",
+            name: name.clone(),
+            effect: effect.clone(),
+            input_hash: hash,
+            status: "completed",
+            output: out.clone(),
+            error_code: "",
+            error_message: "",
+            attempt: ctx.attempt,
+            committed: false,
+            at_ms: ctx.now_ms,
+        },
+        .Err(err) => OplogEntry {
+            seq: ctx_next_seq(ctx),
+            call_key: ctx.call_key.clone(),
+            kind: "step",
+            name: name.clone(),
+            effect: effect.clone(),
+            input_hash: hash,
+            status: "failed",
+            output: "",
+            error_code: err.code.clone(),
+            error_message: err.message.clone(),
+            attempt: ctx.attempt,
+            committed: false,
+            at_ms: ctx.now_ms,
+        },
+    }
+    ctx.pending.push(entry)
+    ctx.side_effects = ctx.side_effects + 1u64
+    pause_for_step(mut ctx)
+    .Err(ActorError.suspend())
+}
+
 fn find_promise(ctx: ActorCtx, promise_id: str) -> Option<PromiseRecord> {
     for i in 0..ctx.promises.len() {
         if ctx.promises[i].id == promise_id {

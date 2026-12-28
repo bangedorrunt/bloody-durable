@@ -31,7 +31,7 @@ The pinned source and surface status live in
 | §10 caching and collapsing | Monotonic cursor generation, ETag and `304`; reads with an ETag use `Cache-Control: public, max-age=60, stale-while-revalidate=300`, reads from `offset=now` use `no-store`; CDN deployment is yours |
 | §12 security, §12.7 browser security headers | CORS headers, `X-Content-Type-Options: nosniff`, `Cross-Origin-Resource-Policy: cross-origin`, and `OPTIONS` 204 replies; subscription bearer tokens, Ed25519 webhook signatures, JWKS, webhook URL validation; stream-level auth and TLS stay in the host server |
 | §13 IANA port | The example server binds `127.0.0.1:8080`; pick `4437/tcp` in deployment if you want the protocol default |
-| Golem-shaped `DurableReader` / `DurableWriter` | `durable.stream.DurableReader`, `DurableWriter`, `HttpDurableReader`, `HttpDurableWriter`, `WriterConfig`, `ReaderConfig`; engine-backed and HTTP-backed |
+| `DurableReader` / `DurableWriter` | `durable.stream.DurableReader`, `DurableWriter`, `HttpDurableReader`, `HttpDurableWriter`, `WriterConfig`, `ReaderConfig`; engine-backed and HTTP-backed |
 
 Protocol `streams.protocol`, `streams.subscriptions`, and Golem
 `streams.reader-writer` are `full` in the contract. The upstream CLI,
@@ -228,7 +228,7 @@ let fork: durable.stream.CreateOutcome = durable.stream.Engine.create(
 
 ## Durable reader and writer
 
-`DurableReader` and `DurableWriter` add Golem-shaped stream I/O on top of the
+`DurableReader` and `DurableWriter` add stream I/O helpers on top of the
 engine. `HttpDurableReader` and `HttpDurableWriter` provide the same record
 batching, limits, epoch bump, and sequence-gap repair over the HTTP protocol
 with `http.Call`. They are the local replacement for Golem actor stream
@@ -520,6 +520,33 @@ Try the example server with:
 curl -N 'http://127.0.0.1:8080/demo?offset=now&live=sse'
 ```
 
+## WebSocket bridge
+
+`durable.stream.ws_serve(port)` starts a WebSocket bridge on
+`127.0.0.1:<port>` beside the HTTP exchange. It upgrades `GET /ws/{stream-path}`
+and runs each connection in its own task over the shared
+`DurableStreamsShared` state. Text and binary frames append their bytes to the
+stream at `{stream-path}` (creating it as `application/octet-stream` when
+missing). New stream bytes return to the client as binary WebSocket frames,
+starting at offset `0`. Ping frames get a pong; close frames end the session;
+fragmented messages are reassembled up to `max_frame_bytes`.
+
+- Path helpers: `ws_request_stream_path(request_target)` extracts the stream
+  path from `/ws/{stream-path}` and rejects `/ws/` or other prefixes;
+  `ws_stream_url(host_port, stream_path)` builds `ws://<host_port>/ws/<path>`.
+- Framing: unmasked client frames, invalid UTF-8 text, oversized frames,
+  unknown opcodes, and continuation misuse close with a protocol close code.
+- Config: `WsStreamConfig.default()` uses a 20 ms poll interval, 1 MiB frame
+  limit, and 8 KiB handshake limit.
+- Client: use `http.WsConn` (`connect`, `send_text`, `next_event`, `close`) or
+  your own WebSocket client. The bridge requires `DurableStreamsShared` and
+  `std.tasks.Tasks` (for example `PoolTasks`).
+- Example: `examples/golem/golem.yaml` sets `ws_port: 8082`; connect to
+  `ws://127.0.0.1:8082/ws/chat` to append to and read stream `chat`.
+
+The bridge has no TLS, auth, or per-stream authorization; terminate TLS in
+front and use the HTTP stream routes for authenticated access.
+
 ## Limits and notes
 
 - The engine is deterministic: time is passed in as `now_ms`; no wall clock
@@ -537,8 +564,9 @@ curl -N 'http://127.0.0.1:8080/demo?offset=now&live=sse'
 - Subscription tokens and JWKS are implemented; stream-level authorization and
   TLS are not built in. Terminate TLS in front of the server or wrap the `http`
   layer.
-- The package provides no CLI, WebSocket transport, durable proxy, state
-  protocol, StreamDB, or StreamFS. It also has no CDN deployment logic.
+- The WebSocket bridge (`ws_serve`) is a separate listener with `/ws/{stream-path}`
+  mapping. The package provides no CLI, durable proxy, state protocol,
+  StreamDB, or StreamFS. It also has no CDN deployment logic.
 - Catch-up and long-poll read responses with an ETag set `Cache-Control:
   public, max-age=60, stale-while-revalidate=300`. Reads from `offset=now` have
   no ETag and use `Cache-Control: no-store`. Add `private` at a proxy for
@@ -552,7 +580,8 @@ blood test durable.stream
 ```
 
 The suite covers engine behavior, loopback HTTP server/client and exchange
-behavior, durable reader/writer round trips, `pkg/verify` models (`StreamSpec`,
+behavior, durable reader/writer round trips, WebSocket path mapping and a
+loopback WebSocket frame round trip, `pkg/verify` models (`StreamSpec`,
 `SubSpec`), mutation gates, and property tests. See
 [`durable/stream/README.md`](../../durable/stream/README.md) for the full
 breakdown and [`verification/README.md`](../../verification/README.md) for the

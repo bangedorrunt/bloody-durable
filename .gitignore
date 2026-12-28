@@ -2,3 +2,4 @@
 reference/
 
 verification/runs/
+.golden_path/

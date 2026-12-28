@@ -1,0 +1,72 @@
+namespace durable.deploy
+
+pub fn cli_usage() -> str {
+    "usage: golem <plan|deploy|serve> [config_path] [--dry-run]"
+}
+
+pub fn print_line(text: str) -> Result<(), str> needs { std.sys.Stdio } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(text.clone())
+    b.push_byte(10u8)
+    try {
+        std.sys.Stdio.write_out(b.view_of())?
+        Result<(), str>.Ok(())
+    } catch {
+        std.sys.IoError { .. } => Result<(), str>.Err("stdout write failed"),
+    }
+}
+
+pub fn run_cli(args: Vec<str>) -> Result<str, str> needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.Threads,
+    std.sys.TlsRoots,
+    std.sys.Dns,
+} {
+    if args.len() == 0u64 {
+        return Result<str, str>.Err(cli_usage())
+    }
+    let cmd: str = args[0].clone()
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        return Result<str, str>.Ok(cli_usage())
+    }
+    let config_path: str = if args.len() >= 2u64 && !std.text.starts_with(args[1].clone(), "--") {
+        args[1].clone()
+    } else {
+        "golem.yaml"
+    }
+    let mut_dry_run: bool = false
+    for i in 0..args.len() {
+        if args[i] == "--dry-run" {
+            mut_dry_run = true
+        }
+    }
+    let config: AppConfig = load_app_config(config_path.clone())?
+    if cmd == "plan" {
+        let plan: DeployPlan = build_plan(config)?
+        return Result<str, str>.Ok(render_plan_text(plan))
+    }
+    if cmd == "deploy" {
+        let plan: DeployPlan = build_plan(config.clone())?
+        if mut_dry_run {
+            return Result<str, str>.Ok(render_plan_text(plan))
+        }
+        let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+        let path: str = apply_deploy(config, plan.clone(), config_path.clone(), now_ms)?
+        let text: str = "deployed ${plan.app}\nmanifest: ${path}\nstart: golem serve ${config_path}"
+        return Result<str, str>.Ok(text)
+    }
+    if cmd == "serve" {
+        match serve_app(config) {
+            .Ok(_) => Result<str, str>.Ok(""),
+            .Err(e) => Result<str, str>.Err(e),
+        }
+    } else {
+        Result<str, str>.Err("unknown command: ${cmd}\n${cli_usage()}")
+    }
+}
+

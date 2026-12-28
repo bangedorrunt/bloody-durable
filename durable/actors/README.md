@@ -1,9 +1,13 @@
 # durable.actors
 
-Golem-shaped durable actors with Rivet call verbs and Blood handlers. Pure
-Blood 0.0.25; it uses only `std.sys.Fs` for optional persistence.
+Durable actors with call verbs and Blood handlers. The API follows Golem
+actors and Rivet call verbs. `durable.actors` is the main package in this
+repository. Pure Blood 0.0.25; it uses only `std.sys.Fs` for optional
+persistence.
 
-Guides: [durable actors guide](../../docs/guides/durable-actors.md),
+Start with the
+[golden-path example](../../examples/golden_path/README.md), then read the
+[durable actors guide](../../docs/guides/durable-actors.md). Compatibility:
 [Golem mapping](../../docs/guides/golem-mapping.md),
 [Rivet mapping](../../docs/guides/rivet-mapping.md), and
 [upstream docs parity](../../docs/guides/upstream-parity.md).
@@ -28,7 +32,7 @@ Guides: [durable actors guide](../../docs/guides/durable-actors.md),
 - **Snapshots and updates**: count and interval snapshot policies,
   `snapshot_now`, `restore_snapshot`, snapshot update, replay update,
   `revert`, copy `fork`, and `phantom_id` routing to a fork record.
-- **Retries**: Golem-shaped schedules (`Immediate`, `Every`, `Exponential`,
+- **Retries**: schedules (`Immediate`, `Every`, `Exponential`,
   `Fibonacci`), modifiers (`max`, `within`, `clamp`, `add_delay`, `jitter`,
   `only`), combinators (`then`, `either`, `both`), conditions, rules, and
   `ActorCtx.retry_with` / `retry_about`.
@@ -97,3 +101,7 @@ persist.
 
 The `verify_tests.blood` suite uses the test-only `verify` dependency. Run
 `blood test durable.actors` from the repository root (27 tests).
+
+For one complete flow with typed JSON state, a durable step, two file-backed
+restarts, and an approval promise, see
+[`examples/golden_path`](../../examples/golden_path/README.md).

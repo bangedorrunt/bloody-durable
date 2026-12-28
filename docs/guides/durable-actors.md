@@ -1,13 +1,16 @@
 # Durable actors guide
 
-`durable.actors` adds Golem-shaped durable actors with Rivet call verbs to the
-pure-Blood stack. It keeps the rest of the repository's rules: time is passed
-in as `now_ms`, storage is in memory or file-backed, and handlers are plain
-Blood functions. The package uses only `std.sys.Fs` for optional persistence.
+`durable.actors` is the main model in this repository: durable actors with
+call verbs on the pure-Blood stack. The API follows Golem actors and Rivet
+call verbs. Time is passed in as `now_ms`, storage is in memory or file-backed,
+and handlers are plain Blood functions. The package uses only `std.sys.Fs`
+for optional persistence.
 
-See [Golem mapping](golem-mapping.md) for the upstream book map and
-[Rivet mapping](rivet-mapping.md) for Rivet docs and guide topics. The
-surface status lives in [`parity/contract.json`](../../parity/contract.json).
+Start with the [golden-path example](../../examples/golden_path/README.md) for
+one actor with typed JSON state, a durable step, two restarts, and an approval
+promise. For compatibility, see [Golem mapping](golem-mapping.md) and
+[Rivet mapping](rivet-mapping.md). The surface status lives in
+[`parity/contract.json`](../../parity/contract.json).
 
 ## Actor quick start
 
@@ -43,6 +46,10 @@ Call and actor methods need `std.sys.Fs`. Use `provide { std.sys.MemFs }` in
 tests and `std.sys.Fs` in a normal program. For persistent actors, use
 `ActorSystem.new_file(root)`.
 
+State is one string. Store JSON with `std.json.encode` and read it with
+`std.json.decode<T>` using your own struct; the golden-path example does this
+with `OrderState`.
+
 ## Model
 
 An actor has a type definition (`ActorDef`) and an id. Each actor runs one call
@@ -74,7 +81,7 @@ with `sleep` or `await_promise`, and run retry policies with `retry_with` /
 | Verb | Function | Shape |
 | --- | --- | --- |
 | Call | `ActorSystem.call` | Run now or queue; returns `ActorCallResult` |
-| Action | `ActorSystem.action` | Rivet-shaped alias for `call` |
+| Action | `ActorSystem.action` | Alias for `call` |
 | Send | `ActorSystem.send` | Trigger and return `CallInfo` |
 | Schedule | `ActorSystem.schedule_call` | One-shot or recurring call at explicit time |
 | Cancel | `ActorSystem.cancel_call`, `cancel_schedule` | Cancel a queued call or schedule |
@@ -301,11 +308,14 @@ let sys: durable.actors.ActorSystem = durable.actors.ActorSystem.new_file("/var/
   HTTP server.
 - Fork copies records to a new id and routes calls that pass
   `CallOptions.phantom_id` to the fork record.
-- State is one JSON string in `actors.json`. There is no per-actor SQLite
-  database, file snapshot, or custom snapshot trait.
+- State is one JSON string in `actors.json`. `durable.sql` gives each actor
+  its own SQLite database at `<root>/actors/<type>/<id>.sqlite` with journaled
+  `step_exec` / `step_query` helpers. There is no custom snapshot trait.
 - `durable.host` adds a host layer with actor call, view, history, promise
-  and webhook routes, optional bearer-token auth, and journaled agent turns.
-  OpenAPI, JWT issuance, per-actor policies, CORS policy, WebSockets, a
+  and webhook routes, optional bearer-token auth, journaled agent turns, and
+  LLM helpers. `durable.stream.ws_serve` adds a WebSocket bridge, and
+  `durable.deploy` runs a config-driven server from `golem.yaml`.
+  OpenAPI, JWT issuance, per-actor policies, custom CORS policy, a hosted
   control plane, and an agent sandbox are not included.
 
 ## Testing

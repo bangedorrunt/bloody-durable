@@ -1,0 +1,20 @@
+namespace examples_golem
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Threads } {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let args: Vec<str> = std.os.args()
+        match durable.deploy.run_cli(args) {
+            .Ok(text) => {
+                if text.len() > 0u64 {
+                    match durable.deploy.print_line(text) {
+                        .Ok(_) => {},
+                        .Err(err) => std.sys.Stdio.eprintln("error: ${err}"),
+                    }
+                }
+            },
+            .Err(err) => {
+                std.sys.Stdio.eprintln("error: ${err}")
+            },
+        }
+    }
+}
