@@ -253,41 +253,61 @@ fn model_call(agent: AgentDef, move messages: Vec<ChatMessage>) -> Result<str, H
     .Ok(extract_chat_reply(move text))
 }
 
-fn agent_turn_impl(mut st: HostState, agent_id: str, run_id: str, turn: u64, input: str, now_ms: u64) -> Result<AgentTurn, HostError> needs { std.sys.Fs, http.Client } {
+struct AgentTurnModel {
+    agent: AgentDef,
+    messages: Vec<ChatMessage>,
+    hash: str,
+    run_key: str,
+    step: str,
+    run_id: str,
+    input: str,
+    turn_index: u64,
+}
+
+enum AgentTurnPrep {
+    Replay { turn: AgentTurn },
+    Model { model: AgentTurnModel },
+}
+
+fn agent_turn_prepare(mut st: HostState, agent_id: str, run_id: str, turn_index: u64, input: str) -> Result<AgentTurnPrep, HostError> needs { std.sys.Fs } {
     let agent: AgentDef = match find_agent(st.agents.clone(), agent_id.clone()) {
         .Some(a) => a,
         .None => return .Err(HostError.not_found("agent not found: ${agent_id}")),
     }
-    if agent.max_turns > 0u64 && turn >= agent.max_turns {
-        return .Err(HostError.conflict("turn_limit", "turn ${turn} is past max_turns ${agent.max_turns}"))
+    if agent.max_turns > 0u64 && turn_index >= agent.max_turns {
+        return .Err(HostError.conflict("turn_limit", "turn ${turn_index} is past max_turns ${agent.max_turns}"))
     }
     match durable.execution.Engine.load(mut st.agent_engine) {
         .Ok(_) => { },
         .Err(e) => return .Err(HostError.internal(e.message)),
     }
     let run_key: str = "${agent.name}/${run_id}"
-    let step: str = "turn:${turn}"
+    let step: str = "turn:${turn_index}"
     let hash: str = durable.execution.input_hash(input.clone())
     match durable.execution.Engine.get_effect(st.agent_engine, run_key.clone(), step.clone()) {
         .Some(rec) => {
             if rec.input_hash != hash {
-                return .Err(HostError.conflict("history_diverged", "turn ${turn} input differs from the recorded turn"))
+                return .Err(HostError.conflict("history_diverged", "turn ${turn_index} input differs from the recorded turn"))
             }
             if rec.status != "completed" {
                 return .Err(HostError.upstream("model_error", rec.error.clone()))
             }
             let record: AgentTurnRecord = match decode_turn_record(rec.output.clone()) {
                 .Some(r) => r,
-                .None => AgentTurnRecord { turn, input: input.clone(), reply: rec.output.clone(), status: "completed", error: "", recorded_at_ms: rec.recorded_at_ms },
+                .None => AgentTurnRecord { turn: turn_index, input: input.clone(), reply: rec.output.clone(), status: "completed", error: "", recorded_at_ms: rec.recorded_at_ms },
             }
-            .Ok(AgentTurn { agent: agent.name.clone(), run_id: run_id.clone(), turn, input: input.clone(), reply: record.reply.clone(), status: "completed", replayed: true })
+            let turn: AgentTurn = AgentTurn {
+                agent: agent.name.clone(), run_id: run_id.clone(), turn: turn_index, input: input.clone(),
+                reply: record.reply.clone(), status: "completed", replayed: true,
+            }
+            .Ok(.Replay { turn })
         },
         .None => {
             let messages: Vec<ChatMessage> = []
             if agent.system_prompt.len() > 0u64 {
                 messages.push(ChatMessage { role: "system", content: agent.system_prompt.clone() })
             }
-            for i in 0..turn {
+            for i in 0..turn_index {
                 let prev_step: str = "turn:${i}"
                 match durable.execution.Engine.get_effect(st.agent_engine, run_key.clone(), prev_step) {
                     .Some(prev_rec) => {
@@ -305,26 +325,62 @@ fn agent_turn_impl(mut st: HostState, agent_id: str, run_id: str, turn: u64, inp
                 }
             }
             messages.push(ChatMessage { role: "user", content: input.clone() })
-            let reply: str = model_call(agent.clone(), move messages)?
-            let record: AgentTurnRecord = AgentTurnRecord { turn, input: input.clone(), reply: reply.clone(), status: "completed", error: "", recorded_at_ms: now_ms }
-            let rec: durable.execution.EffectRecord = durable.execution.EffectRecord {
-                key: durable.execution.effect_key(run_key.clone(), step.clone()),
-                run_key: run_key.clone(),
-                step: step.clone(),
-                input_hash: hash,
-                status: "completed",
-                output: std.json.encode(record),
-                error: "",
-                attempts: 1u64,
-                recorded_at_ms: now_ms,
+            let model: AgentTurnModel = AgentTurnModel {
+                agent: agent.clone(), messages, hash: hash.clone(), run_key: run_key.clone(),
+                step: step.clone(), run_id: run_id.clone(), input: input.clone(), turn_index,
             }
-            match durable.execution.Engine.record_effect(mut st.agent_engine, rec, now_ms) {
-                .Ok(_) => { },
-                .Err(e) => return .Err(HostError.internal(e.message)),
-            }
-            .Ok(AgentTurn { agent: agent.name, run_id: run_id.clone(), turn, input: input.clone(), reply, status: "completed", replayed: false })
+            .Ok(.Model { model })
         },
     }
+}
+
+fn agent_turn_commit(mut st: HostState, model: AgentTurnModel, reply: str, now_ms: u64) -> Result<AgentTurn, HostError> needs { std.sys.Fs } {
+    match durable.execution.Engine.load(mut st.agent_engine) {
+        .Ok(_) => { },
+        .Err(e) => return .Err(HostError.internal(e.message)),
+    }
+    match durable.execution.Engine.get_effect(st.agent_engine, model.run_key.clone(), model.step.clone()) {
+        .Some(rec) => {
+            if rec.input_hash != model.hash {
+                return .Err(HostError.conflict("history_diverged", "turn ${model.turn_index} input differs from the recorded turn"))
+            }
+            if rec.status != "completed" {
+                return .Err(HostError.upstream("model_error", rec.error.clone()))
+            }
+            let record: AgentTurnRecord = match decode_turn_record(rec.output.clone()) {
+                .Some(r) => r,
+                .None => AgentTurnRecord { turn: model.turn_index, input: model.input.clone(), reply: rec.output.clone(), status: "completed", error: "", recorded_at_ms: rec.recorded_at_ms },
+            }
+            return .Ok(AgentTurn {
+                agent: model.agent.name.clone(), run_id: model.run_id.clone(), turn: model.turn_index,
+                input: model.input.clone(), reply: record.reply.clone(), status: "completed", replayed: true,
+            })
+        },
+        .None => {},
+    }
+    let record: AgentTurnRecord = AgentTurnRecord {
+        turn: model.turn_index, input: model.input.clone(), reply: reply.clone(),
+        status: "completed", error: "", recorded_at_ms: now_ms,
+    }
+    let rec: durable.execution.EffectRecord = durable.execution.EffectRecord {
+        key: durable.execution.effect_key(model.run_key.clone(), model.step.clone()),
+        run_key: model.run_key.clone(),
+        step: model.step.clone(),
+        input_hash: model.hash.clone(),
+        status: "completed",
+        output: std.json.encode(record),
+        error: "",
+        attempts: 1u64,
+        recorded_at_ms: now_ms,
+    }
+    match durable.execution.Engine.record_effect(mut st.agent_engine, rec, now_ms) {
+        .Ok(_) => { },
+        .Err(e) => return .Err(HostError.internal(e.message)),
+    }
+    .Ok(AgentTurn {
+        agent: model.agent.name.clone(), run_id: model.run_id.clone(), turn: model.turn_index,
+        input: model.input.clone(), reply: reply.clone(), status: "completed", replayed: false,
+    })
 }
 
 fn agent_run_impl(mut st: HostState, agent_id: str, run_id: str) -> Result<AgentRun, HostError> needs { std.sys.Fs } {
@@ -373,9 +429,9 @@ fn host_state_new(root: str, base_url: str, move agents: Vec<AgentDef>, move aut
 /// memory; otherwise actors and sessions use the actor bundle under `<root>`
 /// and agent turns live under `<root>/agents`. `auth_token` set to `.Some(token)`
 /// requires a matching bearer token on actor, session, and agent routes.
-pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<AgentDef>, move auth_token: Option<str>): ActorHost needs { HostHandler, ToolExecutor, std.sys.Fs, std.sys.Clock, http.Client } {
+pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<AgentDef>, move auth_token: Option<str>): ActorHost needs { HostHandler, ToolExecutor, std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } {
     let state: std.sync.Mutex<HostState> = host_state_new(root, base_url, move agents, move auth_token)
-    let aborts: std.sync.Mutex<Map<str, bool>> = std.sync.Mutex.new(Map.new())
+    let aborts: std.sync.Mutex<SessionAbortRegistry> = std.sync.Mutex.new(session_aborts_new())
 
     fn authorized(token: Option<str>) -> bool {
         state.with { mut st: HostState =>
@@ -417,8 +473,18 @@ pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<Age
         state.with { mut st: HostState => promise_impl(mut st, promise_id) }
     }
 
-    fn agent_turn(agent_id: str, run_id: str, turn: u64, input: str, now_ms: u64) -> Result<AgentTurn, HostError> {
-        state.with { mut st: HostState => agent_turn_impl(mut st, agent_id, run_id, turn, input, now_ms) }
+    fn agent_turn(agent_id: str, run_id: str, turn_index: u64, input: str, now_ms: u64) -> Result<AgentTurn, HostError> {
+        let prep_res: Result<AgentTurnPrep, HostError> = state.with { mut st: HostState =>
+            agent_turn_prepare(mut st, agent_id.clone(), run_id.clone(), turn_index, input.clone())
+        }
+        let prep: AgentTurnPrep = prep_res?
+        match prep {
+            .Replay { turn } => .Ok(turn),
+            .Model { model } => {
+                let reply: str = model_call(model.agent.clone(), model.messages.clone())?
+                state.with { mut st: HostState => agent_turn_commit(mut st, model.clone(), reply.clone(), now_ms) }
+            },
+        }
     }
 
     fn agent_run(agent_id: str, run_id: str) -> Result<AgentRun, HostError> {
@@ -450,7 +516,18 @@ pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<Age
     }
 
     fn session_prompt(agent_id: str, session_id: str, request_id: str, input: str, now_ms: u64) -> Result<AgentSessionTurn, HostError> {
-        state.with { mut st: HostState => session_prompt_impl(mut st, aborts, agent_id, session_id, request_id, input, now_ms) }
+        let start_res: Result<SessionPromptStart, HostError> = state.with { mut st: HostState =>
+            session_prompt_begin(mut st, aborts, agent_id.clone(), session_id.clone(), request_id.clone(), input.clone(), now_ms)
+        }
+        let start: SessionPromptStart = start_res?
+        if start.replay {
+            return .Ok(start.turn)
+        }
+        let actor_id: str = session_actor_id(agent_id.clone(), session_id.clone())
+        let commit: SessionCommit = session_run_turn(aborts, start.agent.clone(), session_id.clone(), actor_id.clone(), request_id.clone(), input.clone(), start.messages.clone(), now_ms)
+        state.with { mut st: HostState =>
+            session_prompt_commit(mut st, aborts, start.agent.clone(), agent_id.clone(), session_id.clone(), request_id.clone(), input.clone(), commit.clone(), now_ms)
+        }
     }
 
     fn session_steer(agent_id: str, session_id: str, message: str, now_ms: u64) -> Result<AgentSessionSnapshot, HostError> {
@@ -459,11 +536,33 @@ pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<Age
 
     fn session_abort(agent_id: str, session_id: str, now_ms: u64) -> Result<AgentSessionSnapshot, HostError> {
         let key: str = session_actor_id(agent_id.clone(), session_id.clone())
-        aborts.with { mut flags: Map<str, bool> => flags.insert(key, true) }
+        session_abort_flag_set(aborts, key)
         state.with { mut st: HostState => session_command_impl(mut st, aborts, agent_id, session_id, "abort", "{}", now_ms) }
     }
 
     fn session_spawn(agent_id: str, session_id: str, child_agent: str, child_session: str, request_id: str, input: str, now_ms: u64) -> Result<AgentSessionTurn, HostError> {
-        state.with { mut st: HostState => session_spawn_impl(mut st, aborts, agent_id, session_id, child_agent, child_session, request_id, input, now_ms) }
+        let check_res: Result<(), HostError> = state.with { mut st: HostState =>
+            session_spawn_check(mut st, agent_id.clone(), session_id.clone(), child_agent.clone())
+        }
+        check_res?
+        let start_res: Result<SessionPromptStart, HostError> = state.with { mut st: HostState =>
+            session_prompt_begin(mut st, aborts, child_agent.clone(), child_session.clone(), request_id.clone(), input.clone(), now_ms)
+        }
+        let start: SessionPromptStart = start_res?
+        let turn: AgentSessionTurn = if start.replay {
+            start.turn
+        } else {
+            let actor_id: str = session_actor_id(child_agent.clone(), child_session.clone())
+            let commit: SessionCommit = session_run_turn(aborts, start.agent.clone(), child_session.clone(), actor_id.clone(), request_id.clone(), input.clone(), start.messages.clone(), now_ms)
+            let done_res: Result<AgentSessionTurn, HostError> = state.with { mut st: HostState =>
+                session_prompt_commit(mut st, aborts, start.agent.clone(), child_agent.clone(), child_session.clone(), request_id.clone(), input.clone(), commit.clone(), now_ms)
+            }
+            done_res?
+        }
+        let attach_res: Result<(), HostError> = state.with { mut st: HostState =>
+            session_spawn_attach(mut st, aborts, agent_id.clone(), session_id.clone(), child_agent.clone(), child_session.clone(), now_ms)
+        }
+        attach_res?
+        .Ok(turn)
     }
 }

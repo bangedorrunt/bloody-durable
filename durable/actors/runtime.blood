@@ -458,6 +458,17 @@ fn trim_terminal_schedules(list: Vec<ScheduledCall>, max_len: u64) -> Vec<Schedu
     kept
 }
 
+fn active_schedule_count(sys: ActorSystem, actor_type: str, actor_id: str) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..sys.schedules.len() {
+        let s: ScheduledCall = sys.schedules[i].clone()
+        if s.actor_type == actor_type && s.actor_id == actor_id && s.phase.can_fire() {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
 fn trim_completed(list: Vec<CompletedCall>, max_len: u64) -> Vec<CompletedCall> {
     if max_len == 0u64 || list.len() <= max_len {
         return list.clone()
@@ -518,6 +529,11 @@ fn apply_ctx_effects(mut sys: ActorSystem, rec_in: ActorRecord, ctx: ActorCtx, n
             sys.connection_events.insert(cid, trim_events(next, MAX_CONNECTION_EVENTS))
         }
     }
+    let max_schedules: u64 = match find_def(sys, rec.actor_type.clone()) {
+        .Some(d) => d.options.max_schedules,
+        .None => 0u64,
+    }
+    let mut_sched_count: u64 = active_schedule_count(sys, rec.actor_type.clone(), rec.actor_id.clone())
     for i in 0..ctx.pending_schedules.len() {
         let s: ScheduledCall = ctx.pending_schedules[i].clone()
         let found: bool = false
@@ -528,7 +544,10 @@ fn apply_ctx_effects(mut sys: ActorSystem, rec_in: ActorRecord, ctx: ActorCtx, n
             }
         }
         if !found {
-            sys.schedules.push(s)
+            if max_schedules == 0u64 || mut_sched_count < max_schedules {
+                sys.schedules.push(s)
+                mut_sched_count = mut_sched_count + 1u64
+            }
         }
     }
     for i in 0..ctx.pending_cron_jobs.len() {
@@ -773,6 +792,11 @@ fn build_ctx(rec: ActorRecord, active: ActiveCall, sys: ActorSystem) -> ActorCtx
         .Some(v) => v.clone(),
         .None => rec.state.clone(),
     }
+    let max_schedules: u64 = match find_def(sys, rec.actor_type.clone()) {
+        .Some(d) => d.options.max_schedules,
+        .None => 0u64,
+    }
+    let schedule_count: u64 = active_schedule_count(sys, rec.actor_type.clone(), rec.actor_id.clone())
     ActorCtx {
         actor_type: rec.actor_type.clone(),
         actor_id: rec.actor_id.clone(),
@@ -812,6 +836,8 @@ fn build_ctx(rec: ActorRecord, active: ActiveCall, sys: ActorSystem) -> ActorCtx
         vars_changed: false,
         pending_schedules: [],
         pending_cron_jobs: [],
+        max_schedules,
+        schedule_count,
     }
 }
 
@@ -2578,6 +2604,7 @@ pub fn ActorRuntime.destroy_actor(mut rt: ActorRuntime, actor_type: str, actor_i
         }
     }
     rt.sys.connections = conns
+    let _dropped_actor_events: Option<Vec<EventRecord>> = rt.sys.connection_events.remove("actor:${actor_type}:${actor_id}".clone())
     delete_sqlite_files(rt.sys, actor_type.clone(), actor_id.clone())?
     ActorRuntime.save(mut rt)?
     .Ok(true)

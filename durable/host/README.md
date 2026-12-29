@@ -46,7 +46,7 @@ Guides: [host services guide](../../docs/guides/host-services.md),
 | `http.blood` | `HostExchange` layer, host and session routes, actor stream auth/existence, event projection |
 | `sessions.blood` | `ToolExecutor`, session snapshots/turns, `AgentSession` handler, steering, child spawn, SQLite turn mirror |
 | `llm.blood` | `LlmMessage`, `LlmTool`, `LlmToolCall`, `LlmReply`, `LlmRetry`, `llm_backoff_ms`, `llm_chat`, `llm_structured`, `llm_tool_loop`, `llm_journaled_tool_loop` |
-| `host_tests.blood` | Ten loopback tests for actor API, webhooks, auth, tick/fork/delete, restart, stream projection, sessions, and tools |
+| `host_tests.blood` | Loopback tests for actor API, webhooks, auth, tick/fork/delete, restart, stream projection, sessions, abort slots, and tools |
 | `llm_tests.blood` | Six tests for backoff, structured output, retries, direct tool loop, and journaled replay |
 
 ## Quick start
@@ -65,6 +65,7 @@ provide {
     durable.host.ActorHost.New("", "http://127.0.0.1:8081", [], .None),
     durable.host.HostExchange,
     durable.stream.DurableStreamsShared.New("", [7u8; 32], "http://127.0.0.1:8081"),
+    std.tasks.Tasks = std.tasks.PoolTasks,
     http.Client.Live,
     std.sys.Clock.Live,
     std.sys.Fs.Live,
@@ -74,9 +75,11 @@ provide {
 }
 ```
 
-`ActorHost.New` needs `ToolExecutor, std.sys.Fs, std.sys.Clock, http.Client`.
-Provide `ToolExecutor.Empty` for chat-only agents or your own layer with
-`tools()` and `execute(session_id, call)`.
+`ActorHost.New` needs `HostHandler, ToolExecutor, std.sys.Fs, std.sys.Clock,
+http.Client, std.tasks.Tasks`. Provide `ToolExecutor.Empty` for chat-only
+agents or your own layer with `tools()` and `execute(session_id, call)`.
+`PoolTasks` (or another scheduler with `width() > 1`) lets `/abort` cancel an
+in-flight model HTTP call; single-width schedulers stop at the next check.
 
 A full runnable server is in
 [`examples/host/main.blood`](../../examples/host/main.blood).
@@ -94,14 +97,21 @@ A full runnable server is in
 | `POST /__host/tick` | `200` tick counts |
 | `POST /webhooks/{name}/{promise_id}` | `200` `WebhookDelivery`, `404` unknown promise |
 | `GET /webhooks/{name}/{promise_id}` | `200` `PromiseRecord`, `404` unknown promise |
-| `POST /agents/{agent_id}/sessions/{session_id}/prompt` | `200` `AgentSessionTurn`; `400` bad input; `401` auth; `409` `history_diverged`; `502` session error |
+| `POST /agents/{agent_id}/sessions/{session_id}/prompt` | `200` `AgentSessionTurn`; `400` bad input; `401` auth; `409` `history_diverged` or `session_busy`; `502` session error |
 | `POST /agents/{agent_id}/sessions/{session_id}/steer` | `200` `AgentSessionSnapshot` |
-| `POST /agents/{agent_id}/sessions/{session_id}/abort` | `200` `AgentSessionSnapshot`, status `aborted`; stops a running prompt before its next round |
+| `POST /agents/{agent_id}/sessions/{session_id}/abort` | `200` `AgentSessionSnapshot`, status `aborted`; cancels an in-flight model call on a multi-width scheduler and stops before the next round |
 | `POST /agents/{agent_id}/sessions/{session_id}/children` | `200` child `AgentSessionTurn`, `400` bad JSON, `404` missing parent or agent |
 | `GET /agents/{agent_id}/sessions/{session_id}` | `200` `AgentSessionSnapshot`, `404` missing session or agent |
 | `POST /agents/{agent_id}/runs/{run_id}/turns/{turn}` | `200` `AgentTurn`, `400` bad turn, `401` auth, `409` turn limit/gap/divergence, `502` model error |
 | `GET /agents/{agent_id}/runs/{run_id}` | `200` `AgentRun`, `404` unknown agent |
 | Actor stream routes `/actors/{type}/{id}/streams/...` | Stream protocol response; `401` without bearer token when auth is set; `404` if the actor does not exist |
+
+## Concurrency
+
+Actor calls serialize on the host state mutex. Session prompts and legacy
+agent turns lock it only for prepare and commit: model HTTP calls and session
+tool execution run outside the lock, so `/abort`, `/steer`, and other actors
+keep running during a slow model call.
 
 ## Storage
 
@@ -119,13 +129,19 @@ and `<root>/actors/<type>/<id>.sqlite`). Session prompts also insert rows into
   issuance, per-actor policy, tenant isolation, or custom CORS policy.
 - Actor call input is the raw request body string. JSON fields are not
   extracted.
-- Sessions run one prompt at a time. Abort sets a shared flag and updates the
-  snapshot; a running prompt stops before its next model or tool round, but an
-  HTTP model call already in flight must return first.
+- Sessions run one prompt at a time; a second concurrent prompt returns
+  `409 session_busy`. Abort sets a shared flag and updates the snapshot. A
+  running prompt stops before its next model or tool round. When
+  `std.tasks.Tasks.width() > 1` (for example `PoolTasks`), a watcher also
+  cancels an in-flight model HTTP call through the task scope; a tool call
+  already running finishes first. Single-width schedulers stop at the next
+  check.
 - Session state is bounded: 256 messages (system message preserved), 64 queued
-  steers, 64 child links, and 64 request stamps. The SQLite turn mirror keeps
-  the newest 256 rows per session. New entries push out the oldest; a replay
-  also repairs a missing SQLite mirror row.
+  steers, 64 child links, and 64 request stamps. The abort registry holds at
+  most 1024 active prompt slots and 1024 abort flags; adding a flag evicts an
+  inactive flag first and never evicts an active prompt. The SQLite turn mirror
+  keeps the newest 256 rows per session. New entries push out the oldest; a
+  replay also repairs a missing SQLite mirror row.
 - Host routes drain queued actor events in batches of 128 until the queue is
   empty or a projection fails.
 - Legacy agent turns call one chat completions endpoint per turn. LLM helpers
@@ -145,5 +161,6 @@ blood test durable.host
 The tests cover actor calls, views, history, idempotency keys, errors, webhook
 completion and actor resume, bearer auth, tick/fork/delete, restart reload,
 actor-scoped stream auth and projection, session replay/divergence/steer/abort/
-child spawn/SQLite mirror/tool loop, session caps and replay mirror repair,
-multi-batch projection drain, and the LLM helpers in `llm_tests.blood`.
+child spawn/SQLite mirror/tool loop, session caps, abort slot caps and flag
+pruning, replay mirror repair, multi-batch projection drain, and the LLM
+helpers in `llm_tests.blood`.

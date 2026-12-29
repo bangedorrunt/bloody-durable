@@ -52,8 +52,12 @@ pub fn ActorCtx.destroy(mut ctx: ActorCtx) {
     ctx.side_effects = ctx.side_effects + 1u64
 }
 
-/// Schedule another action on this actor once after `delay_ms`.
+/// Schedule another action on this actor once after `delay_ms`. Returns an
+/// empty string when the actor reached `max_schedules`.
 pub fn ActorCtx.schedule_after(mut ctx: ActorCtx, delay_ms: u64, action: str, input: str) -> str {
+    if ctx.max_schedules > 0u64 && ctx.schedule_count >= ctx.max_schedules {
+        return ""
+    }
     let at: u64 = if ctx.now_ms > std.u64.MAX - delay_ms { std.u64.MAX } else { ctx.now_ms + delay_ms }
     let id: str = opaque_id("s", [ctx.actor_type.clone(), ctx.actor_id.clone(), action.clone(), "${at}", ctx.call_key.clone()])
     ctx.pending_schedules.push(ScheduledCall {
@@ -62,12 +66,17 @@ pub fn ActorCtx.schedule_after(mut ctx: ActorCtx, delay_ms: u64, action: str, in
         phase: .Pending, fired: false, cancelled: false, created_at_ms: ctx.now_ms,
         kind: "at", job_name: "",
     })
+    ctx.schedule_count = ctx.schedule_count + 1u64
     ctx.side_effects = ctx.side_effects + 1u64
     id
 }
 
-/// Schedule another action on this actor once at an absolute Unix time.
+/// Schedule another action on this actor once at an absolute Unix time. Returns
+/// an empty string when the actor reached `max_schedules`.
 pub fn ActorCtx.schedule_at(mut ctx: ActorCtx, timestamp_ms: u64, action: str, input: str) -> str {
+    if ctx.max_schedules > 0u64 && ctx.schedule_count >= ctx.max_schedules {
+        return ""
+    }
     let id: str = opaque_id("s", [ctx.actor_type.clone(), ctx.actor_id.clone(), action.clone(), "${timestamp_ms}", ctx.call_key.clone()])
     ctx.pending_schedules.push(ScheduledCall {
         key: id.clone(), actor_type: ctx.actor_type.clone(), actor_id: ctx.actor_id.clone(),
@@ -75,6 +84,7 @@ pub fn ActorCtx.schedule_at(mut ctx: ActorCtx, timestamp_ms: u64, action: str, i
         phase: .Pending, fired: false, cancelled: false, created_at_ms: ctx.now_ms,
         kind: "at", job_name: "",
     })
+    ctx.schedule_count = ctx.schedule_count + 1u64
     ctx.side_effects = ctx.side_effects + 1u64
     id
 }

@@ -865,6 +865,8 @@ pub struct ActorCtx {
     pub vars_changed: bool,
     pub pending_schedules: Vec<ScheduledCall>,
     pub pending_cron_jobs: Vec<CronJob>,
+    pub max_schedules: u64,
+    pub schedule_count: u64,
 }
 
 pub fn actor_key(actor_type: str, actor_id: str) -> str {

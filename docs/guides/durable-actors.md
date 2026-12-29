@@ -179,7 +179,9 @@ For SSE, long-poll, WebSocket, and large append-only logs, use
 
 `ctx.schedule_after(ms, action, input)` and `ctx.schedule_at(timestamp_ms,
 action, input)` schedule a one-shot action. `ctx.scheduled_fire` carries a
-`ScheduledFireInfo` when a schedule fires.
+`ScheduledFireInfo` when a schedule fires. Both helpers return `""` when
+active schedules reach `ActorOptions.max_schedules`, and the runtime ignores
+extra pending schedules at that cap.
 
 `ActorRuntime.cron_every` binds a fixed interval job at least 5 seconds long.
 `cron_set` accepts a five-field UTC cron expression. `cron_list`, `cron_get`,
@@ -275,9 +277,11 @@ bundle files, lazy fork, transaction, and read-only cache.
   64 session request stamps). Actor events cap at 4096, connection events at
   4096, cache entries at 256, stored oplog entries at 2048, and cron history
   at 100. Pending workflow signals cap at 256, connections at 1024, and
-  terminal schedule records at 256. Older entries drop first.
+  terminal schedule records at 256. Older entries drop first. Disconnect drops
+  the connection event queue; destroy also drops the actor event bucket.
 - `ActorOptions` enforces four limits: `max_schedules`, `max_queue_size`,
-  `max_queue_message_size`, and `parallel_actions`.
+  `max_queue_message_size`, and `parallel_actions`. Schedule helpers and the
+  runtime enforce `max_schedules` for active schedules.
 - Promise URLs are local strings. `durable.host` serves webhook completion.
 - There is no WASM sandbox, per-actor permission system, network actor mesh,
   or hosted control plane.

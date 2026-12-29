@@ -73,8 +73,10 @@ provide {
 `ActorHost.New(root, base_url, agents, auth_token)` keeps state in memory when
 `root` is empty. With a root, actors and sessions use the actor bundle
 (`meta.json`, `events.json`, `records/`, and `actors/` SQLite files), and agent
-journals live in `<root>/agents`. `ActorHost.New` needs a `ToolExecutor`
-layer; use `ToolExecutor.Empty` for chat-only agents. `auth_token` is `.None`
+journals live in `<root>/agents`. `ActorHost.New` needs a `ToolExecutor` layer
+and `std.tasks.Tasks`; use `ToolExecutor.Empty` for chat-only agents. Provide
+`PoolTasks` (or another scheduler with `width() > 1`) so `/abort` can cancel an
+in-flight model HTTP call. `auth_token` is `.None`
 or `.Some(token)`. A set token requires `Authorization: Bearer <token>` on
 `/actors/*` routes, session routes, and `/agents/*` routes. Webhook routes use
 the unguessable promise id instead.
@@ -100,9 +102,9 @@ projection cursor.
 | `DELETE /actors/{type}/{id}` | Delete the actor record and its SQLite files. |
 | `POST /agents/{agent_id}/runs/{run_id}/turns/{turn}` | Run or replay one legacy agent turn. The body is the user message. |
 | `GET /agents/{agent_id}/runs/{run_id}` | Return the recorded turns of a legacy run. |
-| `POST /agents/{agent_id}/sessions/{session_id}/prompt` | Run or replay one session turn. The body is the prompt text. `Idempotency-Key` sets the request id; the default is the input hash. |
+| `POST /agents/{agent_id}/sessions/{session_id}/prompt` | Run or replay one session turn. The body is the prompt text. `Idempotency-Key` sets the request id; the default is the input hash. A concurrent prompt for the same session returns `409 session_busy`. |
 | `POST /agents/{agent_id}/sessions/{session_id}/steer` | Queue a steering message for the next prompt. The body is the message. |
-| `POST /agents/{agent_id}/sessions/{session_id}/abort` | Set the session abort flag, mark the snapshot aborted, and return it. A running prompt stops before its next model or tool round. |
+| `POST /agents/{agent_id}/sessions/{session_id}/abort` | Set the session abort flag, mark the snapshot aborted, and return it. A running prompt stops before its next model or tool round, and cancels an in-flight model HTTP call when `std.tasks.Tasks.width() > 1`. |
 | `POST /agents/{agent_id}/sessions/{session_id}/children` | Spawn or replay a child session from JSON `AgentSessionSpawn`. |
 | `GET /agents/{agent_id}/sessions/{session_id}` | Return `AgentSessionSnapshot` or `404`. |
 | Stream methods on `/*path` | Delegate to `durable.stream.exchange_handle`, including `/actors/{type}/{id}/streams/...` path mapping. Actor-scoped paths require an existing actor and pass bearer auth when configured. |
@@ -186,15 +188,20 @@ a projection fails. For a session, read
 zero-padded event sequence, so a repeated route call does not append the same
 event twice.
 
-Steering queues a message for the next prompt. Abort sets a shared flag and
-marks the snapshot `aborted`. A running prompt checks the flag before each
-model call, after each model reply, and inside the tool loop, then stops and
-records status `aborted`. It cannot cancel an HTTP model call already in
-flight. A new prompt clears the flag and includes any queued steers. Child
-spawn requires the parent session to exist. It prompts the child agent, then
-links `<child_agent>:<child_session>` into the parent `children` list. With a
-file root, each prompt updates the `session_turns` table in the session actor
-SQLite database and keeps the newest 256 rows.
+A session runs one prompt at a time; a second prompt while one is in flight
+returns `409 session_busy`. Steering queues a message for the next prompt.
+Abort sets a shared flag and marks the snapshot `aborted`. A running prompt
+checks the flag before each model call, after each model reply, and inside the
+tool loop, then stops and records status `aborted`. When
+`std.tasks.Tasks.width() > 1`, a watcher also cancels an in-flight model HTTP
+call through the task scope. Tool calls already running finish first, and
+single-width schedulers stop at the next check. A new prompt clears the flag
+and includes any queued steers. Child spawn requires the parent session to
+exist. It prompts the child agent, then links
+`<child_agent>:<child_session>` into the parent `children` list. With a file
+root, each prompt updates the `session_turns` table in the session actor
+SQLite database and keeps the newest 256 rows. The host state mutex is not held
+during model HTTP calls or tool execution.
 
 ## LLM helpers
 
@@ -277,13 +284,19 @@ agent, and Durable Streams on the same exchange.
 - Host routes have no OpenAPI document or generated typed clients.
 - `POST /actors/.../call/...` passes the raw request body as the actor input
   string; JSON fields are not extracted.
-- Agent sessions run one prompt at a time and return one final reply. Deltas
-  are event broadcasts, not token-by-token streaming. There is no MCP client,
-  sandbox, code generator, or hosted deployment control plane.
+- Agent sessions run one prompt at a time, return `409 session_busy` for a
+  second concurrent prompt, and return one final reply. Deltas are event
+  broadcasts, not token-by-token streaming. There is no MCP client, sandbox,
+  code generator, or hosted deployment control plane.
 - Session state is actor state JSON. It keeps at most 256 messages, 64 queued
-  steers, 64 child links, and 64 request stamps. The session SQLite mirror
-  stores one row per prompt and needs a file root. Abort is cooperative between
-  model and tool rounds; it cannot cancel an HTTP model request in flight.
+  steers, 64 child links, and 64 request stamps. The SQLite mirror stores one
+  row per prompt and needs a file root. The abort registry holds at most 1024
+  active prompt slots and 1024 abort flags; adding a flag evicts an inactive
+  flag first and never evicts an active prompt. Abort cancels an in-flight
+  model HTTP call when `std.tasks.Tasks.width() > 1`; tool calls already running
+  finish first, and single-width schedulers stop at the next check.
+- Actor calls serialize on one host state mutex. Session prompts and legacy
+  agent turns release it around model HTTP calls and tool execution.
 - `ToolExecutor` is one global layer, not per agent. A tool call can mutate
   outside state; make tools idempotent if callers may retry a failed prompt.
 - The legacy agent journal uses `durable.execution.Engine`, so it needs
@@ -301,7 +314,7 @@ The tests cover actor calls, views, history, idempotency keys, errors,
 webhook completion and actor resume, bearer auth, tick/fork/delete routes,
 restart reload, agent sessions (replay, divergence, steering caps, abort, child
 spawn, SQLite mirror repair, delta projection, multi-batch projection drain),
-tool loops through `ToolExecutor`,
+abort slot and flag caps, tool loops through `ToolExecutor`,
 actor-scoped stream auth and existence checks, plus backoff, structured
 output, retries, direct tool loops, and journaled tool replay in
 `llm_tests.blood`.

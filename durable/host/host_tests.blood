@@ -103,6 +103,7 @@ test "host actor API calls, views, history and errors" {
         HostCounterHandler,
         ToolExecutor.Empty,
             ActorHost.New("", "http://local", [], .None),
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(http.ClientStubConfig.empty()),
@@ -146,6 +147,7 @@ test "host webhook delivery resumes a waiting actor" {
         HostPromiseHandler,
         ToolExecutor.Empty,
             ActorHost.New("", "http://local", [], .None),
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(stub_cfg),
@@ -185,6 +187,7 @@ test "host bearer auth guards actor and agent routes but not webhooks" {
         HostCounterHandler,
         ToolExecutor.Empty,
             ActorHost.New("", "http://local", [host_agent_def()], .Some("secret")),
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(model_stub_config()),
@@ -212,6 +215,7 @@ test "host agent turns journal replies and replay recorded turns" {
         HostCounterHandler,
         ToolExecutor.Empty,
             ActorHost.New("", "http://local", [host_agent_def()], .None),
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(model_stub_config()),
@@ -254,6 +258,7 @@ test "host exchange routes actor-scoped durable streams alongside host routes" {
         HostCounterHandler,
         ToolExecutor.Empty,
             ActorHost.New("", "http://local", [], .None),
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(http.ClientStubConfig.empty()),
@@ -290,6 +295,7 @@ test "host tick fires schedules and fork and delete routes work" {
         HostCounterHandler,
         ToolExecutor.Empty,
             ActorHost.New("", "http://local", [], .None),
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(http.ClientStubConfig.empty()),
@@ -322,6 +328,7 @@ test "host view loads file-backed state after restart" {
             HostCounterHandler,
             ToolExecutor.Empty,
             ActorHost.New("/host-restart", "http://local", [], .None),
+            std.tasks.Tasks = std.tasks.Tasks.Deterministic,
             HostExchange,
             durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
             http.Client.Stub(http.ClientStubConfig.empty()),
@@ -334,6 +341,7 @@ test "host view loads file-backed state after restart" {
             HostCounterHandler,
             ToolExecutor.Empty,
             ActorHost.New("/host-restart", "http://local", [], .None),
+            std.tasks.Tasks = std.tasks.Tasks.Deterministic,
             HostExchange,
             durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
             http.Client.Stub(http.ClientStubConfig.empty()),
@@ -351,6 +359,7 @@ test "actor-scoped streams require auth when configured" {
         HostCounterHandler,
         ToolExecutor.Empty,
         ActorHost.New("", "http://local", [], .Some("secret")),
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(http.ClientStubConfig.empty()),
@@ -373,6 +382,7 @@ test "agent session persists turns, replays, steers, spawns children and streams
             HostCounterHandler,
             ToolExecutor.Empty,
             ActorHost.New("/host-sessions", "http://local", [host_agent_def()], .None),
+            std.tasks.Tasks = std.tasks.Tasks.Deterministic,
             HostExchange,
             durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
             http.Client.Stub(model_stub_config()),
@@ -421,6 +431,7 @@ test "agent session persists turns, replays, steers, spawns children and streams
             HostCounterHandler,
             ToolExecutor.Empty,
             ActorHost.New("/host-sessions", "http://local", [host_agent_def()], .None),
+            std.tasks.Tasks = std.tasks.Tasks.Deterministic,
             HostExchange,
             durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
             http.Client.Stub(model_stub_config()),
@@ -449,6 +460,7 @@ test "session message history and steering keep bounded newest state" {
         HostCounterHandler,
         ToolExecutor.Empty,
         ActorHost.New("", "http://local", [host_agent_def()], .None),
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(model_stub_config()),
@@ -496,6 +508,7 @@ test "host projects every queued actor event batch in one host route" {
         HostCounterHandler,
         ToolExecutor.Empty,
         ActorHost.New("", "http://local", [], .None),
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(http.ClientStubConfig.empty()),
@@ -516,11 +529,40 @@ test "host projects every queued actor event batch in one host route" {
     }
 }
 
+test "session abort registry bounds flags and frees prompt slots" {
+    let reg: std.sync.Mutex<SessionAbortRegistry> = std.sync.Mutex.new(session_aborts_new())
+    for i in 0..MAX_SESSION_ABORT_SLOTS {
+        let key: str = "echo:s-${i}".clone()
+        assert session_prompt_reserve(reg, key.clone(), "r-${i}".clone())
+        session_abort_flag_set(reg, key)
+    }
+    assert !session_prompt_reserve(reg, "echo:busy", "r-busy")
+    assert session_abort_requested(reg, "echo:s-0")
+    session_prompt_release(reg, "echo:s-0")
+    assert !session_abort_requested(reg, "echo:s-0")
+    assert session_prompt_reserve(reg, "echo:busy", "r-busy")
+    session_prompt_release(reg, "echo:busy")
+    for i in 0..MAX_SESSION_ABORT_SLOTS {
+        session_abort_clear(reg, "echo:s-${i}".clone())
+        session_prompt_release(reg, "echo:s-${i}".clone())
+    }
+    let _reg_out: SessionAbortRegistry = std.sync.Mutex.into_inner(move reg)
+    let flags_reg: std.sync.Mutex<SessionAbortRegistry> = std.sync.Mutex.new(session_aborts_new())
+    for i in 0..MAX_SESSION_ABORT_SLOTS {
+        session_abort_flag_set(flags_reg, "echo:f-${i}".clone())
+    }
+    session_abort_flag_set(flags_reg, "echo:extra")
+    let flag_count: u64 = flags_reg.with { mut r: SessionAbortRegistry => r.flags.len() }
+    assert flag_count == MAX_SESSION_ABORT_SLOTS && session_abort_requested(flags_reg, "echo:extra")
+    let _flags_out: SessionAbortRegistry = std.sync.Mutex.into_inner(move flags_reg)
+}
+
 test "agent session runs the tool loop through ToolExecutor" {
     provide {
         HostCounterHandler,
         SessionToolSwitch,
         ActorHost.New("", "http://local", [host_agent_def()], .None),
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(host_tool_stub_config()),

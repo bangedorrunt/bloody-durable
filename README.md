@@ -293,7 +293,7 @@ plane, JavaScript runtime, or network actor mesh.
 
 ## Verification
 
-All 527 workspace tests pass. Each package has `pkg/verify` models with conformance
+All 534 workspace tests pass. Each package has `pkg/verify` models with conformance
 SUTs over the real implementation, broken SUTs, planted-bug mutation gates (`verify.breaks`),
 honest survives, and property tests:
 

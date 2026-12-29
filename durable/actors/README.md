@@ -32,8 +32,9 @@ the [Rivet live example](../../examples/rivet_live/main.blood). Read the
 - **Schedules and cron:** `ActorCtx.schedule_after`, `schedule_at`,
   `ActorRuntime.cron_every`, `cron_set`, `cron_list`, `cron_get`,
   `cron_delete`, `cron_history`, `scheduled_for`, `cancel_scheduled`.
-  `cron_set` accepts a timezone and cron runs hold a lease; a second host cannot
-  run the same tick twice.
+  Schedule helpers return `""` at `max_schedules`; the runtime ignores extra
+  pending schedules. `cron_set` accepts a timezone and cron runs hold a lease;
+  a second host cannot run the same tick twice.
 - **SQLite:** `ActorCtx.db_exec`, `db_exec_script`, `db_migrate`, `db_query`,
   `db_scalar_i64`, `db_scalar_text`, `db_transaction` record SQL effects.
   `actor_exec`, `actor_query`, `actor_migrate`, `actor_sql_check`, and
@@ -139,7 +140,7 @@ they return a view.
   `MAX_WORKFLOW_SIGNALS` 256, `MAX_CONNECTIONS` 1024, and
   `MAX_TERMINAL_SCHEDULES` 256. Retained oplog entries keep monotonic `seq`.
   `CRON_DEFAULT_LEASE_MS` is 60000. Disconnect and destroy drop the
-  connection event queue.
+  connection event queue; destroy also drops the actor event bucket.
 - `ActorOptions` enforces `max_schedules`, `max_queue_size`,
   `max_queue_message_size`, and `parallel_actions`. Timing limits are passed
   as `now_ms`.

@@ -10,6 +10,7 @@ pub const MAX_SESSION_MESSAGES: u64 = 256u64
 pub const MAX_SESSION_PENDING_STEERS: u64 = 64u64
 pub const MAX_SESSION_CHILDREN: u64 = 64u64
 pub const MAX_SESSION_MIRROR_TURNS: u64 = 256u64
+pub const MAX_SESSION_ABORT_SLOTS: u64 = 1024u64
 
 /// Tool seam for agent sessions. A layer supplies the model-visible tool list
 /// and executes one tool call for a session.
@@ -114,6 +115,42 @@ struct SessionState {
     requests: Vec<SessionRequestStamp>,
 }
 
+@derive(std.Json, std.Eq, std.Show)
+struct SessionTurnEvent {
+    event: str,
+    payload: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct SessionCommit {
+    request_id: str,
+    input: str,
+    status: str,
+    reply: str,
+    tool_rounds: u64,
+    messages: Vec<LlmMessage>,
+    events: Vec<SessionTurnEvent>,
+}
+
+struct SessionAbortRegistry {
+    flags: Map<str, bool>,
+    active: Map<str, str>,
+}
+
+fn session_aborts_new() -> SessionAbortRegistry {
+    SessionAbortRegistry {
+        flags: Map.new(),
+        active: Map.new(),
+    }
+}
+
+struct SessionPromptStart {
+    replay: bool,
+    turn: AgentSessionTurn,
+    messages: Vec<LlmMessage>,
+    agent: AgentDef,
+}
+
 fn session_state_empty() -> SessionState {
     SessionState {
         messages: [],
@@ -160,12 +197,56 @@ pub fn session_trim_messages(messages: Vec<LlmMessage>, max_len: u64) -> Vec<Llm
     kept
 }
 
-fn session_abort_clear(aborts: view std.sync.Mutex<Map<str, bool>>, actor_id: str) {
-    aborts.with { mut flags: Map<str, bool> => flags.insert(actor_id.clone(), false) }
+fn session_abort_clear(reg: view std.sync.Mutex<SessionAbortRegistry>, actor_id: str) {
+    reg.with { mut r: SessionAbortRegistry =>
+        let _ = r.flags.remove(actor_id.clone())
+    }
 }
 
-fn session_abort_requested(aborts: view std.sync.Mutex<Map<str, bool>>, actor_id: str) -> bool {
-    aborts.with { mut flags: Map<str, bool> => flags.lookup_str(actor_id.clone()) ?? false }
+fn session_abort_requested(reg: view std.sync.Mutex<SessionAbortRegistry>, actor_id: str) -> bool {
+    reg.with { mut r: SessionAbortRegistry => r.flags.lookup_str(actor_id.clone()) ?? false }
+}
+
+fn session_abort_active(reg: view std.sync.Mutex<SessionAbortRegistry>, actor_id: str) -> bool {
+    reg.with { mut r: SessionAbortRegistry => r.active.lookup_str(actor_id.clone()) is .Some(_) }
+}
+
+fn session_abort_flag_set(reg: view std.sync.Mutex<SessionAbortRegistry>, actor_id: str) {
+    reg.with { mut r: SessionAbortRegistry =>
+        if r.flags.len() >= MAX_SESSION_ABORT_SLOTS {
+            let keys: Vec<str> = r.flags.keys()
+            let mut_freed: bool = false
+            for i in 0..keys.len() {
+                if !mut_freed && !r.active.contains_str(keys[i].clone()) {
+                    let _ = r.flags.remove(keys[i].clone())
+                    mut_freed = true
+                }
+            }
+            if !mut_freed && !r.flags.contains_str(actor_id.clone()) {
+                return
+            }
+        }
+        r.flags.insert(actor_id.clone(), true)
+    }
+}
+
+fn session_prompt_reserve(reg: view std.sync.Mutex<SessionAbortRegistry>, actor_id: str, request_id: str) -> bool {
+    reg.with { mut r: SessionAbortRegistry =>
+        let busy: bool = r.active.lookup_str(actor_id.clone()) is .Some(_)
+        if busy || r.active.len() >= MAX_SESSION_ABORT_SLOTS {
+            false
+        } else {
+            r.active.insert(actor_id.clone(), request_id.clone())
+            true
+        }
+    }
+}
+
+fn session_prompt_release(reg: view std.sync.Mutex<SessionAbortRegistry>, actor_id: str) {
+    reg.with { mut r: SessionAbortRegistry =>
+        let _ = r.active.remove(actor_id.clone())
+        let _ = r.flags.remove(actor_id.clone())
+    }
 }
 
 fn decode_session_state(text: str) -> Result<SessionState, HostError> {
@@ -226,28 +307,169 @@ fn session_turn_json(turn: AgentSessionTurn) -> str {
     std.json.encode(turn)
 }
 
-fn session_aborted_turn(mut state: SessionState, mut ctx: durable.actors.ActorCtx, agent: AgentDef, session_id: str, prompt: SessionPrompt, round: u64) -> Result<str, durable.actors.ActorError> {
-    let msg: str = "aborted"
-    state.status = "aborted"
-    state.last_request_id = prompt.request_id.clone()
-    state.last_reply = msg.clone()
-    state.updated_at_ms = ctx.now_ms
-    session_record_stamp(mut state, SessionRequestStamp {
-        request_id: prompt.request_id.clone(), input_hash: durable.execution.input_hash(prompt.input.clone()),
-        reply: msg.clone(), status: "aborted", tool_rounds: round,
-    })
-    ctx.set_state(std.json.encode(state.clone()))
-    ctx.broadcast("session.aborted", std.json.encode(SessionMessagePayload {
-        session_id: session_id.clone(), request_id: prompt.request_id.clone(),
-        role: "aborted", content: msg.clone(),
-    }))
-    .Ok(session_turn_json(AgentSessionTurn {
-        agent: agent.name.clone(), session_id: session_id.clone(), request_id: prompt.request_id.clone(),
-        reply: msg.clone(), status: "aborted", replayed: false, tool_rounds: round,
-    }))
+fn session_call_model(reg: view std.sync.Mutex<SessionAbortRegistry>, actor_id: str, agent: AgentDef, messages: Vec<LlmMessage>, tools: Vec<LlmTool>) -> Result<LlmReply, HostError> needs { http.Client, std.tasks.Tasks } {
+    if std.tasks.Tasks.width() <= 1u64 {
+        return llm_chat(agent, messages, tools, LlmRetry.default())
+    }
+    let done: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let bridge = fork {
+            while !done.load(std.sync.Ordering.Acquire) {
+                if session_abort_requested(reg, actor_id.clone()) {
+                    tok.cancel()
+                    break
+                }
+                let slept: bool = try {
+                    std.tasks.sleep(std.time.millis(2i64))?
+                    true
+                } catch {
+                    std.tasks.Cancelled { .. } => false
+                }
+                if !slept {
+                    break
+                }
+            }
+        }
+        let call_out: Result<LlmReply, HostError> = llm_chat(agent, messages, tools, LlmRetry.default())
+        done.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move bridge)
+        call_out
+    }
 }
 
-fn session_handler(aborts: view std.sync.Mutex<Map<str, bool>>, agent: AgentDef, session_id: str, mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> needs { ToolExecutor, http.Client } {
+fn session_aborted_commit(session_id: str, request_id: str, input: str, round: u64, messages: Vec<LlmMessage>) -> SessionCommit {
+    let payload: str = std.json.encode(SessionMessagePayload {
+        session_id: session_id.clone(),
+        request_id: request_id.clone(),
+        role: "aborted",
+        content: "aborted",
+    })
+    SessionCommit {
+        request_id: request_id.clone(),
+        input: input.clone(),
+        status: "aborted",
+        reply: "aborted",
+        tool_rounds: round,
+        messages: messages.clone(),
+        events: [SessionTurnEvent { event: "session.aborted", payload }],
+    }
+}
+
+fn session_run_turn(reg: view std.sync.Mutex<SessionAbortRegistry>, agent: AgentDef, session_id: str, actor_id: str, request_id: str, input: str, messages_in: Vec<LlmMessage>, now_ms: u64) -> SessionCommit needs { ToolExecutor, http.Client, std.tasks.Tasks } {
+    let state: SessionState = SessionState {
+        messages: messages_in.clone(),
+        pending_steers: [],
+        abort_requested: false,
+        status: "running",
+        last_request_id: request_id.clone(),
+        last_reply: "",
+        children: [],
+        updated_at_ms: now_ms,
+        requests: [],
+    }
+    let added: Vec<LlmMessage> = []
+    let events: Vec<SessionTurnEvent> = []
+    let tools: Vec<LlmTool> = ToolExecutor.tools()
+    let max_rounds: u64 = if agent.max_turns > 0u64 { agent.max_turns } else { 4u64 }
+    let round: u64 = 0u64
+    while round < max_rounds {
+        if session_abort_requested(reg, actor_id.clone()) {
+            return session_aborted_commit(session_id.clone(), request_id.clone(), input.clone(), round, added.clone())
+        }
+        round = round + 1u64
+        match session_call_model(reg, actor_id.clone(), agent.clone(), state.messages.clone(), tools.clone()) {
+            .Ok(reply) => {
+                if session_abort_requested(reg, actor_id.clone()) {
+                    return session_aborted_commit(session_id.clone(), request_id.clone(), input.clone(), round, added.clone())
+                }
+                if reply.tool_calls.len() == 0u64 {
+                    let msg: LlmMessage = LlmMessage.assistant(reply.content.clone())
+                    session_push_message(mut state, msg.clone(), now_ms)
+                    added.push(msg.clone())
+                    let delta: str = std.json.encode(SessionDeltaPayload {
+                        session_id: session_id.clone(), request_id: request_id.clone(), delta: reply.content.clone(),
+                    })
+                    events.push(SessionTurnEvent { event: "session.delta", payload: delta })
+                    let msg_payload: str = std.json.encode(SessionMessagePayload {
+                        session_id: session_id.clone(), request_id: request_id.clone(),
+                        role: "assistant", content: reply.content.clone(),
+                    })
+                    events.push(SessionTurnEvent { event: "session.message", payload: msg_payload })
+                    return SessionCommit {
+                        request_id: request_id.clone(), input: input.clone(), status: "completed",
+                        reply: reply.content.clone(), tool_rounds: round, messages: added.clone(), events: events.clone(),
+                    }
+                }
+                let assistant_msg: LlmMessage = LlmMessage {
+                    role: "assistant", content: reply.content.clone(), tool_call_id: "",
+                    tool_name: "", tool_calls_json: reply.tool_calls_json.clone(),
+                }
+                session_push_message(mut state, assistant_msg.clone(), now_ms)
+                added.push(assistant_msg.clone())
+                for i in 0..reply.tool_calls.len() {
+                    let call: LlmToolCall = reply.tool_calls[i].clone()
+                    if session_abort_requested(reg, actor_id.clone()) {
+                        for j in i..reply.tool_calls.len() {
+                            let skipped: LlmToolCall = reply.tool_calls[j].clone()
+                            let tm: LlmMessage = LlmMessage.tool(skipped.id.clone(), skipped.name.clone(), "aborted")
+                            session_push_message(mut state, tm.clone(), now_ms)
+                            added.push(tm.clone())
+                        }
+                        return session_aborted_commit(session_id.clone(), request_id.clone(), input.clone(), round, added.clone())
+                    }
+                    match ToolExecutor.execute(session_id.clone(), call.clone()) {
+                        .Ok(output) => {
+                            let tm: LlmMessage = LlmMessage.tool(call.id.clone(), call.name.clone(), output)
+                            session_push_message(mut state, tm.clone(), now_ms)
+                            added.push(tm.clone())
+                        },
+                        .Err(err) => {
+                            let msg_text: str = "tool ${call.name} failed: ${err.message}".clone()
+                            let tm: LlmMessage = LlmMessage.tool(call.id.clone(), call.name.clone(), msg_text.clone())
+                            session_push_message(mut state, tm.clone(), now_ms)
+                            added.push(tm.clone())
+                            let payload: str = std.json.encode(SessionMessagePayload {
+                                session_id: session_id.clone(), request_id: request_id.clone(),
+                                role: "error", content: msg_text.clone(),
+                            })
+                            events.push(SessionTurnEvent { event: "session.error", payload })
+                            return SessionCommit {
+                                request_id: request_id.clone(), input: input.clone(), status: "failed",
+                                reply: msg_text.clone(), tool_rounds: round, messages: added.clone(), events: events.clone(),
+                            }
+                        },
+                    }
+                }
+            },
+            .Err(err) => {
+                if session_abort_requested(reg, actor_id.clone()) {
+                    return session_aborted_commit(session_id.clone(), request_id.clone(), input.clone(), round, added.clone())
+                }
+                let msg_text: str = "model error: ${err.message}".clone()
+                let payload: str = std.json.encode(SessionMessagePayload {
+                    session_id: session_id.clone(), request_id: request_id.clone(),
+                    role: "error", content: msg_text.clone(),
+                })
+                events.push(SessionTurnEvent { event: "session.error", payload })
+                return SessionCommit {
+                    request_id: request_id.clone(), input: input.clone(), status: "failed",
+                    reply: msg_text.clone(), tool_rounds: round, messages: added.clone(), events: events.clone(),
+                }
+            },
+        }
+    }
+    if session_abort_requested(reg, actor_id.clone()) {
+        return session_aborted_commit(session_id.clone(), request_id.clone(), input.clone(), round, added.clone())
+    }
+    let msg_text: str = "tool round limit reached"
+    return SessionCommit {
+        request_id: request_id.clone(), input: input.clone(), status: "failed",
+        reply: msg_text, tool_rounds: round, messages: added.clone(), events: events.clone(),
+    }
+}
+
+fn session_handler(reg: view std.sync.Mutex<SessionAbortRegistry>, agent: AgentDef, session_id: str, mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
     let state: SessionState = match decode_session_state(ctx.state.clone()) {
         .Ok(s) => s,
         .Err(e) => return .Err(durable.actors.ActorError.internal(e.message)),
@@ -270,6 +492,10 @@ fn session_handler(aborts: view std.sync.Mutex<Map<str, bool>>, agent: AgentDef,
         state.abort_requested = true
         state.status = "aborted"
         state.updated_at_ms = ctx.now_ms
+        let actor_id: str = session_actor_id(agent.name.clone(), session_id.clone())
+        if !session_abort_active(reg, actor_id.clone()) {
+            session_abort_clear(reg, actor_id.clone())
+        }
         ctx.set_state(std.json.encode(state.clone()))
         return .Ok(std.json.encode(session_snapshot(agent.name.clone(), session_id.clone(), state.clone())))
     }
@@ -298,145 +524,73 @@ fn session_handler(aborts: view std.sync.Mutex<Map<str, bool>>, agent: AgentDef,
         ctx.set_state(std.json.encode(state.clone()))
         return .Ok(std.json.encode(session_snapshot(agent.name.clone(), session_id.clone(), state.clone())))
     }
-    if ctx.method != "prompt" {
-        return .Err(durable.actors.ActorError.bad_value("unknown session method: ${ctx.method}"))
-    }
-    let prompt_parsed: Result<SessionPrompt, std.json.Bad> = try { std.json.decode<SessionPrompt>(ctx.input.clone())? }
-    let prompt: SessionPrompt = match prompt_parsed {
-        .Ok(p) => p,
-        .Err(_) => return .Err(durable.actors.ActorError.bad_value("invalid prompt payload")),
-    }
-    let actor_id: str = session_actor_id(agent.name.clone(), session_id.clone())
-    session_abort_clear(aborts, actor_id.clone())
-    state.status = "running"
-    state.abort_requested = false
-    let queued_steers: Vec<str> = state.pending_steers.clone()
-    state.pending_steers = []
-    if state.messages.len() == 0u64 && agent.system_prompt.len() > 0u64 {
-        session_push_message(mut state, LlmMessage.system(agent.system_prompt.clone()), ctx.now_ms)
-    }
-    for i in 0..queued_steers.len() {
-        session_push_message(mut state, LlmMessage.user(queued_steers[i].clone()), ctx.now_ms)
-    }
-    session_push_message(mut state, LlmMessage.user(prompt.input.clone()), ctx.now_ms)
-    let tools: Vec<LlmTool> = ToolExecutor.tools()
-    let max_rounds: u64 = if agent.max_turns > 0u64 { agent.max_turns } else { 4u64 }
-    let round: u64 = 0u64
-    while round < max_rounds {
-        if session_abort_requested(aborts, actor_id.clone()) {
-            return session_aborted_turn(mut state, mut ctx, agent.clone(), session_id.clone(), prompt.clone(), round)
+    if ctx.method == "begin_prompt" {
+        let prompt_parsed: Result<SessionPrompt, std.json.Bad> = try { std.json.decode<SessionPrompt>(ctx.input.clone())? }
+        let prompt: SessionPrompt = match prompt_parsed {
+            .Ok(p) => p,
+            .Err(_) => return .Err(durable.actors.ActorError.bad_value("invalid prompt payload")),
         }
-        round = round + 1u64
-        match llm_chat(agent.clone(), state.messages.clone(), tools.clone(), LlmRetry.default()) {
-            .Ok(reply) => {
-                if session_abort_requested(aborts, actor_id.clone()) {
-                    return session_aborted_turn(mut state, mut ctx, agent.clone(), session_id.clone(), prompt.clone(), round)
-                }
-                if reply.tool_calls.len() == 0u64 {
-                    session_push_message(mut state, LlmMessage.assistant(reply.content.clone()), ctx.now_ms)
-                    state.status = "completed"
-                    state.last_request_id = prompt.request_id.clone()
-                    state.last_reply = reply.content.clone()
-                    state.updated_at_ms = ctx.now_ms
-                    session_record_stamp(mut state, SessionRequestStamp {
-                        request_id: prompt.request_id.clone(), input_hash: durable.execution.input_hash(prompt.input.clone()),
-                        reply: reply.content.clone(), status: "completed", tool_rounds: round,
-                    })
-                    ctx.set_state(std.json.encode(state.clone()))
-                    let delta: str = std.json.encode(SessionDeltaPayload {
-                        session_id: session_id.clone(), request_id: prompt.request_id.clone(), delta: reply.content.clone(),
-                    })
-                    ctx.broadcast("session.delta", delta)
-                    let msg_payload: str = std.json.encode(SessionMessagePayload {
-                        session_id: session_id.clone(), request_id: prompt.request_id.clone(),
-                        role: "assistant", content: reply.content.clone(),
-                    })
-                    ctx.broadcast("session.message", msg_payload)
-                    return .Ok(session_turn_json(AgentSessionTurn {
-                        agent: agent.name.clone(), session_id: session_id.clone(), request_id: prompt.request_id.clone(),
-                        reply: reply.content.clone(), status: "completed", replayed: false, tool_rounds: round,
-                    }))
-                }
-                session_push_message(mut state, LlmMessage {
-                    role: "assistant", content: reply.content.clone(), tool_call_id: "",
-                    tool_name: "", tool_calls_json: reply.tool_calls_json.clone(),
-                }, ctx.now_ms)
-                for i in 0..reply.tool_calls.len() {
-                    let call: LlmToolCall = reply.tool_calls[i].clone()
-                    if session_abort_requested(aborts, actor_id.clone()) {
-                        for j in i..reply.tool_calls.len() {
-                            let skipped: LlmToolCall = reply.tool_calls[j].clone()
-                            session_push_message(mut state, LlmMessage.tool(skipped.id.clone(), skipped.name.clone(), "aborted"), ctx.now_ms)
-                        }
-                        return session_aborted_turn(mut state, mut ctx, agent.clone(), session_id.clone(), prompt.clone(), round)
-                    }
-                    match ToolExecutor.execute(session_id.clone(), call.clone()) {
-                        .Ok(output) => {
-                            session_push_message(mut state, LlmMessage.tool(call.id.clone(), call.name.clone(), output), ctx.now_ms)
-                        },
-                        .Err(err) => {
-                            let msg: str = "tool ${call.name} failed: ${err.message}".clone()
-                            session_push_message(mut state, LlmMessage.tool(call.id.clone(), call.name.clone(), msg.clone()), ctx.now_ms)
-                            state.status = "failed"
-                            state.last_request_id = prompt.request_id.clone()
-                            state.last_reply = msg.clone()
-                            state.updated_at_ms = ctx.now_ms
-                            session_record_stamp(mut state, SessionRequestStamp {
-                                request_id: prompt.request_id.clone(), input_hash: durable.execution.input_hash(prompt.input.clone()),
-                                reply: msg.clone(), status: "failed", tool_rounds: round,
-                            })
-                            ctx.set_state(std.json.encode(state.clone()))
-                            ctx.broadcast("session.error", std.json.encode(SessionMessagePayload {
-                                session_id: session_id.clone(), request_id: prompt.request_id.clone(),
-                                role: "error", content: msg.clone(),
-                            }))
-                            return .Ok(session_turn_json(AgentSessionTurn {
-                                agent: agent.name.clone(), session_id: session_id.clone(), request_id: prompt.request_id.clone(),
-                                reply: msg.clone(), status: "failed", replayed: false, tool_rounds: round,
-                            }))
-                        },
-                    }
-                }
-            },
-            .Err(err) => {
-                let msg: str = "model error: ${err.message}".clone()
-                state.status = "failed"
-                state.last_request_id = prompt.request_id.clone()
-                state.last_reply = msg.clone()
-                state.updated_at_ms = ctx.now_ms
-                session_record_stamp(mut state, SessionRequestStamp {
-                    request_id: prompt.request_id.clone(), input_hash: durable.execution.input_hash(prompt.input.clone()),
-                    reply: msg.clone(), status: "failed", tool_rounds: round,
-                })
-                ctx.set_state(std.json.encode(state.clone()))
-                ctx.broadcast("session.error", std.json.encode(SessionMessagePayload {
-                    session_id: session_id.clone(), request_id: prompt.request_id.clone(),
-                    role: "error", content: msg.clone(),
-                }))
-                return .Ok(session_turn_json(AgentSessionTurn {
-                    agent: agent.name.clone(), session_id: session_id.clone(), request_id: prompt.request_id.clone(),
-                    reply: msg.clone(), status: "failed", replayed: false, tool_rounds: round,
-                }))
-            },
+        let repeat_in_flight: bool = state.status == "running" && state.last_request_id == prompt.request_id
+        if !repeat_in_flight {
+            state.status = "running"
+            state.abort_requested = false
+            state.last_request_id = prompt.request_id.clone()
+            let queued_steers: Vec<str> = state.pending_steers.clone()
+            state.pending_steers = []
+            if state.messages.len() == 0u64 && agent.system_prompt.len() > 0u64 {
+                session_push_message(mut state, LlmMessage.system(agent.system_prompt.clone()), ctx.now_ms)
+            }
+            for i in 0..queued_steers.len() {
+                session_push_message(mut state, LlmMessage.user(queued_steers[i].clone()), ctx.now_ms)
+            }
+            session_push_message(mut state, LlmMessage.user(prompt.input.clone()), ctx.now_ms)
+            state.updated_at_ms = ctx.now_ms
         }
+        ctx.set_state(std.json.encode(state.clone()))
+        return .Ok("{}")
     }
-    if session_abort_requested(aborts, actor_id.clone()) {
-        return session_aborted_turn(mut state, mut ctx, agent.clone(), session_id.clone(), prompt.clone(), round)
+    if ctx.method == "commit_prompt" {
+        let parsed: Result<SessionCommit, std.json.Bad> = try { std.json.decode<SessionCommit>(ctx.input.clone())? }
+        let mut_outcome: SessionCommit = match parsed {
+            .Ok(c) => c,
+            .Err(_) => return .Err(durable.actors.ActorError.bad_value("invalid session commit payload")),
+        }
+        let actor_id: str = session_actor_id(agent.name.clone(), session_id.clone())
+        if session_abort_requested(reg, actor_id.clone()) && mut_outcome.status != "aborted" {
+            mut_outcome.status = "aborted"
+            mut_outcome.reply = "aborted"
+            let payload: str = std.json.encode(SessionMessagePayload {
+                session_id: session_id.clone(), request_id: mut_outcome.request_id.clone(),
+                role: "aborted", content: "aborted",
+            })
+            mut_outcome.events = [SessionTurnEvent { event: "session.aborted", payload }]
+        }
+        for i in 0..mut_outcome.messages.len() {
+            session_push_message(mut state, mut_outcome.messages[i].clone(), ctx.now_ms)
+        }
+        state.status = mut_outcome.status.clone()
+        state.abort_requested = false
+        state.last_request_id = mut_outcome.request_id.clone()
+        state.last_reply = mut_outcome.reply.clone()
+        state.updated_at_ms = ctx.now_ms
+        session_record_stamp(mut state, SessionRequestStamp {
+            request_id: mut_outcome.request_id.clone(),
+            input_hash: durable.execution.input_hash(mut_outcome.input.clone()),
+            reply: mut_outcome.reply.clone(),
+            status: mut_outcome.status.clone(),
+            tool_rounds: mut_outcome.tool_rounds,
+        })
+        ctx.set_state(std.json.encode(state.clone()))
+        for i in 0..mut_outcome.events.len() {
+            let ev: SessionTurnEvent = mut_outcome.events[i].clone()
+            ctx.broadcast(ev.event.clone(), ev.payload.clone())
+        }
+        return .Ok(session_turn_json(AgentSessionTurn {
+            agent: agent.name.clone(), session_id: session_id.clone(), request_id: mut_outcome.request_id.clone(),
+            reply: mut_outcome.reply.clone(), status: mut_outcome.status.clone(), replayed: false, tool_rounds: mut_outcome.tool_rounds,
+        }))
     }
-    let msg: str = "tool round limit reached"
-    state.status = "failed"
-    state.last_request_id = prompt.request_id.clone()
-    state.last_reply = msg.clone()
-    state.updated_at_ms = ctx.now_ms
-    session_record_stamp(mut state, SessionRequestStamp {
-        request_id: prompt.request_id.clone(), input_hash: durable.execution.input_hash(prompt.input.clone()),
-        reply: msg.clone(), status: "failed", tool_rounds: round,
-    })
-    ctx.set_state(std.json.encode(state.clone()))
-    .Ok(session_turn_json(AgentSessionTurn {
-        agent: agent.name.clone(), session_id: session_id.clone(), request_id: prompt.request_id.clone(),
-        reply: msg.clone(), status: "failed", replayed: false, tool_rounds: round,
-    }))
+    .Err(durable.actors.ActorError.bad_value("unknown session method: ${ctx.method}"))
 }
 
 fn session_ensure_def(mut actors: durable.actors.ActorSystem) -> Result<(), HostError> needs { std.sys.Fs } {
@@ -494,7 +648,7 @@ fn session_get_impl(mut st: HostState, agent_id: str, session_id: str) -> Result
     .Ok(session_snapshot(agent_id, session_id, state))
 }
 
-fn session_prompt_impl(mut st: HostState, aborts: view std.sync.Mutex<Map<str, bool>>, agent_id: str, session_id: str, request_id: str, input: str, now_ms: u64) -> Result<AgentSessionTurn, HostError> needs { std.sys.Fs, std.sys.Clock, ToolExecutor, http.Client } {
+fn session_prompt_begin(mut st: HostState, reg: view std.sync.Mutex<SessionAbortRegistry>, agent_id: str, session_id: str, request_id: str, input: str, now_ms: u64) -> Result<SessionPromptStart, HostError> needs { std.sys.Fs, std.sys.Clock } {
     let agent: AgentDef = match find_agent(st.agents.clone(), agent_id.clone()) {
         .Some(a) => a,
         .None => return .Err(HostError.not_found("agent not found: ${agent_id}")),
@@ -520,30 +674,85 @@ fn session_prompt_impl(mut st: HostState, aborts: view std.sync.Mutex<Map<str, b
                 reply: stamp.reply.clone(), status: stamp.status.clone(), replayed: true, tool_rounds: stamp.tool_rounds,
             }
             session_mirror_turn_from_state(mut st, agent_id.clone(), session_id.clone(), request_id.clone(), input.clone(), replay_turn.clone(), now_ms)?
-            return .Ok(replay_turn)
+            return .Ok(SessionPromptStart { replay: true, turn: replay_turn, messages: [], agent: agent.clone() })
         },
         .None => {},
     }
+    if !session_prompt_reserve(reg, actor_id.clone(), request_id.clone()) {
+        return .Err(HostError.conflict("session_busy", "session ${session_id} already has a prompt in flight"))
+    }
+    session_abort_clear(reg, actor_id.clone())
     let payload: str = std.json.encode(SessionPrompt { request_id: request_id.clone(), input: input.clone() })
-    let opts: durable.actors.CallOptions = durable.actors.CallOptions.with_key("session:${actor_id}:${request_id}".clone())
-    let result: durable.actors.ActorCallResult = match durable.actors.ActorSystem.call(mut st.actors, SESSION_ACTOR_TYPE.clone(), actor_id.clone(), "prompt", payload, now_ms, opts, { mut ctx: durable.actors.ActorCtx =>
-        let out: Result<str, durable.actors.ActorError> = session_handler(aborts, agent.clone(), session_id.clone(), mut ctx)
+    let result: durable.actors.ActorCallResult = match durable.actors.ActorSystem.call(mut st.actors, SESSION_ACTOR_TYPE.clone(), actor_id.clone(), "begin_prompt", payload, now_ms, durable.actors.CallOptions.default(), { mut ctx: durable.actors.ActorCtx =>
+        let out: Result<str, durable.actors.ActorError> = session_handler(reg, agent.clone(), session_id.clone(), mut ctx)
         match out {
             .Ok(v) => .Ok(v.clone()),
             .Err(e) => .Err(e.clone()),
         }
     }) {
         .Ok(r) => r,
-        .Err(e) => return .Err(host_error_from_actor(e)),
+        .Err(e) => {
+            session_prompt_release(reg, actor_id.clone())
+            return .Err(host_error_from_actor(e))
+        },
     }
     if !result.ok {
+        session_prompt_release(reg, actor_id.clone())
+        return .Err(HostError.upstream("session_error", result.error_message.clone()))
+    }
+    let now_state: SessionState = match durable.actors.ActorSystem.view(st.actors.clone(), SESSION_ACTOR_TYPE.clone(), actor_id.clone()) {
+        .Ok(v) => match decode_session_state(v.state.clone()) {
+            .Ok(s) => s,
+            .Err(e) => {
+                session_prompt_release(reg, actor_id.clone())
+                return .Err(e)
+            },
+        },
+        .Err(e) => {
+            session_prompt_release(reg, actor_id.clone())
+            return .Err(host_error_from_actor(e))
+        },
+    }
+    .Ok(SessionPromptStart {
+        replay: false,
+        turn: AgentSessionTurn {
+            agent: agent.name.clone(), session_id: session_id.clone(), request_id: request_id.clone(),
+            reply: "", status: "running", replayed: false, tool_rounds: 0u64,
+        },
+        messages: now_state.messages.clone(),
+        agent,
+    })
+}
+
+fn session_prompt_commit(mut st: HostState, reg: view std.sync.Mutex<SessionAbortRegistry>, agent: AgentDef, agent_id: str, session_id: str, request_id: str, input: str, commit: SessionCommit, now_ms: u64) -> Result<AgentSessionTurn, HostError> needs { std.sys.Fs, std.sys.Clock } {
+    let actor_id: str = session_actor_id(agent_id.clone(), session_id.clone())
+    let payload: str = std.json.encode(commit)
+    let result: durable.actors.ActorCallResult = match durable.actors.ActorSystem.call(mut st.actors, SESSION_ACTOR_TYPE.clone(), actor_id.clone(), "commit_prompt", payload, now_ms, durable.actors.CallOptions.default(), { mut ctx: durable.actors.ActorCtx =>
+        let out: Result<str, durable.actors.ActorError> = session_handler(reg, agent.clone(), session_id.clone(), mut ctx)
+        match out {
+            .Ok(v) => .Ok(v.clone()),
+            .Err(e) => .Err(e.clone()),
+        }
+    }) {
+        .Ok(r) => r,
+        .Err(e) => {
+            session_prompt_release(reg, actor_id.clone())
+            return .Err(host_error_from_actor(e))
+        },
+    }
+    if !result.ok {
+        session_prompt_release(reg, actor_id.clone())
         return .Err(HostError.upstream("session_error", result.error_message.clone()))
     }
     let turn: Result<AgentSessionTurn, std.json.Bad> = try { std.json.decode<AgentSessionTurn>(result.output.clone())? }
     let parsed: AgentSessionTurn = match turn {
         .Ok(t) => t,
-        .Err(_) => return .Err(HostError.internal("session turn is corrupt")),
+        .Err(_) => {
+            session_prompt_release(reg, actor_id.clone())
+            return .Err(HostError.internal("session turn is corrupt"))
+        },
     }
+    session_prompt_release(reg, actor_id.clone())
     session_mirror_turn_from_state(mut st, agent_id.clone(), session_id.clone(), request_id.clone(), input.clone(), parsed.clone(), now_ms)?
     .Ok(parsed)
 }
@@ -568,7 +777,7 @@ fn session_mirror_turn_from_state(mut st: HostState, agent_id: str, session_id: 
     session_mirror_turn(root, actor_id, request_id, input, turn, messages, now_ms)
 }
 
-fn session_command_impl(mut st: HostState, aborts: view std.sync.Mutex<Map<str, bool>>, agent_id: str, session_id: str, method: str, payload: str, now_ms: u64) -> Result<AgentSessionSnapshot, HostError> needs { std.sys.Fs, std.sys.Clock, ToolExecutor, http.Client } {
+fn session_command_impl(mut st: HostState, reg: view std.sync.Mutex<SessionAbortRegistry>, agent_id: str, session_id: str, method: str, payload: str, now_ms: u64) -> Result<AgentSessionSnapshot, HostError> needs { std.sys.Fs } {
     let agent: AgentDef = match find_agent(st.agents.clone(), agent_id.clone()) {
         .Some(a) => a,
         .None => return .Err(HostError.not_found("agent not found: ${agent_id}")),
@@ -576,7 +785,7 @@ fn session_command_impl(mut st: HostState, aborts: view std.sync.Mutex<Map<str, 
     session_ensure_def(mut st.actors)?
     let actor_id: str = session_actor_id(agent_id.clone(), session_id.clone())
     let result: durable.actors.ActorCallResult = match durable.actors.ActorSystem.call(mut st.actors, SESSION_ACTOR_TYPE.clone(), actor_id, method.clone(), payload, now_ms, durable.actors.CallOptions.default(), { mut ctx: durable.actors.ActorCtx =>
-        let out: Result<str, durable.actors.ActorError> = session_handler(aborts, agent.clone(), session_id.clone(), mut ctx)
+        let out: Result<str, durable.actors.ActorError> = session_handler(reg, agent.clone(), session_id.clone(), mut ctx)
         match out {
             .Ok(v) => .Ok(v.clone()),
             .Err(e) => .Err(e.clone()),
@@ -595,13 +804,15 @@ fn session_command_impl(mut st: HostState, aborts: view std.sync.Mutex<Map<str, 
     }
 }
 
-fn session_spawn_impl(mut st: HostState, aborts: view std.sync.Mutex<Map<str, bool>>, agent_id: str, session_id: str, child_agent: str, child_session: str, request_id: str, input: str, now_ms: u64) -> Result<AgentSessionTurn, HostError> needs { std.sys.Fs, std.sys.Clock, ToolExecutor, http.Client } {
-    let _parent: AgentSessionSnapshot = session_get_impl(mut st, agent_id.clone(), session_id.clone())?
-    let _child_agent: AgentDef = match find_agent(st.agents.clone(), child_agent.clone()) {
-        .Some(a) => a,
-        .None => return .Err(HostError.not_found("agent not found: ${child_agent}")),
+fn session_spawn_check(mut st: HostState, agent_id: str, session_id: str, child_agent: str) -> Result<(), HostError> needs { std.sys.Fs } {
+    let _parent: AgentSessionSnapshot = session_get_impl(mut st, agent_id, session_id)?
+    match find_agent(st.agents.clone(), child_agent.clone()) {
+        .Some(_) => .Ok(()),
+        .None => .Err(HostError.not_found("agent not found: ${child_agent}")),
     }
-    let turn: AgentSessionTurn = session_prompt_impl(mut st, aborts, child_agent.clone(), child_session.clone(), request_id, input, now_ms)?
+}
+
+fn session_spawn_attach(mut st: HostState, reg: view std.sync.Mutex<SessionAbortRegistry>, agent_id: str, session_id: str, child_agent: str, child_session: str, now_ms: u64) -> Result<(), HostError> needs { std.sys.Fs } {
     let label: str = session_actor_id(child_agent.clone(), child_session.clone())
     let attach: str = std.json.encode(SessionChildAttach { label: label.clone() })
     let opts: durable.actors.CallOptions = durable.actors.CallOptions.with_key("session-child:${session_actor_id(agent_id.clone(), session_id.clone())}:${label}".clone())
@@ -611,7 +822,7 @@ fn session_spawn_impl(mut st: HostState, aborts: view std.sync.Mutex<Map<str, bo
         .None => return .Err(HostError.not_found("agent not found: ${agent_id}")),
     }
     let attach_result: durable.actors.ActorCallResult = match durable.actors.ActorSystem.call(mut st.actors, SESSION_ACTOR_TYPE.clone(), parent_actor, "attach_child", attach, now_ms, opts, { mut ctx: durable.actors.ActorCtx =>
-        let out: Result<str, durable.actors.ActorError> = session_handler(aborts, parent_agent.clone(), session_id.clone(), mut ctx)
+        let out: Result<str, durable.actors.ActorError> = session_handler(reg, parent_agent.clone(), session_id.clone(), mut ctx)
         match out {
             .Ok(v) => .Ok(v.clone()),
             .Err(e) => .Err(e.clone()),
@@ -623,5 +834,5 @@ fn session_spawn_impl(mut st: HostState, aborts: view std.sync.Mutex<Map<str, bo
     if !attach_result.ok {
         return .Err(HostError.upstream("session_error", attach_result.error_message.clone()))
     }
-    .Ok(turn)
+    .Ok(())
 }

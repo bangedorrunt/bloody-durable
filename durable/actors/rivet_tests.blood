@@ -234,6 +234,10 @@ fn ev_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
         ctx.broadcast("room", "hello")
         return .Ok("sent")
     }
+    if ctx.method == "direct" {
+        ctx.send_event("conn-1", "room", "direct")
+        return .Ok("sent")
+    }
     .Ok(ctx.state.clone())
 }
 
@@ -275,9 +279,12 @@ test "connections, events and connect hooks store per connection queues" {
         let _conn2: ConnectionRecord = ActorRuntime.connect(mut rt, "Room", a.actor_id.clone(), "conn-2", "auth", 60u64)?
         let _sent2: ActorCallResult = a.action(mut rt, "emit", "", 70u64, CallOptions.default(), ev_handler)?
         assert ActorRuntime.events_for(rt.clone(), "conn-2").len() == 1u64
+        let _direct: ActorCallResult = a.action(mut rt, "direct", "", 75u64, CallOptions.default(), ev_handler)?
+        assert ActorRuntime.events_for(rt.clone(), "actor:Room:${a.actor_id.clone()}".clone()).len() == 1u64
         let gone: bool = ActorRuntime.destroy_actor(mut rt, "Room", a.actor_id.clone(), 80u64)?
         assert gone
         assert ActorRuntime.events_for(rt.clone(), "conn-2").len() == 0u64
+        assert ActorRuntime.events_for(rt.clone(), "actor:Room:${a.actor_id.clone()}".clone()).len() == 0u64
     }
 }
 
@@ -315,6 +322,34 @@ test "fired schedules prune terminal history" {
             let _f: Vec<ActorCallResult> = ActorRuntime.tick(mut rt, t + 599u64, cron_handler)?
         }
         assert rt.sys.schedules.len() == MAX_TERMINAL_SCHEDULES
+    }
+}
+
+fn schedule_cap_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "sched" {
+        let first: str = ctx.schedule_after(100u64, "noop", "")
+        let second: str = ctx.schedule_at(200u64, "noop", "")
+        if first.len() > 0u64 && second.len() == 0u64 {
+            return .Ok("one")
+        }
+        return .Ok("bad")
+    }
+    .Ok(ctx.state.clone())
+}
+
+test "ctx schedule helpers enforce max_schedules" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let opts: ActorOptions = ActorOptions { max_schedules: 1u64, max_queue_size: 1000u64, max_queue_message_size: 65536u64, parallel_actions: true }
+        let def: ActorDef = ActorDef { actor_type: "SchedCap", initial_state: "0", options: opts, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior.actions(schedule_cap_handler))?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "SchedCap", ["cap"], "", 10u64)?
+        let first: ActorCallResult = a.action(mut rt, "sched", "", 20u64, CallOptions.default(), schedule_cap_handler)?
+        assert first.ok && first.output.clone() == "one"
+        assert ActorRuntime.scheduled_for(rt.clone(), "SchedCap", a.actor_id.clone()).len() == 1u64
+        let second: ActorCallResult = a.action(mut rt, "sched", "", 30u64, CallOptions.default(), schedule_cap_handler)?
+        assert second.ok && second.output.clone() == "bad"
+        assert ActorRuntime.scheduled_for(rt, "SchedCap", a.actor_id.clone()).len() == 1u64
     }
 }
 
