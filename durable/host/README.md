@@ -96,7 +96,7 @@ A full runnable server is in
 | `GET /webhooks/{name}/{promise_id}` | `200` `PromiseRecord`, `404` unknown promise |
 | `POST /agents/{agent_id}/sessions/{session_id}/prompt` | `200` `AgentSessionTurn`; `400` bad input; `401` auth; `409` `history_diverged`; `502` session error |
 | `POST /agents/{agent_id}/sessions/{session_id}/steer` | `200` `AgentSessionSnapshot` |
-| `POST /agents/{agent_id}/sessions/{session_id}/abort` | `200` `AgentSessionSnapshot`, status `aborted` |
+| `POST /agents/{agent_id}/sessions/{session_id}/abort` | `200` `AgentSessionSnapshot`, status `aborted`; stops a running prompt before its next round |
 | `POST /agents/{agent_id}/sessions/{session_id}/children` | `200` child `AgentSessionTurn`, `400` bad JSON, `404` missing parent or agent |
 | `GET /agents/{agent_id}/sessions/{session_id}` | `200` `AgentSessionSnapshot`, `404` missing session or agent |
 | `POST /agents/{agent_id}/runs/{run_id}/turns/{turn}` | `200` `AgentTurn`, `400` bad turn, `401` auth, `409` turn limit/gap/divergence, `502` model error |
@@ -119,9 +119,14 @@ and `<root>/actors/<type>/<id>.sqlite`). Session prompts also insert rows into
   issuance, per-actor policy, tenant isolation, or custom CORS policy.
 - Actor call input is the raw request body string. JSON fields are not
   extracted.
-- Sessions run one prompt at a time. Abort updates the snapshot status but does
-  not stop a prompt call in flight. Session history grows without a cap; the
-  64 request stamps bound only replay records.
+- Sessions run one prompt at a time. Abort sets a shared flag and updates the
+  snapshot; a running prompt stops before its next model or tool round, but an
+  HTTP model call already in flight must return first.
+- Session state is bounded: 256 messages (system message preserved), 64 queued
+  steers, 64 child links, and 64 request stamps. New entries push out the
+  oldest; a replay also repairs a missing SQLite mirror row.
+- Host routes drain queued actor events in batches of 128 until the queue is
+  empty or a projection fails.
 - Legacy agent turns call one chat completions endpoint per turn. LLM helpers
   add retries, structured output, and tool loops, but there is no token
   streaming, MCP client, sandbox, code generator, or hosted control plane.
@@ -139,4 +144,5 @@ blood test durable.host
 The tests cover actor calls, views, history, idempotency keys, errors, webhook
 completion and actor resume, bearer auth, tick/fork/delete, restart reload,
 actor-scoped stream auth and projection, session replay/divergence/steer/abort/
-child spawn/SQLite mirror/tool loop, and the LLM helpers in `llm_tests.blood`.
+child spawn/SQLite mirror/tool loop, session caps and replay mirror repair,
+multi-batch projection drain, and the LLM helpers in `llm_tests.blood`.

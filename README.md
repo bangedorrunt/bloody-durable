@@ -180,6 +180,8 @@ host-driven time and event projection. Sessions use
 replays the turn), `/steer`, `/abort`, `/children`, and
 `GET /agents/{agent_id}/sessions/{session_id}`. A `ToolExecutor` layer
 supplies tools; failed tool calls and model errors return events. Session
+state is bounded to 256 messages, 64 queued steers, and 64 child links, and
+abort stops a running prompt before its next model or tool round. Session
 deltas and messages project to `actors/{type}/{id}/events` and
 `actors/AgentSession/<agent>:<session>/session.delta` or `session.message`.
 Actor-scoped streams require auth and an existing actor when configured. A

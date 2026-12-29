@@ -387,6 +387,12 @@ test "agent session persists turns, replays, steers, spawns children and streams
             let replay: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/s1/prompt").header("Idempotency-Key", "r1").body_text("hello"))
             assert replay.status == 200u16 && std.text.contains(replay.body_text()?, "\"replayed\":true")
             assert http.ClientStubCtrl.request_count() == 1u64
+            let _deleted: i64 = durable.actors.actor_exec("/host-sessions", "AgentSession", "echo:s1", "DELETE FROM session_turns", [])?
+            let repaired: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/s1/prompt").header("Idempotency-Key", "r1").body_text("hello"))
+            assert repaired.status == 200u16 && std.text.contains(repaired.body_text()?, "\"replayed\":true")
+            assert http.ClientStubCtrl.request_count() == 1u64
+            let repaired_rows: i64 = durable.actors.actor_scalar_i64("/host-sessions", "AgentSession", "echo:s1", "SELECT COUNT(*) FROM session_turns", [])?
+            assert repaired_rows == 1i64
             let diverge: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/s1/prompt").header("Idempotency-Key", "r1").body_text("changed"))
             assert diverge.status == 409u16 && std.text.contains(diverge.body_text()?, "history_diverged")
             let snap: http.TestRes = http.call_exchange(http.TestReq.get("/agents/echo/sessions/s1"))
@@ -408,6 +414,8 @@ test "agent session persists turns, replays, steers, spawns children and streams
             assert turns == 1i64
             let abort: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/s1/abort"))
             assert abort.status == 200u16 && std.text.contains(abort.body_text()?, "\"status\":\"aborted\"")
+            let after_abort: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/s1/prompt").header("Idempotency-Key", "r2").body_text("again"))
+            assert after_abort.status == 200u16 && std.text.contains(after_abort.body_text()?, "\"status\":\"completed\"")
         }
         provide {
             HostCounterHandler,
@@ -423,6 +431,72 @@ test "agent session persists turns, replays, steers, spawns children and streams
             assert replay.status == 200u16 && std.text.contains(replay.body_text()?, "\"replayed\":true")
             assert http.ClientStubCtrl.request_count() == 0u64
         }
+    }
+}
+
+test "session message history and steering keep bounded newest state" {
+    let raw: Vec<LlmMessage> = [
+        LlmMessage.system("sys"),
+        LlmMessage.user("u1"),
+        LlmMessage.assistant("a1"),
+        LlmMessage.user("u2"),
+        LlmMessage.assistant("a2"),
+    ]
+    let trimmed: Vec<LlmMessage> = session_trim_messages(raw, 3u64)
+    assert trimmed.len() == 3u64
+    assert trimmed[0].role.clone() == "system" && trimmed[1].content.clone() == "u2" && trimmed[2].content.clone() == "a2"
+    provide {
+        HostCounterHandler,
+        ToolExecutor.Empty,
+        ActorHost.New("", "http://local", [host_agent_def()], .None),
+        HostExchange,
+        durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+        http.Client.Stub(model_stub_config()),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        let last: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/steer-cap/steer").body_text("steer-0"))
+        assert last.status == 200u16
+        for i in 1..70u64 {
+            let step: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/steer-cap/steer").body_text("steer-${i}"))
+            assert step.status == 200u16
+            if i == 69u64 {
+                let step_body: str = step.body_text()?
+                let parsed: Result<AgentSessionSnapshot, std.json.Bad> = try { std.json.decode<AgentSessionSnapshot>(step_body)? }
+                match parsed {
+                    .Ok(snap) => {
+                        assert snap.pending_steers.len() == MAX_SESSION_PENDING_STEERS
+                        assert snap.pending_steers[0].clone() == "steer-6" && snap.pending_steers[63].clone() == "steer-69"
+                    },
+                    .Err(_) => { assert false }
+                }
+            }
+        }
+    }
+}
+
+test "host projects every queued actor event batch in one host route" {
+    provide {
+        HostCounterHandler,
+        ToolExecutor.Empty,
+        ActorHost.New("", "http://local", [], .None),
+        HostExchange,
+        durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        ActorHost.register(host_counter_def())?
+        for i in 0..140u64 {
+            let r: durable.actors.ActorCallResult = ActorHost.call("Counter", "a1", "emit", "msg-${i}".clone(), durable.actors.CallOptions.default(), 100u64 + i)?
+            assert r.ok
+        }
+        let view: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1"))
+        assert view.status == 200u16
+        let projected: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1/streams/events"))
+        assert projected.status == 200u16
+        let body: str = projected.body_text()?
+        assert std.text.contains(body.clone(), "msg-0") && std.text.contains(body.clone(), "msg-139")
     }
 }
 

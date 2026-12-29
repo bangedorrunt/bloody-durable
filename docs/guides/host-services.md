@@ -102,7 +102,7 @@ projection cursor.
 | `GET /agents/{agent_id}/runs/{run_id}` | Return the recorded turns of a legacy run. |
 | `POST /agents/{agent_id}/sessions/{session_id}/prompt` | Run or replay one session turn. The body is the prompt text. `Idempotency-Key` sets the request id; the default is the input hash. |
 | `POST /agents/{agent_id}/sessions/{session_id}/steer` | Queue a steering message for the next prompt. The body is the message. |
-| `POST /agents/{agent_id}/sessions/{session_id}/abort` | Mark the session aborted and return its snapshot. |
+| `POST /agents/{agent_id}/sessions/{session_id}/abort` | Set the session abort flag, mark the snapshot aborted, and return it. A running prompt stops before its next model or tool round. |
 | `POST /agents/{agent_id}/sessions/{session_id}/children` | Spawn or replay a child session from JSON `AgentSessionSpawn`. |
 | `GET /agents/{agent_id}/sessions/{session_id}` | Return `AgentSessionSnapshot` or `404`. |
 | Stream methods on `/*path` | Delegate to `durable.stream.exchange_handle`, including `/actors/{type}/{id}/streams/...` path mapping. Actor-scoped paths require an existing actor and pass bearer auth when configured. |
@@ -143,9 +143,12 @@ so the same turn can be retried.
 An agent session is a durable actor of type `AgentSession`. Its actor id is
 `<agent_id>:<session_id>`. The actor stores the system message, user and
 assistant messages, tool messages, queued steers, child links, and up to 64
-request stamps. A repeated request id with the same input returns the stored
-reply with `replayed: true` and makes no model call. A repeated request id with
-different input returns `409 history_diverged`.
+request stamps. Session state is bounded: at most 256 messages (the system
+message stays at the front), 64 queued steers, and 64 child links; new entries
+push out the oldest. A repeated request id with the same input returns the
+stored reply with `replayed: true` and makes no model call. A repeated request
+id with different input returns `409 history_diverged`. A replay also rewrites
+the SQLite `session_turns` row when the first mirror write failed.
 
 A `ToolExecutor` layer supplies the model-visible tool list and runs one tool
 call. It can use any service it needs, including `http.ClientStubCtrl` in tests.
@@ -174,19 +177,24 @@ or model error stores a failed turn, records a stamp, and broadcasts
 
 Actor events project into streams on the same exchange. Each event goes to
 `actors/<type>/<actor_id>/events` and to
-`actors/<type>/<actor_id>/<event>` when the event name is not `events`. For a
-session, read `/actors/AgentSession/<agent>:<session>/streams/events` or
+`actors/<type>/<actor_id>/<event>` when the event name is not `events`. Host
+routes drain queued actor events in batches of 128 until the queue is empty or
+a projection fails. For a session, read
+`/actors/AgentSession/<agent>:<session>/streams/events` or
 `/streams/session.delta`. The event body is JSON with `seq`, `actor_type`,
 `actor_id`, `event`, `payload`, `conn_id`, and `at_ms`. `Stream-Seq` uses a
 zero-padded event sequence, so a repeated route call does not append the same
 event twice.
 
-Steering queues a message for the next prompt. Abort marks the snapshot
-`aborted`; a prompt runs as one actor call, so abort does not stop a call that
-is already in flight. Child spawn requires the parent session to exist. It
-prompts the child agent, then links `<child_agent>:<child_session>` into the
-parent `children` list. With a file root, each prompt also updates the
-`session_turns` table in the session actor SQLite database.
+Steering queues a message for the next prompt. Abort sets a shared flag and
+marks the snapshot `aborted`. A running prompt checks the flag before each
+model call, after each model reply, and inside the tool loop, then stops and
+records status `aborted`. It cannot cancel an HTTP model call already in
+flight. A new prompt clears the flag and includes any queued steers. Child
+spawn requires the parent session to exist. It prompts the child agent, then
+links `<child_agent>:<child_session>` into the parent `children` list. With a
+file root, each prompt also updates the `session_turns` table in the session
+actor SQLite database.
 
 ## LLM helpers
 
@@ -272,9 +280,10 @@ agent, and Durable Streams on the same exchange.
 - Agent sessions run one prompt at a time and return one final reply. Deltas
   are event broadcasts, not token-by-token streaming. There is no MCP client,
   sandbox, code generator, or hosted deployment control plane.
-- Session state is actor state JSON. History grows with every turn; the 64
-  request stamps bound only replay records. The session SQLite mirror stores
-  one row per prompt and needs a file root.
+- Session state is actor state JSON. It keeps at most 256 messages, 64 queued
+  steers, 64 child links, and 64 request stamps. The session SQLite mirror
+  stores one row per prompt and needs a file root. Abort is cooperative between
+  model and tool rounds; it cannot cancel an HTTP model request in flight.
 - `ToolExecutor` is one global layer, not per agent. A tool call can mutate
   outside state; make tools idempotent if callers may retry a failed prompt.
 - The legacy agent journal uses `durable.execution.Engine`, so it needs
@@ -290,8 +299,9 @@ blood test durable.host
 
 The tests cover actor calls, views, history, idempotency keys, errors,
 webhook completion and actor resume, bearer auth, tick/fork/delete routes,
-restart reload, agent sessions (replay, divergence, steering, abort, child
-spawn, SQLite mirror, delta projection), tool loops through `ToolExecutor`,
+restart reload, agent sessions (replay, divergence, steering caps, abort, child
+spawn, SQLite mirror repair, delta projection, multi-batch projection drain),
+tool loops through `ToolExecutor`,
 actor-scoped stream auth and existence checks, plus backoff, structured
 output, retries, direct tool loops, and journaled tool replay in
 `llm_tests.blood`.

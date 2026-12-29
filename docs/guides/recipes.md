@@ -84,8 +84,10 @@ curl -X POST http://127.0.0.1:8081/agents/echo/sessions/s1/children \
 
 Repeat the same `Idempotency-Key` and input to replay without a model call.
 Change the input for the same key to get `409 history_diverged`. Use `/abort`
-to mark the snapshot aborted. The session broadcasts delta, message, and error
-events; `HostExchange` projects them to actor streams. See
+to stop a running prompt before its next model or tool round and mark the
+snapshot aborted. The session keeps at most 256 messages and 64 queued steers,
+dropping the oldest. It broadcasts delta, message, and error events;
+`HostExchange` projects them to actor streams. See
 [Host services guide: agent sessions](host-services.md#agent-sessions).
 
 ## Human-in-the-loop approval

@@ -367,29 +367,46 @@ fn append_projected_stream(path: str, body: str, seq_text: str, now_ms: u64) -> 
 }
 
 fn project_actor_events(now_ms: u64) needs { ActorHost, durable.stream.DurableStreamsShared, std.sys.Clock, std.sys.Fs } {
-    let pending: Vec<durable.actors.EventRecord> = ActorHost.pending_events(64u64)
-    let last_seq: u64 = 0u64
-    for i in 0..pending.len() {
-        let ev: durable.actors.EventRecord = pending[i].clone()
-        let projected: ProjectedActorEvent = ProjectedActorEvent {
-            seq: ev.seq, actor_type: ev.actor_type.clone(), actor_id: ev.actor_id.clone(),
-            event: ev.event.clone(), payload: ev.payload.clone(), conn_id: ev.conn_id.clone(), at_ms: ev.at_ms,
-        }
-        let body: str = std.json.encode(projected)
-        let seq_text: str = zero_pad_seq(ev.seq)
-        let base: str = "actors/${ev.actor_type}/${ev.actor_id}"
-        if !append_projected_stream("${base}/events".clone(), body.clone(), seq_text.clone(), now_ms) {
+    let batch: u64 = 128u64
+    let rounds: u64 = 0u64
+    loop {
+        rounds = rounds + 1u64
+        if rounds > 64u64 {
             break
         }
-        if ev.event != "events" {
-            if !append_projected_stream("${base}/${ev.event}".clone(), body.clone(), seq_text.clone(), now_ms) {
+        let pending: Vec<durable.actors.EventRecord> = ActorHost.pending_events(batch)
+        if pending.len() == 0u64 {
+            break
+        }
+        let last_seq: u64 = 0u64
+        let failed: bool = false
+        for i in 0..pending.len() {
+            let ev: durable.actors.EventRecord = pending[i].clone()
+            let projected: ProjectedActorEvent = ProjectedActorEvent {
+                seq: ev.seq, actor_type: ev.actor_type.clone(), actor_id: ev.actor_id.clone(),
+                event: ev.event.clone(), payload: ev.payload.clone(), conn_id: ev.conn_id.clone(), at_ms: ev.at_ms,
+            }
+            let body: str = std.json.encode(projected)
+            let seq_text: str = zero_pad_seq(ev.seq)
+            let base: str = "actors/${ev.actor_type}/${ev.actor_id}"
+            if !append_projected_stream("${base}/events".clone(), body.clone(), seq_text.clone(), now_ms) {
+                failed = true
                 break
             }
+            if ev.event != "events" {
+                if !append_projected_stream("${base}/${ev.event}".clone(), body.clone(), seq_text.clone(), now_ms) {
+                    failed = true
+                    break
+                }
+            }
+            last_seq = ev.seq
         }
-        last_seq = ev.seq
-    }
-    if last_seq > 0u64 {
-        let _ = ActorHost.mark_events_projected(last_seq)
+        if last_seq > 0u64 {
+            let _ = ActorHost.mark_events_projected(last_seq)
+        }
+        if failed || pending.len() < batch {
+            break
+        }
     }
 }
 
