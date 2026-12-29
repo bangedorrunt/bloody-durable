@@ -313,6 +313,7 @@ pub fn ActorSystem.load(mut sys: ActorSystem) -> Result<(), ActorError> needs { 
 }
 
 pub fn ActorSystem.save(mut e: ActorSystem) -> Result<(), ActorError> needs { std.sys.Fs } {
+    e.schedules = trim_terminal_schedules(e.schedules.clone(), MAX_TERMINAL_SCHEDULES)
     let root: str = match e.root {
         .Some(r) => r,
         .None => return .Ok(()),
@@ -431,6 +432,30 @@ fn trim_events(list: Vec<EventRecord>, max_len: u64) -> Vec<EventRecord> {
 fn push_completed(mut rec: ActorRecord, call: CompletedCall) {
     rec.completed.push(call.clone())
     rec.completed = trim_completed(rec.completed.clone(), MAX_COMPLETED_CALLS)
+}
+
+fn trim_terminal_schedules(list: Vec<ScheduledCall>, max_len: u64) -> Vec<ScheduledCall> {
+    let terminal: u64 = 0u64
+    for i in 0..list.len() {
+        if !list[i].phase.can_fire() {
+            terminal = terminal + 1u64
+        }
+    }
+    if terminal <= max_len {
+        return list.clone()
+    }
+    let drop_count: u64 = terminal - max_len
+    let dropped: u64 = 0u64
+    let kept: Vec<ScheduledCall> = []
+    for i in 0..list.len() {
+        let s: ScheduledCall = list[i].clone()
+        if !s.phase.can_fire() && dropped < drop_count {
+            dropped = dropped + 1u64
+            continue
+        }
+        kept.push(s)
+    }
+    kept
 }
 
 fn trim_completed(list: Vec<CompletedCall>, max_len: u64) -> Vec<CompletedCall> {
@@ -2546,7 +2571,9 @@ pub fn ActorRuntime.destroy_actor(mut rt: ActorRuntime, actor_type: str, actor_i
     let conns: Vec<ConnectionRecord> = []
     for i in 0..rt.sys.connections.len() {
         let c: ConnectionRecord = rt.sys.connections[i].clone()
-        if !(c.actor_type == actor_type && c.actor_id == actor_id) {
+        if c.actor_type == actor_type && c.actor_id == actor_id {
+            let _dropped_events: Option<Vec<EventRecord>> = rt.sys.connection_events.remove(c.id.clone())
+        } else {
             conns.push(c)
         }
     }
@@ -2631,6 +2658,9 @@ pub fn ActorRuntime.connect(mut rt: ActorRuntime, actor_type: str, actor_id: str
     if connection_by_id(rt.sys, conn_id.clone()) is .Some(_) {
         return .Err(ActorError.conflict("connection already exists: ${conn_id}"))
     }
+    if rt.sys.connections.len() >= MAX_CONNECTIONS {
+        return .Err(ActorError.refused("connection limit reached"))
+    }
     let hooked: ActorRecord = woken.clone()
     if rt.behaviors.lookup_str(actor_type.clone()) is .Some(behavior) {
         let hook0: fn(mut ActorCtx, str) -> Result<(), ActorError> = behavior.on_before_connect
@@ -2686,6 +2716,7 @@ pub fn ActorRuntime.disconnect(mut rt: ActorRuntime, conn_id: str, now_ms: u64) 
         }
     }
     rt.sys.connections = rest
+    let _dropped_events: Option<Vec<EventRecord>> = rt.sys.connection_events.remove(conn_id)
     ActorRuntime.save(mut rt)?
     .Ok(true)
 }

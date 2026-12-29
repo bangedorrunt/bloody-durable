@@ -9,6 +9,7 @@ pub const SESSION_SPAWN_ROUTE: u32 = 116u32
 pub const MAX_SESSION_MESSAGES: u64 = 256u64
 pub const MAX_SESSION_PENDING_STEERS: u64 = 64u64
 pub const MAX_SESSION_CHILDREN: u64 = 64u64
+pub const MAX_SESSION_MIRROR_TURNS: u64 = 256u64
 
 /// Tool seam for agent sessions. A layer supplies the model-visible tool list
 /// and executes one tool call for a session.
@@ -464,7 +465,12 @@ fn session_mirror_turn(root: str, actor_id: str, request_id: str, input: str, tu
         durable.actors.SqlValue.text(std.json.encode(messages)),
         durable.actors.SqlValue.int(now_ms.to_i64()),
     ]
-    match durable.actors.actor_exec(root, SESSION_ACTOR_TYPE.clone(), actor_id, sql, params) {
+    match durable.actors.actor_exec(root.clone(), SESSION_ACTOR_TYPE.clone(), actor_id.clone(), sql, params) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(host_error_from_actor(e)),
+    }
+    let prune: str = "DELETE FROM session_turns WHERE request_id NOT IN (SELECT request_id FROM session_turns ORDER BY at_ms DESC, rowid DESC LIMIT ${MAX_SESSION_MIRROR_TURNS})"
+    match durable.actors.actor_exec(root, SESSION_ACTOR_TYPE.clone(), actor_id, prune, []) {
         .Ok(_) => .Ok(()),
         .Err(e) => .Err(host_error_from_actor(e)),
     }

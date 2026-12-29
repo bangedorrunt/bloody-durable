@@ -163,7 +163,8 @@ Inside an action, `ctx.broadcast(event, payload)` sends an event to every
 connection on the actor. `ctx.send_event(conn_id, event, payload)` targets one
 connection. The runtime stores emitted events in the actor event log and in
 each target connection queue. `events_for(rt, conn_id)` reads a connection
-queue. Connections and event queues persist in the actor snapshot.
+queue. Connections and event queues persist in the actor snapshot. Disconnect
+and destroy remove the connection event queue.
 
 `deliver_connection_event(rt, conn_id, event, payload, now_ms, handler)` sends
 a client event to the actor. When the behavior has `on_event`, the hook runs
@@ -273,7 +274,8 @@ bundle files, lazy fork, transaction, and read-only cache.
 - Idempotency stamps and completed calls are bounded (2048 completed calls,
   64 session request stamps). Actor events cap at 4096, connection events at
   4096, cache entries at 256, stored oplog entries at 2048, and cron history
-  at 100. Older entries drop first.
+  at 100. Pending workflow signals cap at 256, connections at 1024, and
+  terminal schedule records at 256. Older entries drop first.
 - `ActorOptions` enforces four limits: `max_schedules`, `max_queue_size`,
   `max_queue_message_size`, and `parallel_actions`.
 - Promise URLs are local strings. `durable.host` serves webhook completion.

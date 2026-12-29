@@ -11,7 +11,7 @@ Run the fast checks before sending a change.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check                 # typecheck and sync the workspace
-blood test                  # all 529 workspace tests
+blood test                  # all 532 workspace tests
 blood test durable.stream   # package-specific
 blood test durable.execution
 blood test durable.workflow
@@ -37,14 +37,14 @@ if a package-specific run reports no tests.
 | `durable.stream` | 143 | `engine_tests.blood`, `durable_io_tests.blood`, `server_tests.blood`, `verify_tests.blood`, `regression_tests.blood`, `ws_tests.blood` |
 | `durable.execution` | 104 | `engine_tests.blood`, `runtime_tests.blood`, `cron_tests.blood`, `state_tests.blood`, `verify_tests.blood`, `regression_tests.blood` |
 | `durable.workflow` | 20 | `workflow_tests.blood`, `verify_tests.blood`, `regression_tests.blood` |
-| `durable.actors` | 62 | `actors_tests.blood`, `rivet_tests.blood`, `verify_tests.blood` |
-| `durable.host` | 19 | `host_tests.blood` (12), `llm_tests.blood` (6) |
+| `durable.actors` | 67 | `actors_tests.blood`, `rivet_tests.blood`, `verify_tests.blood` |
+| `durable.host` | 20 | `host_tests.blood` (13), `llm_tests.blood` (6) |
 | `durable.sql` | 5 | `sql_tests.blood` (5) |
 | `durable.deploy` | 5 | `deploy_tests.blood` (5) |
 | `xstate` | 290 | `machine_tests.blood`, `engine_tests.blood`, `json_tests.blood`, `actor_tests.blood`, `parity_tests.blood`, `verify_tests.blood`, `conformance_tests.blood` |
 | `parity` | 4 | `contract_tests.blood` |
 
-The workspace run reports 529 tests. Package runs can include shared tests, so
+The workspace run reports 532 tests. Package runs can include shared tests, so
 package counts do not sum to that figure. `verify_tests.blood` files are
 test-only; `verify` is declared as a test dependency, so library consumers do
 not need it at runtime.
@@ -162,7 +162,8 @@ the captured expectations with a clear explanation in the change.
   and `std.sys.MemFs`. Cover actor calls, views, history, idempotency, auth,
   tick/fork/delete, restart reload, webhooks, actor-scoped stream auth and
   projection, session replay/divergence/steer/abort/child spawn/SQLite mirror
-  repair, bounded history and steer caps, multi-batch projection drain, and
+  repair, bounded history and steer caps, bounded SQLite turn mirror,
+  multi-batch projection drain, and
   legacy agent turn replay. Cover LLM helpers and the session tool loop
   with `http.Client.Stub` and `ClientStubCtrl` route switching. Do not
   pre-create an actor stream as `text/plain` when you expect JSON event

@@ -135,8 +135,11 @@ they return a view.
   `CallOptions.phantom_id` route to the fork record.
 - Bounds: `MAX_ACTOR_EVENTS` 4096, `MAX_CONNECTION_EVENTS` 4096,
   `MAX_COMPLETED_CALLS` 2048, `MAX_CACHE_ENTRIES` 256,
-  `MAX_OPLOG_STORED_ENTRIES` 2048, `MAX_CRON_HISTORY` 100. Retained oplog
-  entries keep monotonic `seq`. `CRON_DEFAULT_LEASE_MS` is 60000.
+  `MAX_OPLOG_STORED_ENTRIES` 2048, `MAX_CRON_HISTORY` 100,
+  `MAX_WORKFLOW_SIGNALS` 256, `MAX_CONNECTIONS` 1024, and
+  `MAX_TERMINAL_SCHEDULES` 256. Retained oplog entries keep monotonic `seq`.
+  `CRON_DEFAULT_LEASE_MS` is 60000. Disconnect and destroy drop the
+  connection event queue.
 - `ActorOptions` enforces `max_schedules`, `max_queue_size`,
   `max_queue_message_size`, and `parallel_actions`. Timing limits are passed
   as `now_ms`.

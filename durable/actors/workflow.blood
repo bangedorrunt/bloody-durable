@@ -899,6 +899,14 @@ pub fn ActorRuntime.signal_workflow(mut rt: ActorRuntime, actor_type: str, actor
     let seq: u64 = wf.next_signal_seq
     wf.next_signal_seq = seq + 1u64
     wf.signals.push(WorkflowSignal { id: signal_id.clone(), payload: payload.clone(), seq })
+    if wf.signals.len() > MAX_WORKFLOW_SIGNALS {
+        let kept_signals: Vec<WorkflowSignal> = []
+        let start_signal: u64 = wf.signals.len() - MAX_WORKFLOW_SIGNALS
+        for i in start_signal..wf.signals.len() {
+            kept_signals.push(wf.signals[i].clone())
+        }
+        wf.signals = kept_signals
+    }
     let waiting: bool = wf.signal_wait == signal_id || wf.signal_wait.len() == 0u64
     if waiting {
         wf.status = "pending"

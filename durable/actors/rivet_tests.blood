@@ -270,7 +270,51 @@ test "connections, events and connect hooks store per connection queues" {
         assert st.clone() == "chat:hi"
         let closed: bool = ActorRuntime.disconnect(mut rt, "conn-1", 50u64)?
         assert closed
-        assert ActorRuntime.connections_for(rt, "Room", a.actor_id.clone()).len() == 0u64
+        assert ActorRuntime.connections_for(rt.clone(), "Room", a.actor_id.clone()).len() == 0u64
+        assert ActorRuntime.events_for(rt.clone(), "conn-1").len() == 0u64
+        let _conn2: ConnectionRecord = ActorRuntime.connect(mut rt, "Room", a.actor_id.clone(), "conn-2", "auth", 60u64)?
+        let _sent2: ActorCallResult = a.action(mut rt, "emit", "", 70u64, CallOptions.default(), ev_handler)?
+        assert ActorRuntime.events_for(rt.clone(), "conn-2").len() == 1u64
+        let gone: bool = ActorRuntime.destroy_actor(mut rt, "Room", a.actor_id.clone(), 80u64)?
+        assert gone
+        assert ActorRuntime.events_for(rt.clone(), "conn-2").len() == 0u64
+    }
+}
+
+test "workflow signal backlog keeps the newest bounded signals" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "Flow", initial_state: "start", workflow: true, ..ActorDef.default() }
+        let behavior: ActorBehavior = ActorBehavior { run: wf_run, ..ActorBehavior.actions(wf_handler) }
+        let _ = ActorRuntime.define(mut rt, def.clone(), behavior)?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "Flow", ["cap"], "hello", 10u64)?
+        let _h: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "Flow", a.actor_id.clone(), "hello", 10u64)?
+        let _r: ActorWorkflowHistory = ActorRuntime.resume_workflow(mut rt, "Flow", a.actor_id.clone(), 1200u64)?
+        for i in 0..300u64 {
+            let _s: ActorWorkflowHistory = ActorRuntime.signal_workflow(mut rt, "Flow", a.actor_id.clone(), "noise", "${i}", 1300u64 + i)?
+        }
+        let rec: ActorRecord = match get_record(rt.sys, "Flow", a.actor_id.clone()) { .Some(r) => r, .None => ActorRecord.new(def.clone(), a.actor_id.clone(), 0u64) }
+        match rec.workflow {
+            .Some(w) => assert w.signals.len() == MAX_WORKFLOW_SIGNALS && w.signals[0].payload.clone() == "44",
+            .None => assert false,
+        }
+        let done: ActorWorkflowHistory = ActorRuntime.signal_workflow(mut rt, "Flow", a.actor_id.clone(), "go", "yes", 2000u64)?
+        assert done.status == "completed"
+    }
+}
+
+test "fired schedules prune terminal history" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "Cron", initial_state: "0", ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior.actions(cron_handler))?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "Cron", ["trim"], "", 0u64)?
+        for i in 0..300u64 {
+            let t: u64 = i * 1000u64
+            let _p: ActorCallResult = a.action(mut rt, "plan", "", t, CallOptions.default(), cron_handler)?
+            let _f: Vec<ActorCallResult> = ActorRuntime.tick(mut rt, t + 599u64, cron_handler)?
+        }
+        assert rt.sys.schedules.len() == MAX_TERMINAL_SCHEDULES
     }
 }
 

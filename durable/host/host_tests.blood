@@ -475,6 +475,22 @@ test "session message history and steering keep bounded newest state" {
     }
 }
 
+test "session mirror keeps the newest bounded turn rows" {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        for i in 0..260u64 {
+            let turn: AgentSessionTurn = AgentSessionTurn {
+                agent: "echo", session_id: "cap", request_id: "r-${i}".clone(),
+                reply: "ok", status: "completed", replayed: false, tool_rounds: 1u64,
+            }
+            session_mirror_turn("/mirror-cap", "echo:cap", "r-${i}".clone(), "in", turn, [], 1000u64 + i)?
+        }
+        let rows: i64 = durable.actors.actor_scalar_i64("/mirror-cap", SESSION_ACTOR_TYPE.clone(), "echo:cap", "SELECT COUNT(*) FROM session_turns", [])?
+        assert rows == MAX_SESSION_MIRROR_TURNS.to_i64()
+        let newest: i64 = durable.actors.actor_scalar_i64("/mirror-cap", SESSION_ACTOR_TYPE.clone(), "echo:cap", "SELECT COUNT(*) FROM session_turns WHERE request_id = 'r-259'", [])?
+        assert newest == 1i64
+    }
+}
+
 test "host projects every queued actor event batch in one host route" {
     provide {
         HostCounterHandler,

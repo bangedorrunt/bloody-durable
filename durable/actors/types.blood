@@ -15,6 +15,9 @@ pub const MAX_COMPLETED_CALLS: u64 = 2048u64
 pub const MAX_CACHE_ENTRIES: u64 = 256u64
 pub const MAX_OPLOG_STORED_ENTRIES: u64 = 2048u64
 pub const MAX_CRON_HISTORY: u64 = 100u64
+pub const MAX_WORKFLOW_SIGNALS: u64 = 256u64
+pub const MAX_CONNECTIONS: u64 = 1024u64
+pub const MAX_TERMINAL_SCHEDULES: u64 = 256u64
 pub const CRON_DEFAULT_LEASE_MS: u64 = 60000u64
 
 @derive(std.Eq, std.Show)

@@ -123,8 +123,9 @@ and `<root>/actors/<type>/<id>.sqlite`). Session prompts also insert rows into
   snapshot; a running prompt stops before its next model or tool round, but an
   HTTP model call already in flight must return first.
 - Session state is bounded: 256 messages (system message preserved), 64 queued
-  steers, 64 child links, and 64 request stamps. New entries push out the
-  oldest; a replay also repairs a missing SQLite mirror row.
+  steers, 64 child links, and 64 request stamps. The SQLite turn mirror keeps
+  the newest 256 rows per session. New entries push out the oldest; a replay
+  also repairs a missing SQLite mirror row.
 - Host routes drain queued actor events in batches of 128 until the queue is
   empty or a projection fails.
 - Legacy agent turns call one chat completions endpoint per turn. LLM helpers

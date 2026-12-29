@@ -193,8 +193,8 @@ records status `aborted`. It cannot cancel an HTTP model call already in
 flight. A new prompt clears the flag and includes any queued steers. Child
 spawn requires the parent session to exist. It prompts the child agent, then
 links `<child_agent>:<child_session>` into the parent `children` list. With a
-file root, each prompt also updates the `session_turns` table in the session
-actor SQLite database.
+file root, each prompt updates the `session_turns` table in the session actor
+SQLite database and keeps the newest 256 rows.
 
 ## LLM helpers
 
