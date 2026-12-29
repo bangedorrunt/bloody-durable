@@ -8,11 +8,11 @@ status. These guides turn the upstream docs and guides into Blood tasks.
 | Upstream | Pinned reference | Local guide | Main packages |
 | --- | --- | --- | --- |
 | Golem | [Blood for Golem](https://golemcloud.github.io/blood-golem/) (`docs-2026-12-28`) | [Golem mapping](golem-mapping.md) | `durable.actors`, `durable.host`, `durable.stream`, `durable.sql`, `durable.deploy`, `durable.workflow`, `durable.execution` |
-| Rivet Actors | [Rivet docs](https://rivet.dev/docs/actors/) (`docs-2026-12-28`) | [Rivet mapping](rivet-mapping.md) | `durable.actors`, `durable.workflow`, `durable.execution`, `durable.stream` |
+| Rivet Actors | [Rivet docs](https://rivet.dev/docs/actors/) (`docs-2026-12-28`) | [Rivet mapping](rivet-mapping.md) | `durable.actors`, `durable.execution`, `durable.stream` |
 | Durable Streams | [Durable Streams protocol](https://github.com/durable-streams/durable-streams) (`protocol-2026-12-28`) | [Durable streams guide](durable-streams.md) | `durable.stream` |
 | XState | [XState docs](https://stately.ai/docs/xstate) (`6.0.0-beta.15`) | [XState guide](xstate.md) | `xstate` |
 
-Contract version `1`, local version `0.4.0`, updated `2026-12-28`.
+Contract version `1`, local version `0.5.0`, updated `2026-12-29`.
 
 ## Status values
 
@@ -23,7 +23,7 @@ Contract version `1`, local version `0.4.0`, updated `2026-12-28`.
 | `not_hosted` | The upstream feature belongs to a hosted service, not this library. |
 | `missing` | A known gap that needs work. |
 
-The current contract has 25 surfaces: 16 `full`, 9 `adapted`, 0
+The current contract has 33 surfaces: 23 `full`, 10 `adapted`, 0
 `not_hosted`, and 0 `missing`. `parity/contract_tests.blood` checks parsing,
 validation, fingerprint stability, drift, and malformed contracts.
 
@@ -34,8 +34,12 @@ On 2026-12-28 the official
 server and the upstream `@durable-streams/server@0.3.9` reference server.
 Each run passed 332 tests with 6 skipped (exit 0); the 6 skipped tests are the
 opt-in reserved subscription API checks. Live `xstate@6.0.0-beta.15` ran the
-176 cases in `xstate/conformance_tests.blood` and matched all 176. The Rivet,
-Golem, Durable Streams, and XState docs were checked on the same date. See
+176 cases in `xstate/conformance_tests.blood` and matched all 176. On
+2026-12-29 the Rivet live example (`blood run examples_rivet_live.main`) passed
+keys, cron, connections, workflow SQL, sleep, signal, events, two restarts,
+bundle files, lazy fork, transaction, and read-only cache.
+The Rivet, Golem, Durable Streams, and XState docs were checked on 2026-12-28.
+See
 [Testing and verification](testing-and-verification.md#live-comparison) for
 tools, commands, and known limits.
 
@@ -44,14 +48,14 @@ tools, commands, and known limits.
 | Surface | Upstream | Local package | Status | Local symbols and notes |
 | --- | --- | --- | --- | --- |
 | `actor.typed-service` | Golem | `durable.actors` | `full` | `ActorDef`, `CallOptions`, `Refined.validate`. Typed actor definitions and input constraints. |
-| `actor.call-verbs` | Golem | `durable.actors` | `full` | `ActorSystem.call`, `action`, `send`, `cancel_call`. Rivet verbs over one-call-at-a-time FIFO actors. |
+| `actor.call-verbs` | Golem | `durable.actors` | `full` | `ActorSystem.call`, `action`, `send`, `cancel_call`. Legacy FIFO core; `ActorRuntime` adds parallel actions, keys, and lifecycle hooks. |
 | `actor.idempotency` | Golem | `durable.actors` | `full` | `CallOptions.with_key`. Repeating a key returns the stored first result. |
 | `actor.read-only-cache` | Golem | `durable.actors` | `full` | `CallOptions.read_only`, `READ_ONLY_SIDE_EFFECT`, `ActorSystem.revert`. Cache, TTL, invalidation, and side-effect blocking. |
 | `actor.durable-steps` | Golem | `durable.actors` | `full` | `ActorCtx.host_call`, `durable_step`, `has_host_result`, `ActorSystem.recover`. Each completed step is a save point; the runtime suspends, persists and replays until the handler returns. An effect in flight at crash time repeats on recovery. |
-| `actor.snapshots` | Golem | `durable.actors` | `full` | `ActorDef.snapshot_every`, `snapshot_every_ms`, `snapshot_now`, `restore_snapshot`. State is a JSON string stored in `actors.json`. |
+| `actor.snapshots` | Golem | `durable.actors` | `full` | `ActorDef.snapshot_every`, `snapshot_every_ms`, `snapshot_now`, `restore_snapshot`. State is a JSON string in each actor record; legacy `actors.json` snapshots still load. |
 | `actor.update-revert` | Golem | `durable.actors` | `full` | `update_actor`, `update_actor_replay`, `revert`. Update by snapshot or replay; restore the old record if replay fails or suspends. |
-| `actor.fork` | Golem | `durable.actors` | `full` | `ActorSystem.fork`, `ActorFork`, `CallOptions.phantom_id`. A fork copies the record into a new id and marks it as a phantom; `phantom_id` routes calls to that fork. |
-| `actor.retries` | Golem | `durable.actors` | `full` | `RetryPolicy`, `RetryWhen`, `RetryRule`, `ActorCtx.retry_with`, `retry_about`. |
+| `actor.fork` | Golem | `durable.actors` | `full` | `ActorSystem.fork`, `ActorFork`, `CallOptions.phantom_id`. A fork copies the record into a new id at once, copies SQLite on first database use, and marks it as a phantom; `phantom_id` routes calls to that fork. |
+| `actor.retries` | Golem | `durable.actors` | `full` | `RetryPolicy`, `RetryWhen`, `RetryRule`, `ActorCtx.retry_with`, `retry_about`. Attempt result and wake deadline persist in the replay log and survive restart. |
 | `actor.promises-webhooks` | Golem | `durable.actors` | `full` | `new_promise`, `await_promise`, `await_promise_until`, `complete_promise`, `HostExchange`. URLs are deterministic; `HostExchange` serves `POST /webhooks/{name}/{promise_id}` and resumes the waiting actor. |
 | `actor.schedules` | Golem | `durable.actors` | `full` | `schedule_call`, `cancel_schedule`, `tick`. One-shot and recurring calls at explicit times. |
 | `actor.sagas` | Golem | `durable.workflow` | `full` | `WfCtx.rollback_checkpoint`, `compensate`, `run_workflow_saga`. LIFO compensation lives in the workflow layer. |
@@ -59,11 +63,19 @@ tools, commands, and known limits.
 | `streams.reader-writer` | Golem | `durable.stream` | `full` | `DurableReader`, `DurableWriter`, `HttpDurableReader`, `HttpDurableWriter`, `WriterConfig`, `ReaderConfig`. Engine and HTTP-backed batching, 1 MiB record and 4096 message limits, epoch bump, and sequence-gap repair. |
 | `streams.subscriptions` | Durable Streams | `durable.stream` | `full` | `SubscriptionEngine`, `DurableStreamsApp`, `DurableStreamsExchange`. Glob stream sets, pull-wake leases, webhook signatures, JWKS. |
 | `execution.leases-parks` | Rivet Actors | `durable.execution` | `full` | `Engine.claim`, `heartbeat`, `park_until`, `wake_checked`, `execute_run`. Leases, fences, parks, signals, cron, and journal recovery. |
+| `actor.keys` | Rivet Actors | `durable.actors` | `full` | ActorRuntime.get_or_create, ActorRuntime.get, ActorRef, actor_id_from_key, ActorBehavior. Rivet actor keys: empty key maps to default; non-empty key lists hash with opaque_id. Keys and vars persist in the actor snapshot. |
+| `actor.actions` | Rivet Actors | `durable.actors` | `full` | ActorRuntime.call_action, ActorRef.action, ActorRef.dispatch, CallOptions.parallel. Parallel actor actions park at waits or SQL effects and resume. State at waits persists and later actions see prior state. Dotted action names are strings. |
+| `actor.lifecycle` | Rivet Actors | `durable.actors` | `full` | ActorBehavior, wake_actor, ActorRuntime.sleep_actor, ActorRuntime.destroy_actor, ActorRuntime.migrate_actor. Hooks onMigrate, onCreate, onFork, createVars, onWake, onSleep, onDestroy, onBeforeConnect, onConnect, onDisconnect, onEvent, and onBeforeActionResponse run in order and persist state. |
+| `actor.connections-events` | Rivet Actors | `durable.actors` | `full` | ActorRuntime.connect, ActorRuntime.disconnect, ActorRuntime.deliver_connection_event, ActorCtx.broadcast, ActorCtx.send_event, ActorRuntime.events_for. Connections, event logs, and per-connection queues persist. Broadcast and send_event target actor connections; deliver_connection_event routes to onEvent or the onEvent action. No network mesh or hosted presence service. |
+| `actor.schedules-cron` | Rivet Actors | `durable.actors` | `full` | ActorCtx.schedule_after, ActorCtx.schedule_at, ActorRuntime.cron_every, ActorRuntime.cron_set, ActorRuntime.cron_history, ActorRuntime.tick. One-shot schedules, fixed intervals, five-field UTC cron, fire info, tick firing, and bounded cron history. A host drives time with now_ms. |
+| `actor.sqlite-rivet` | Rivet Actors | `durable.actors` | `adapted` | ActorCtx.db_exec, ActorCtx.db_query, ActorCtx.db_migrate, ActorCtx.db_transaction, WorkflowContext.db_exec, actor_query, actor_sql_check, actor_transaction. Per-actor SQLite records SQL effects that run once and replay, including workflow SQL, lazy fork database copies, and transactions. No Drizzle ORM or profiling UI. |
+| `actor.workflows` | Rivet Actors | `durable.actors` | `full` | ActorDef.workflow, WorkflowContext, ActorRuntime.start_workflow, ActorRuntime.resume_workflow, ActorRuntime.signal_workflow, ActorRuntime.tick_workflows, ActorRuntime.workflow_history. Workflows are actor mode run and share keys, state, vars, SQLite, actions, events, and schedules. Steps, try_step, sleep, wait_for, retries, checkpoints, signals, SQL effects, broadcast, schedules, history, cancel, and restart recovery are covered. A host drives due runs with tick. |
+| `actor.testing` | Rivet Actors | `durable.actors` | `full` | examples_rivet_live.main, ActorSpec. Blood tests cover actor behavior, a state machine model with mutation gates, and a file-backed live example that exercises keys, cron, events, workflow SQL, sleep, signal, and restarts. |
 | `xstate.core` | XState | `xstate` | `adapted` | `Machine.initial`, `step`, `check`, `machineFromJSON`, `NamedAction`. JSON AST expressions replace JavaScript. |
 | `xstate.actors` | XState | `xstate` | `adapted` | `ActorSystem.spawn`, `send`, `advance`, `run`. Deterministic host-driven actors and virtual timers; no async actors or observables. |
-| `streams.actor-http-endpoints` | Golem | `durable.stream` | `adapted` | `actor_stream_path`, `DurableStreamsExchange`, `HostExchange`. Paths `/actors/{type}/{id}/streams/...` map to stream path `actors/{type}/{id}/...`; actor existence is not checked. |
-| `hosted.actor-http-api` | Golem | `durable.host` | `adapted` | `ActorHost`, `ActorHost.New`, `HostExchange`, `HostHandler`. Routes for call, view, history, promises and webhooks with optional bearer-token auth; no JWT issuance, per-actor policies, OpenAPI, or control plane. |
-| `hosted.agent-runtime` | Golem | `durable.host` | `adapted` | `AgentDef`, `AgentTurn`, `AgentRun`, `HostExchange`. Journaled OpenAI-compatible chat turns with replay and input-divergence checks; no sandbox, code generator, or MCP client. |
+| `streams.actor-http-endpoints` | Golem | `durable.stream` | `adapted` | `actor_stream_path`, `DurableStreamsExchange`, `HostExchange`. Paths `/actors/{type}/{id}/streams/...` map to stream path `actors/{type}/{id}/...`. `HostExchange` checks actor existence, applies bearer auth, and projects actor events into actor streams; the standalone stream server does not check actors. |
+| `hosted.actor-http-api` | Golem | `durable.host` | `adapted` | `ActorHost`, `ActorHost.New`, `HostExchange`, `HostHandler`, `ActorHost.tick`. Routes for call, view, history, promises, webhooks, fork, delete, tick, and sessions with optional bearer-token auth. Route handlers load persisted state and tick; no JWT issuance, per-actor policies, OpenAPI, or control plane. |
+| `hosted.agent-runtime` | Golem | `durable.host` | `adapted` | `AgentDef`, `AgentSessionSnapshot`, `AgentSessionTurn`, `ToolExecutor`, `AgentTurn`, `HostExchange`. Durable `AgentSession` actors with prompt replay, steering, abort, child sessions, SQLite turn mirror, stream events, and tool loops; legacy turns use the Engine journal. No sandbox, code generator, token streaming, or MCP client. |
 | `actor.sqlite` | Golem | `durable.sql` | `adapted` | `actor_db_path`, `exec`, `exec_script`, `migrate`, `query`, `query_as`, `scalar_i64`, `scalar_text`, `step_exec`, `step_query`, `check`. Per-actor SQLite at `<root>/actors/<type>/<id>.sqlite` on Blood's `sql`, `sql.sqlite`, and `bsqlite`; no ORM, connection pool, or Postgres/MySQL/Ignite layer. |
 | `streams.websocket-bridge` | Golem | `durable.stream` | `adapted` | `ws_serve`, `ws_stream_url`, `ws_request_stream_path`, `WsStreamConfig`, `http.WsConn`. Separate listener maps `/ws/{stream-path}` frames to stream append/read; no TLS or per-stream auth. |
 | `hosted.llm-helpers` | Golem | `durable.host` | `adapted` | `llm_chat`, `llm_structured`, `llm_tool_loop`, `llm_journaled_tool_loop`, `LlmMessage`, `LlmTool`, `LlmReply`, `LlmRetry`. Retries, JSON-schema output, direct and journaled tool loops; no sandbox, MCP client, or model gateway. |
@@ -73,8 +85,11 @@ tools, commands, and known limits.
 
 - **Rivet:** Start with [Rivet mapping](rivet-mapping.md). It maps the actor
   docs pages and the guide topics to Blood equivalents. Actions map to
-  `durable.actors`; workflows map to `durable.workflow`; durable steps map to
-  journaled effects; realtime maps to `durable.stream` SSE and subscriptions.
+  `durable.actors`; workflows map to actor mode `run` with `WorkflowContext`;
+  durable steps and SQL map to recorded effects; realtime maps to actor
+  connections and events plus `durable.stream` SSE and subscriptions. The
+  legacy `durable.workflow` package keeps old `WfCtx` runs on
+  `durable.execution`.
 - **Golem:** Start with [Golem mapping](golem-mapping.md). It maps the Blood for
   Golem book sections to `durable.actors`, `durable.stream`, and
   `durable.workflow`, and marks the SDK features that this library does not

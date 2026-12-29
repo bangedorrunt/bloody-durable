@@ -11,7 +11,7 @@ Run the fast checks before sending a change.
 export PATH="$HOME/.blood/bin:$PATH"
 
 blood check                 # typecheck and sync the workspace
-blood test                  # all 501 tests
+blood test                  # all 527 workspace tests
 blood test durable.stream   # package-specific
 blood test durable.execution
 blood test durable.workflow
@@ -23,7 +23,7 @@ blood test parity
 blood test xstate
 blood lint                  # lint; warnings fail the run, advice does not
 blood run examples          # run all five demos + loopback HTTP round trip
-blood bench -k bench_       # 29 benchmarks
+blood bench -k bench_       # 32 benchmarks
 ```
 
 `blood check` and `blood test` sync the workspace automatically. `blood test`
@@ -34,18 +34,20 @@ if a package-specific run reports no tests.
 
 | Package | Tests | Files |
 | --- | ---: | --- |
-| `durable.stream` | 66 | `engine_tests.blood` (24), `durable_io_tests.blood` (5), `server_tests.blood` (10), `verify_tests.blood` (11), `regression_tests.blood` (14), `ws_tests.blood` (2) |
-| `durable.execution` | 73 | `engine_tests.blood` (22), `runtime_tests.blood` (12), `cron_tests.blood` (7), `state_tests.blood` (9), `verify_tests.blood` (12), `regression_tests.blood` (11) |
-| `durable.workflow` | 20 | `workflow_tests.blood` (14), `verify_tests.blood` (5), `regression_tests.blood` (1) |
-| `durable.actors` | 27 | `actors_tests.blood` (18), `verify_tests.blood` (9) |
-| `durable.host` | 11 | `host_tests.blood` (5), `llm_tests.blood` (6) |
+| `durable.stream` | 143 | `engine_tests.blood`, `durable_io_tests.blood`, `server_tests.blood`, `verify_tests.blood`, `regression_tests.blood`, `ws_tests.blood` |
+| `durable.execution` | 104 | `engine_tests.blood`, `runtime_tests.blood`, `cron_tests.blood`, `state_tests.blood`, `verify_tests.blood`, `regression_tests.blood` |
+| `durable.workflow` | 20 | `workflow_tests.blood`, `verify_tests.blood`, `regression_tests.blood` |
+| `durable.actors` | 62 | `actors_tests.blood`, `rivet_tests.blood`, `verify_tests.blood` |
+| `durable.host` | 17 | `host_tests.blood` (10), `llm_tests.blood` (6) |
 | `durable.sql` | 5 | `sql_tests.blood` (5) |
 | `durable.deploy` | 5 | `deploy_tests.blood` (5) |
 | `xstate` | 290 | `machine_tests.blood`, `engine_tests.blood`, `json_tests.blood`, `actor_tests.blood`, `parity_tests.blood`, `verify_tests.blood`, `conformance_tests.blood` |
 | `parity` | 4 | `contract_tests.blood` |
 
-The total is 501 tests. `verify_tests.blood` files are test-only; `verify` is
-declared as a test dependency, so library consumers do not need it at runtime.
+The workspace run reports 527 tests. Package runs can include shared tests, so
+package counts do not sum to that figure. `verify_tests.blood` files are
+test-only; `verify` is declared as a test dependency, so library consumers do
+not need it at runtime.
 
 ## `pkg/verify` models and mutation gates
 
@@ -150,14 +152,20 @@ the captured expectations with a clear explanation in the change.
 - For workflow tests, cover replay (the effect is not called again), sleep and
   signal wakeups, version/input pinning, and saga compensation order.
 - For actor tests, cover replay, FIFO queueing, waits, promises, snapshots,
-  cache invalidation, schedules, forks, phantom ids, step save points,
-  idempotency, retry policies, schema validation and file recovery.
+  read-only guards, cache invalidation, durable retry, schedules, cron leases
+  and timezones, lazy fork copies, transactions, dispatch, step save points,
+  idempotency, workflow attempt counting, bundle saves, legacy snapshot load,
+  and file recovery.
 - For host tests, use `http.call_exchange` with `ActorHost.New`,
   `HostExchange`, `DurableStreamsShared.New`, `http.Client.Stub`,
-  `std.sys.Clock.Test`, and `std.sys.MemFs`. Cover actor calls, views,
-  history, idempotency, auth, webhooks, agent turn replay and stream routes.
-  Cover LLM helpers with `http.Client.Stub` and `ClientStubCtrl` route
-  switching.
+  `ToolExecutor.Empty` (or a test `ToolExecutor` layer), `std.sys.Clock.Test`,
+  and `std.sys.MemFs`. Cover actor calls, views, history, idempotency, auth,
+  tick/fork/delete, restart reload, webhooks, actor-scoped stream auth and
+  projection, session replay/divergence/steer/abort/child spawn/SQLite mirror,
+  and legacy agent turn replay. Cover LLM helpers and the session tool loop
+  with `http.Client.Stub` and `ClientStubCtrl` route switching. Do not
+  pre-create an actor stream as `text/plain` when you expect JSON event
+  projection on the same path.
 - For SQL tests, use `std.sys.MemFs` with `std.sys.Clock.Live`; cover path
   safety, CRUD, typed rows, actor isolation, migrations and journaled step
   replay.
@@ -171,8 +179,10 @@ the captured expectations with a clear explanation in the change.
 
 ## Benchmarks
 
-`blood bench -k bench_` runs 29 benchmarks from the `benchmarks` workspace
-package (Blood 0.0.25, `-O3`, Apple arm64). Highlights are in the root
+`blood bench -k bench_` runs 32 benchmarks from the `benchmarks` workspace
+package (Blood 0.0.25, `-O3`, Apple arm64), including three actor benchmarks:
+`bench_actor_memory_action`, `bench_actor_file_autosave`, and
+`bench_actor_workflow_step`. Highlights are in the root
 [README](../../README.md#benchmarks); full tables with p95 and peak RSS are in
 each package README.
 
@@ -181,8 +191,8 @@ each package README.
 - [ ] `blood check` passes.
 - [ ] `blood test` passes (or the affected package-specific suite passes).
 - [ ] `blood lint` exits 0.
-- [ ] `blood run examples` still runs all five demos; `examples_server`,
-      `examples_host`, and `examples_golem` build.
+- [ ] `blood run examples` still runs all five demos; `examples_rivet_live`,
+      `examples_server`, `examples_host`, and `examples_golem` build.
 - [ ] New public APIs are documented in the package README and the matching
       guide under `docs/guides/`.
 - [ ] Relative Markdown links in docs and skills resolve.

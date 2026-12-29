@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     caps: [.Clock, .Fs, .Stdio]
     deps: [
-        Dep { name: "durable.actors", caps: [.Fs] }
+        Dep { name: "durable.actors", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]

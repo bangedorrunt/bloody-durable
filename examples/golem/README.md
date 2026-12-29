@@ -32,8 +32,10 @@ binary frames. Client helpers are `http.WsConn` plus
 [`durable/deploy/README.md`](../../durable/deploy/README.md): `name`,
 `listen`, `ws_port`, `storage`, `auth_token`, `actors[]`, and `agents[]`.
 Set `ws_port: 0` to disable the bridge. Empty `storage` keeps state in memory;
-a path persists actors at `<storage>/actors.json` and streams under
-`<storage>/streams`.
+a path persists actors and sessions as an actor bundle under `<storage>`
+(`meta.json`, `events.json`, `records/`, `actors/` SQLite) and streams under
+`<storage>/streams`. The generic server provides `ToolExecutor.Empty`; use
+`durable.host.HostExchange` with your own layer for custom tools.
 
 The generic handler supports `get`/`state`, `set`, `echo`, `add` (unsigned
 integer addition), and stores the input for other methods. For custom methods,

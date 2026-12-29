@@ -10,9 +10,12 @@ WebSocket bridge, `durable.sql` for per-actor SQLite, `durable.deploy` for
 replayable workflows, and `durable.execution` for leases, parks, cron, and
 journals.
 
-This repository does not ship the upstream `golem` SDK, `golem-blood`, a
-hosted Golem control plane, JWT issuance, per-actor policies, or an agent
-sandbox. It ships a Golem-like `golem.yaml` subset, a deploy plan/manifest CLI,
+Rivet Actors and Workflows are the primary model. Golem ideas add complements:
+snapshots, update/revert, fork/phantom, retry policies, `Refined`, read-only
+caches, promises and webhooks, rollback checkpoints, stream reader/writer,
+and host/deploy hooks. This repository does not ship the upstream `golem` SDK,
+`golem-blood`, a hosted Golem control plane, JWT issuance, per-actor policies,
+or an agent sandbox. It ships a Golem-like `golem.yaml` subset, a deploy plan/manifest CLI,
 a config-driven server (`durable.deploy` and [`examples/golem`](../../examples/golem/README.md)),
 per-actor SQLite (`durable.sql`), a WebSocket stream bridge, and LLM helpers.
 The tables below map each upstream book section to a local task and mark the
@@ -25,22 +28,22 @@ and status live in [`parity/contract.json`](../../parity/contract.json).
 | --- | --- | --- |
 | Start: install, first app, project layout, testing, troubleshooting, ten terms, deploy and update | [Getting started](getting-started.md), [Testing and verification](testing-and-verification.md), [`durable.deploy`](../../durable/deploy/README.md) | Use a Blood workspace and build a binary. `durable.deploy` reads a `golem.yaml` subset and runs `plan`, `deploy [--dry-run]`, and `serve`; there is no `golem-blood` project generator or hosted control plane. |
 | Actors: define, values | [Durable actors guide](durable-actors.md) | `ActorDef` registers a type. A plain Blood handler replaces the service and layer pair. `Refined` checks input bounds. |
-| Actors: state and updates | [Durable actors guide](durable-actors.md#snapshots-updates-and-forks) | State is a string. Use count or interval snapshots, `snapshot_now`, `restore_snapshot`, `update_actor`, `update_actor_replay`, and `revert`. |
+| Actors: state and updates | [Actors guide](durable-actors.md#state-and-vars) | State and vars are strings. Use JSON or per-actor SQLite. Golem complements add snapshots, `snapshot_now`, `restore_snapshot`, `update_actor`, `update_actor_replay`, and `revert`. |
 | Actors: instances | [Durable actors guide](durable-actors.md#snapshots-updates-and-forks) | Use `ActorDef.ephemeral` for fresh state per call. `ActorSystem.fork` copies to a new id and marks it as a phantom; pass `CallOptions.phantom_id` to route calls to the fork. |
-| Actors: calling | [Durable actors guide](durable-actors.md#call-verbs) | Use `call`, `action`, `send`, and `cancel_call`. Actors run one call at a time; later calls wait in a FIFO queue. |
-| Actors: scheduling | [Durable actors guide](durable-actors.md#schedules) and [Durable execution guide](durable-execution.md#cron) | `schedule_call` handles one-shot and fixed-interval calls. For cron expressions, plan ticks with `durable.execution` and call the actor. |
+| Actors: calling | [Actors guide](durable-actors.md#actions-and-concurrency) | Use `ActorRuntime` `ActorRef.action` and `dispatch`. Actions run in parallel and park at waits; state at waits persists. Legacy `ActorSystem.call`, `send`, and `cancel_call` keep the FIFO core. |
+| Actors: scheduling | [Actors guide](durable-actors.md#schedules-and-cron) | `ActorCtx.schedule_after`/`schedule_at`, `ActorRuntime.cron_every`/`cron_set`, and `tick` handle one-shot, fixed-interval, and five-field UTC cron jobs with history. Legacy `schedule_call` remains. |
 | Actors: configuration, reflection | [Durable actors guide](durable-actors.md#read-and-inspect), [`durable.deploy`](../../durable/deploy/README.md) | Set `ActorDef` fields in code or in the `golem.yaml` actor subset (`type`, `initial_state`, `version`, `ephemeral`, snapshot policy, `max_attempts`). Read state with `view`, `list`, `history`, and `pending_call`. There is no secret or reflection host API. |
 | Reliability: durability | [Durable actors guide](durable-actors.md#replay-and-durable-steps) | `host_call` and `durable_step` record results in the oplog. Each completed step is a save point: the runtime suspends, persists and replays until the handler returns. An effect in flight when a crash happens repeats on recovery; use idempotency keys for remote effects. |
 | Reliability: retries | [Durable actors guide](durable-actors.md#retries) | `RetryPolicy`, `RetryWhen`, `RetryRule`, `ActorCtx.retry_with`, and `retry_about` follow Golem's retry schedules and rules. |
 | Reliability: sagas | [Durable workflows guide](durable-workflows.md#saga-rollback) | `rollback_checkpoint`, `compensate`, and `run_workflow_saga` compensate in LIFO order. |
-| Reliability: waiting for people | [Durable actors guide](durable-actors.md#waits-and-promises) and [Recipes](recipes.md#human-in-the-loop-approval) | `new_promise`, `await_promise`, `complete_promise`, and `deliver_webhook`; workflows use `wait_for` and `signal_workflow`. `HostExchange` serves `POST /webhooks/{name}/{promise_id}` and resumes the waiting actor. |
+| Reliability: waiting for people | [Durable actors guide](durable-workflows.md#sleep-and-signals) and [Recipes](recipes.md#human-in-the-loop-approval) | Actor workflows use `ctx.sleep`, `wait_for`, and `signal_workflow`. Golem complements add `new_promise`, `await_promise`, `complete_promise`, and `deliver_webhook`; `HostExchange` serves `POST /webhooks/{name}/{promise_id}`. |
 | Streams: durable streams | [Durable streams guide](durable-streams.md) and [`DurableReader` / `DurableWriter`](durable-streams.md#durable-reader-and-writer) | Batched JSON reads and writes over the engine or HTTP with the 1 MiB record and 4096 message limits, producer epoch bump, and sequence-gap repair. |
-| Streams: actor streams | [Durable streams guide](durable-streams.md#http-server) | `actor_stream_path` and `HostExchange` map `/actors/{type}/{id}/streams/...` to stream path `actors/{type}/{id}/...`. Actor existence and per-actor auth are not checked. |
+| Streams: actor streams | [Durable streams guide](durable-streams.md#http-server) | `actor_stream_path` and `HostExchange` map `/actors/{type}/{id}/streams/...` to stream path `actors/{type}/{id}/...`. `HostExchange` checks actor existence and bearer auth for those paths. It also projects actor events into `actors/{type}/{id}/events` and event-named streams. The standalone stream server does not check actor existence or per-actor auth. |
 | Web: endpoints, parameters, auth and CORS, routers | [Durable streams guide](durable-streams.md#http-server), [Host services guide](host-services.md) | `HostExchange` serves actor call, view, history, promise and webhook routes with optional bearer-token auth. OpenAPI generation, custom CORS policy, JWT issuance, and per-actor policies are not included. The stream layer sends the protocol CORS and security headers. |
 | Web: HTTP client | [Durable streams guide](durable-streams.md#http-client) | Use Blood's `http` package or `durable.stream.Client`. |
 | Web: webhooks | [Durable streams guide](durable-streams.md#subscriptions-and-webhooks) | Use `webhook` or `pull-wake` subscriptions with signed callbacks, retries, and JWKS. For actor promises, call `ActorSystem.deliver_webhook`. |
 | Web: WebSockets | [Durable streams guide](durable-streams.md#websocket-bridge) | `durable.stream.ws_serve(port)` serves `/ws/{stream-path}` on a separate listener: text/binary frames append stream bytes, and new stream bytes return as binary frames. `http.WsConn` and `ws_stream_url` help clients. No TLS or per-stream auth in the bridge. |
-| Web: LLM | [Host services guide](host-services.md) | `durable.host` `AgentDef`, `AgentTurn`, and `HostExchange` journal OpenAI-compatible chat turns; `llm_chat`, `llm_structured<T>`, `llm_tool_loop`, and `llm_journaled_tool_loop` add retries, JSON-schema output, and tool loops. No sandbox, code generator, MCP client, or `golem-ai` library. |
+| Web: LLM | [Host services guide](host-services.md) | `durable.host` `AgentDef` and `HostExchange` serve durable `AgentSession` actors through a `ToolExecutor` layer: prompt, steer, abort, child sessions, SQLite turn mirror, and streamed delta/message events. Legacy agent runs journal chat turns. `llm_chat`, `llm_structured<T>`, `llm_tool_loop`, and `llm_journaled_tool_loop` add retries, JSON-schema output, and tool loops. No sandbox, code generator, MCP client, or `golem-ai` library. |
 | Data: databases, Postgres, MySQL, Ignite | [Per-actor SQLite with `durable.sql`](../../durable/sql/README.md) | Blood ships `sql`, `sql.sqlite`, and `bsqlite`. `durable.sql` maps each actor to `<root>/actors/<type>/<id>.sqlite` with `exec`, `query`, `query_as`, `migrate`, and journaled `step_exec` / `step_query` helpers. There is no Postgres, MySQL, or Ignite layer. |
 | Host: files, storage, history, logging and tracing | [Durable actors guide](durable-actors.md#read-and-inspect), [Durable execution guide](durable-execution.md#journal-and-recovery) | Use `std.sys.Fs` and file-backed engines. Read `ActorSystem.history`, `Engine.events_for`, `Engine.effects_for`, and `workflow_history`. Permission cards and quotas are not included. |
 | Functions: define, call, middleware | Plain Blood functions and handlers | No decorators or middleware pipeline. Call functions directly or dispatch by a name string. |
@@ -286,8 +289,10 @@ blood build examples_golem.main -o ./golem
 without writing. `serve` runs the HTTP host on `listen` and, when `ws_port` is
 not zero, `ws_serve` on that port. The generic handler supports `get`/`state`,
 `set`, `echo`, `add`, and stores the input for other methods. Empty `storage`
-uses memory; a path stores actors in `<storage>/actors.json` and streams under
-`<storage>/streams`. See [`durable/deploy/README.md`](../../durable/deploy/README.md).
+uses memory; a path stores actors and sessions in the actor bundle under
+`<storage>` (`meta.json`, `events.json`, `records/`, `actors/` SQLite) and
+streams under `<storage>/streams`. See
+[`durable/deploy/README.md`](../../durable/deploy/README.md).
 
 ## Differences to plan for
 
@@ -300,13 +305,17 @@ uses memory; a path stores actors in `<storage>/actors.json` and streams under
 - **Durability boundary:** host calls and durable steps persist at suspension
   boundaries. A crash in the middle of a handler before a suspension reruns
   from the invocation start. Write remote effects with an idempotency key.
-- **State storage:** actor state is one JSON string in memory or in
-  `<root>/actors.json`. `durable.sql` adds a separate per-actor SQLite file at
-  `<root>/actors/<type>/<id>.sqlite` with journaled SQL steps.
-- **HTTP and web:** no generated endpoints, OpenAPI spec, auth, CORS, routers,
-  or permission cards. `HostExchange` serves fixed actor, webhook and agent
-  routes; `durable.stream.ws_serve` adds a WebSocket bridge; `durable.host`
-  adds LLM helpers. Use the `http` package for custom routes.
+- **State storage:** actor state is one JSON string in each actor record at
+  `<root>/records/<type>/<id>.json`; saves write only changed actors. A legacy
+  `<root>/actors.json` snapshot still loads. `durable.sql` adds a separate
+  per-actor SQLite file at `<root>/actors/<type>/<id>.sqlite` with journaled
+  SQL steps, lazy fork copies, and `actor_transaction` / `db_transaction`.
+- **HTTP and web:** no generated endpoints, OpenAPI spec, per-actor auth,
+  custom CORS, routers, or permission cards. `HostExchange` serves fixed
+  actor, webhook, session, and legacy agent routes with one optional bearer
+  token and projects actor events into streams; `durable.stream.ws_serve`
+  adds a WebSocket bridge; `durable.host` adds LLM helpers. Use the `http`
+  package for custom routes.
 - **Hosting:** the `durable.deploy` CLI and `examples/golem` server read a
   `golem.yaml` subset, write a local deploy manifest, and serve actors, agents,
   streams, and WebSockets. There is no hosted gateway, control plane, or

@@ -362,8 +362,12 @@ test "handler retry records delays and succeeds" {
     provide { std.sys.MemFs } {
         let sys: ActorSystem = ActorSystem.new_memory()
         ActorSystem.register(mut sys, ActorDef { actor_type: "Retrier", ..ActorDef.default() })?
-        let out: ActorCallResult = ActorSystem.call(mut sys, "Retrier", "r1", "send", "", 0u64, CallOptions.default(), retry_handler)?
-        assert out.ok && out.output == "done:3:3"
+        let first: ActorCallResult = ActorSystem.call(mut sys, "Retrier", "r1", "send", "", 0u64, CallOptions.default(), retry_handler)?
+        assert first.status == "waiting" && first.until_ms == .Some(100u64)
+        let mid: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 100u64, retry_handler)?
+        assert mid.len() == 1u64 && mid[0].status == "waiting" && mid[0].until_ms == .Some(300u64)
+        let done: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 300u64, retry_handler)?
+        assert done.len() == 1u64 && done[0].ok && done[0].output == "done:3:3"
     }
 }
 
@@ -478,7 +482,11 @@ test "handler retry gives up at the policy budget and records the trace" {
     provide { std.sys.MemFs } {
         let sys: ActorSystem = ActorSystem.new_memory()
         ActorSystem.register(mut sys, ActorDef { actor_type: "GiveUp", ..ActorDef.default() })?
-        let out: ActorCallResult = ActorSystem.call(mut sys, "GiveUp", "g1", "run", "", 0u64, CallOptions.default(), retry_giveup_handler)?
-        assert out.ok && out.output == "gave:busy:3:3"
+        let first: ActorCallResult = ActorSystem.call(mut sys, "GiveUp", "g1", "run", "", 0u64, CallOptions.default(), retry_giveup_handler)?
+        assert first.status == "waiting" && first.until_ms == .Some(10u64)
+        let second: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 10u64, retry_giveup_handler)?
+        assert second.len() == 1u64 && second[0].status == "waiting" && second[0].until_ms == .Some(20u64)
+        let out: Vec<ActorCallResult> = ActorSystem.tick(mut sys, 20u64, retry_giveup_handler)?
+        assert out.len() == 1u64 && out[0].ok && out[0].output == "gave:busy:3:3"
     }
 }

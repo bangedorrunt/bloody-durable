@@ -3,3 +3,4 @@ reference/
 
 verification/runs/
 .golden_path/
+.rivet_live/

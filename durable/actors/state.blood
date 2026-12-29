@@ -58,6 +58,7 @@ pub enum WaitKind {
     Step
     Timer
     Promise
+    Sql
 }
 
 pub fn WaitKind.as_str(kind: WaitKind) -> str {
@@ -66,6 +67,7 @@ pub fn WaitKind.as_str(kind: WaitKind) -> str {
         .Step => "step",
         .Timer => "timer",
         .Promise => "promise",
+        .Sql => "sql",
     }
 }
 
@@ -74,6 +76,7 @@ pub fn WaitKind.from_str(kind: str) -> WaitKind {
         "step" => .Step,
         "timer" => .Timer,
         "promise" => .Promise,
+        "sql" => .Sql,
         _ => .NoWait,
     }
 }

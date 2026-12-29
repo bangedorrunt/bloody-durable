@@ -1,0 +1,88 @@
+//! Benchmarks for durable.actors: in-memory actions, file-backed autosave,
+//! and workflow start/signal.
+
+namespace benchmarks
+
+fn actor_bench_u64(s: str) -> u64 {
+    try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+fn actor_bench_handler(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+    let cur: u64 = actor_bench_u64(ctx.state.clone())
+    ctx.set_state("${cur + 1u64}")
+    .Ok(ctx.state.clone())
+}
+
+fn actor_bench_step(input: str) -> Result<str, durable.actors.ActorError> {
+    .Ok("step:${input}")
+}
+
+fn actor_bench_wf_run(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.actors.ActorError> {
+    let a: str = ctx.step("one", ctx.input.clone(), actor_bench_step)?
+    .Ok(a)
+}
+
+pub fn bench_actor_memory_action(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let rt: durable.actors.ActorRuntime = durable.actors.ActorRuntime.new_memory()
+        let def: durable.actors.ActorDef = durable.actors.ActorDef { actor_type: "BenchCounter", initial_state: "0", ..durable.actors.ActorDef.default() }
+        let _ = durable.actors.ActorRuntime.define(mut rt, def, durable.actors.ActorBehavior.actions(actor_bench_handler))
+        let a: durable.actors.ActorRef = match durable.actors.ActorRuntime.get_or_create(mut rt, "BenchCounter", ["c"], "", 0u64) {
+            .Ok(v) => v,
+            .Err(_) => return 0u64,
+        }
+        let acc: u64 = 0u64
+        while b.step() {
+            match a.action(mut rt, "add", "1", 1000u64 + acc, durable.actors.CallOptions.default(), actor_bench_handler) {
+                .Ok(_) => { acc = acc.wrapping_add(1u64) },
+                .Err(_) => return acc,
+            }
+        }
+        acc
+    }
+}
+
+pub fn bench_actor_file_autosave(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let root: str = "/bench-actors"
+        let rt: durable.actors.ActorRuntime = durable.actors.ActorRuntime.new_file(root)
+        let def: durable.actors.ActorDef = durable.actors.ActorDef { actor_type: "BenchFile", initial_state: "0", ..durable.actors.ActorDef.default() }
+        let _ = durable.actors.ActorRuntime.define(mut rt, def, durable.actors.ActorBehavior.actions(actor_bench_handler))
+        let a: durable.actors.ActorRef = match durable.actors.ActorRuntime.get_or_create(mut rt, "BenchFile", ["c"], "", 0u64) {
+            .Ok(v) => v,
+            .Err(_) => return 0u64,
+        }
+        let acc: u64 = 0u64
+        while b.step() {
+            match a.action(mut rt, "add", "1", 1000u64 + acc, durable.actors.CallOptions.default(), actor_bench_handler) {
+                .Ok(_) => { acc = acc.wrapping_add(1u64) },
+                .Err(_) => return acc,
+            }
+        }
+        acc
+    }
+}
+
+pub fn bench_actor_workflow_step(mut b: std.perf.Bencher) -> u64 {
+    provide { std.sys.Clock.Test, std.sys.MemFs } {
+        let rt: durable.actors.ActorRuntime = durable.actors.ActorRuntime.new_memory()
+        let def: durable.actors.ActorDef = durable.actors.ActorDef { actor_type: "BenchFlow", initial_state: "0", workflow: true, ..durable.actors.ActorDef.default() }
+        let _ = durable.actors.ActorRuntime.define(mut rt, def, durable.actors.ActorBehavior { run: actor_bench_wf_run, ..durable.actors.ActorBehavior.actions(actor_bench_handler) })
+        let acc: u64 = 0u64
+        while b.step() {
+            let key: str = "w-${acc}".clone()
+            let a: durable.actors.ActorRef = match durable.actors.ActorRuntime.get_or_create(mut rt, "BenchFlow", [key], "", 0u64) {
+                .Ok(v) => v,
+                .Err(_) => return acc,
+            }
+            match durable.actors.ActorRuntime.start_workflow(mut rt, "BenchFlow", a.actor_id.clone(), "in", 1000u64) {
+                .Ok(_) => { acc = acc.wrapping_add(1u64) },
+                .Err(_) => return acc,
+            }
+        }
+        acc
+    }
+}

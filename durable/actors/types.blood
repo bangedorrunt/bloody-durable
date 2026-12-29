@@ -9,6 +9,13 @@ pub const BAD_VALUE_CODE: str = "bad_value"
 pub const READ_ONLY_SIDE_EFFECT: str = "read_only_side_effect"
 pub const ACTOR_BLOCKED: str = "blocked"
 pub const MAX_OPLOG_ENTRIES: u64 = 1000000u64
+pub const MAX_ACTOR_EVENTS: u64 = 4096u64
+pub const MAX_CONNECTION_EVENTS: u64 = 4096u64
+pub const MAX_COMPLETED_CALLS: u64 = 2048u64
+pub const MAX_CACHE_ENTRIES: u64 = 256u64
+pub const MAX_OPLOG_STORED_ENTRIES: u64 = 2048u64
+pub const MAX_CRON_HISTORY: u64 = 100u64
+pub const CRON_DEFAULT_LEASE_MS: u64 = 60000u64
 
 @derive(std.Eq, std.Show)
 pub struct ActorError {
@@ -52,13 +59,32 @@ pub fn ActorError.internal(message: str) -> ActorError {
     ActorError { code: "internal", message: message.clone() }
 }
 
-/// One durable actor type. `mount` and `webhook` shape HTTP paths; `snapshot_every`
-/// counts calls and `snapshot_every_ms` bounds snapshot age.
+/// Runtime limits and timeouts for one actor type.
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActorOptions {
+    pub max_schedules: u64 = 1000
+    pub max_queue_size: u64 = 1000
+    pub max_queue_message_size: u64 = 65536
+    pub parallel_actions: bool = true
+}
+
+pub fn ActorOptions.default() -> ActorOptions {
+    ActorOptions {
+        max_schedules: 1000u64,
+        max_queue_size: 1000u64,
+        max_queue_message_size: 65536u64,
+        parallel_actions: true,
+    }
+}
+
+/// One durable actor type. `workflow` makes `run` a replayable workflow that
+/// shares the actor key, SQLite database and actions.
 @derive(std.Json, std.Eq, std.Show)
 pub struct ActorDef {
     pub actor_type: str
     pub version: str = "1"
     pub initial_state: str = "{}"
+    pub vars_initial: str = "{}"
     pub ephemeral: bool = false
     pub snapshot_every: u64 = 0
     pub snapshot_every_ms: u64 = 0
@@ -66,6 +92,14 @@ pub struct ActorDef {
     pub max_attempts: u64 = 3
     pub mount: str = ""
     pub webhook: str = ""
+    pub events: Vec<str> = []
+    pub queues: Vec<str> = []
+    pub workflow: bool = false
+    pub workflow_version: str = "1"
+    pub workflow_max_attempts: u64 = 4
+    pub workflow_retry_base_ms: u64 = 100
+    pub workflow_retry_cap_ms: u64 = 30000
+    pub options: ActorOptions = ActorOptions.default()
 }
 
 pub fn ActorDef.new(actor_type: str, initial_state: str) -> ActorDef {
@@ -77,6 +111,7 @@ pub fn ActorDef.default() -> ActorDef {
         actor_type: "",
         version: "1",
         initial_state: "{}",
+        vars_initial: "{}",
         ephemeral: false,
         snapshot_every: 0u64,
         snapshot_every_ms: 0u64,
@@ -84,6 +119,318 @@ pub fn ActorDef.default() -> ActorDef {
         max_attempts: 3u64,
         mount: "",
         webhook: "",
+        events: [],
+        queues: [],
+        workflow: false,
+        workflow_version: "1",
+        workflow_max_attempts: 4u64,
+        workflow_retry_base_ms: 100u64,
+        workflow_retry_cap_ms: 30000u64,
+        options: ActorOptions.default(),
+    }
+}
+
+fn hook_noop(mut ctx: ActorCtx) -> Result<(), ActorError> { .Ok(()) }
+fn hook_noop_bool(mut ctx: ActorCtx, is_new: bool) -> Result<(), ActorError> { .Ok(()) }
+fn hook_noop_vars(mut ctx: ActorCtx) -> Result<str, ActorError> { .Ok("{}") }
+fn hook_noop_str(mut ctx: ActorCtx, value: str) -> Result<(), ActorError> { .Ok(()) }
+fn hook_noop_event(mut ctx: ActorCtx, event: str, payload: str) -> Result<str, ActorError> { .Ok("") }
+fn hook_noop_response(mut ctx: ActorCtx, method: str, input: str, output: str) -> Result<str, ActorError> { .Ok(output.clone()) }
+fn hook_noop_run(mut ctx: WorkflowContext) -> Result<str, ActorError> { .Ok("") }
+fn hook_noop_wf_error(mut ctx: ActorCtx, message: str) -> Result<(), ActorError> { .Ok(()) }
+
+/// Function hooks for one actor type. The standard handler dispatches actions;
+/// `run` is the workflow function when `ActorDef.workflow` is true.
+@derive(Copy)
+pub struct ActorBehavior {
+    pub handle: fn(mut ActorCtx) -> Result<str, ActorError>,
+    pub on_migrate: fn(mut ActorCtx, bool) -> Result<(), ActorError>,
+    pub on_create: fn(mut ActorCtx) -> Result<(), ActorError>,
+    pub on_fork: fn(mut ActorCtx) -> Result<(), ActorError>,
+    pub create_vars: fn(mut ActorCtx) -> Result<str, ActorError>,
+    pub on_wake: fn(mut ActorCtx) -> Result<(), ActorError>,
+    pub on_sleep: fn(mut ActorCtx) -> Result<(), ActorError>,
+    pub on_destroy: fn(mut ActorCtx) -> Result<(), ActorError>,
+    pub on_before_connect: fn(mut ActorCtx, str) -> Result<(), ActorError>,
+    pub on_connect: fn(mut ActorCtx, str) -> Result<(), ActorError>,
+    pub on_disconnect: fn(mut ActorCtx, str) -> Result<(), ActorError>,
+    pub on_event: fn(mut ActorCtx, str, str) -> Result<str, ActorError>,
+    pub on_before_action_response: fn(mut ActorCtx, str, str, str) -> Result<str, ActorError>,
+    pub run: fn(mut WorkflowContext) -> Result<str, ActorError>,
+    pub on_workflow_error: fn(mut ActorCtx, str) -> Result<(), ActorError>,
+    pub has_create_vars: bool,
+    pub handle_events: bool,
+}
+
+pub fn ActorBehavior.with_create_vars(b: ActorBehavior, f: fn(mut ActorCtx) -> Result<str, ActorError>) -> ActorBehavior {
+    ActorBehavior { create_vars: f, has_create_vars: true, ..b }
+}
+
+pub fn ActorBehavior.with_event_handler(b: ActorBehavior, f: fn(mut ActorCtx, str, str) -> Result<str, ActorError>) -> ActorBehavior {
+    ActorBehavior { on_event: f, handle_events: true, ..b }
+}
+
+pub fn ActorBehavior.actions(handle: fn(mut ActorCtx) -> Result<str, ActorError>) -> ActorBehavior {
+    ActorBehavior {
+        handle,
+        on_migrate: hook_noop_bool,
+        on_create: hook_noop,
+        on_fork: hook_noop,
+        create_vars: hook_noop_vars,
+        on_wake: hook_noop,
+        on_sleep: hook_noop,
+        on_destroy: hook_noop,
+        on_before_connect: hook_noop_str,
+        on_connect: hook_noop_str,
+        on_disconnect: hook_noop_str,
+        on_event: hook_noop_event,
+        on_before_action_response: hook_noop_response,
+        run: hook_noop_run,
+        on_workflow_error: hook_noop_wf_error,
+        has_create_vars: false,
+        handle_events: false,
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConnectionRecord {
+    pub id: str,
+    pub actor_type: str,
+    pub actor_id: str,
+    pub params: str,
+    pub connected_at_ms: u64,
+    @std.Json(default: true) pub state: str,
+    @std.Json(default: true) pub cursor: str,
+    @std.Json(default: true) pub last_seen_ms: u64,
+}
+
+pub fn ConnectionRecord.new(id: str, actor_type: str, actor_id: str, params: str, now_ms: u64) -> ConnectionRecord {
+    ConnectionRecord {
+        id: id.clone(),
+        actor_type: actor_type.clone(),
+        actor_id: actor_id.clone(),
+        params: params.clone(),
+        connected_at_ms: now_ms,
+        state: "",
+        cursor: "",
+        last_seen_ms: now_ms,
+    }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EventEmit {
+    pub event: str,
+    pub payload: str,
+    pub conn_id: Option<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct EventRecord {
+    pub seq: u64,
+    pub actor_type: str,
+    pub actor_id: str,
+    pub event: str,
+    pub payload: str,
+    pub conn_id: Option<str>,
+    pub at_ms: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ScheduledFireInfo {
+    pub kind: str,
+    pub id: str,
+    pub name: str,
+    pub scheduled_at_ms: u64,
+    pub fired_at_ms: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CronJob {
+    pub name: str,
+    pub kind: str,
+    pub expression: str,
+    pub interval_ms: u64,
+    pub action: str,
+    pub input: str,
+    pub timezone: str,
+    pub next_run_at_ms: u64,
+    pub last_run_at_ms: u64,
+    pub max_history: u64,
+    pub running: bool,
+    pub deleted: bool,
+    @std.Json(default: true) pub run_lease_until_ms: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CronRun {
+    pub name: str,
+    pub scheduled_at_ms: u64,
+    pub fired_at_ms: u64,
+    pub result: str,
+    pub output: str,
+    pub error: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowEffect {
+    pub name: str,
+    pub kind: str,
+    pub input_hash: str,
+    @std.Json(default: true) pub input: str,
+    pub status: str,
+    pub output: str,
+    pub error: str,
+    pub attempts: u64,
+    pub at_ms: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowSignal {
+    pub id: str,
+    pub payload: str,
+    pub seq: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowCheckpoint {
+    pub name: str,
+    pub input: str,
+    @std.Json(default: true) pub effect_count: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowRun {
+    pub status: str,
+    pub version: str,
+    pub input: str,
+    pub state: str,
+    pub output: str,
+    pub error: str,
+    pub attempts: u64,
+    pub until_ms: Option<u64>,
+    pub effects: Vec<WorkflowEffect>,
+    pub signals: Vec<WorkflowSignal>,
+    pub next_signal_seq: u64,
+    pub checkpoints: Vec<WorkflowCheckpoint>,
+    pub rollback: Vec<str>,
+    pub started_at_ms: u64,
+    pub completed_at_ms: Option<u64>,
+    pub signal_wait: str,
+}
+
+pub fn WorkflowRun.new(input: str, state: str, version: str, now_ms: u64) -> WorkflowRun {
+    WorkflowRun {
+        status: "pending",
+        version: version.clone(),
+        input: input.clone(),
+        state: state.clone(),
+        output: "",
+        error: "",
+        attempts: 0u64,
+        until_ms: .None,
+        effects: [],
+        signals: [],
+        next_signal_seq: 0u64,
+        checkpoints: [],
+        rollback: [],
+        started_at_ms: now_ms,
+        completed_at_ms: .None,
+        signal_wait: "",
+    }
+}
+
+/// Context handed to an actor `run` workflow. Steps record results; `sleep`
+/// and `wait_for` park the run; state and SQLite survive restarts.
+pub struct WorkflowContext {
+    pub actor: ActorCtx,
+    @std.Json(default: true) pub state_changed: bool,
+    pub workflow: str,
+    pub version: str,
+    pub input: str,
+    pub state: str,
+    pub attempt: u64,
+    pub now_ms: u64,
+    pub effects: Vec<WorkflowEffect>,
+    pub pending_effects: Vec<WorkflowEffect>,
+    pub signals: Vec<WorkflowSignal>,
+    pub consumed_signals: Vec<str>,
+    pub checkpoints: Vec<WorkflowCheckpoint>,
+    pub pending_checkpoints: Vec<WorkflowCheckpoint>,
+    pub park_until: Option<u64>,
+    pub signal_wait: str,
+    pub steps: Vec<WorkflowEffect>,
+    pub cancelled: bool,
+    pub current_effect: str,
+    pub sql_call_index: u64,
+    pub broadcast_call_index: u64,
+    pub schedule_call_index: u64,
+    @std.Json(default: true) pub vars_call_index: u64,
+    pub suspended: bool,
+    pub failure: str,
+    pub retry_after_ms: Option<u64>,
+    pub signal_seq: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowTryResult {
+    pub ok: bool,
+    pub value: str,
+    pub error: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowHistoryEntry {
+    pub name: str,
+    pub kind: str,
+    pub status: str,
+    pub output: str,
+    pub error: str,
+    pub attempts: u64,
+    pub at_ms: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActorWorkflowHistory {
+    pub actor_type: str,
+    pub actor_id: str,
+    pub version: str,
+    pub status: str,
+    pub input: str,
+    pub state: str,
+    pub output: str,
+    pub error: str,
+    pub steps: Vec<WorkflowHistoryEntry>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub enum WorkflowActorStatus {
+    Pending
+    Running
+    Sleeping
+    Completed
+    Failed
+    Cancelled
+}
+
+pub fn WorkflowActorStatus.as_str(s: WorkflowActorStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .Running => "running",
+        .Sleeping => "sleeping",
+        .Completed => "completed",
+        .Failed => "failed",
+        .Cancelled => "cancelled",
+    }
+}
+
+pub fn workflow_status_from_str(s: str) -> WorkflowActorStatus {
+    match s {
+        "running" => .Running,
+        "sleeping" => .Sleeping,
+        "completed" => .Completed,
+        "failed" => .Failed,
+        "cancelled" => .Cancelled,
+        _ => .Pending,
     }
 }
 
@@ -96,6 +443,9 @@ pub struct CallOptions {
     pub schedule_at_ms: Option<u64> = .None
     pub phantom_id: Option<str> = .None
     pub skip_cache: bool = false
+    pub concurrent: bool = false
+    pub connection_id: Option<str> = .None
+    pub scheduled_fire: Option<ScheduledFireInfo> = .None
 }
 
 pub fn CallOptions.default() -> CallOptions {
@@ -107,7 +457,33 @@ pub fn CallOptions.default() -> CallOptions {
         schedule_at_ms: .None,
         phantom_id: .None,
         skip_cache: false,
+        concurrent: false,
+        connection_id: .None,
+        scheduled_fire: .None,
     }
+}
+
+pub fn CallOptions.parallel() -> CallOptions {
+    CallOptions { concurrent: true, ..CallOptions.default() }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ActorRef {
+    pub actor_type: str,
+    pub actor_id: str,
+    pub key: Vec<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ConnectionEventMsg {
+    pub event: str,
+    pub payload: str,
+    pub conn_id: str,
+}
+
+pub struct ActorRuntime {
+    pub sys: ActorSystem,
+    pub behaviors: Map<str, ActorBehavior>,
 }
 
 pub fn CallOptions.with_key(key: str) -> CallOptions {
@@ -213,6 +589,9 @@ pub struct QueuedCall {
     pub read_only_ttl_ms: Option<u64>,
     pub trigger: bool,
     pub enqueued_at_ms: u64,
+    @std.Json(default: true) pub concurrent: bool,
+    @std.Json(default: true) pub connection_id: Option<str>,
+    @std.Json(default: true) pub scheduled_fire: Option<ScheduledFireInfo>,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -231,6 +610,9 @@ pub struct ActiveCall {
     pub wait_kind: str,
     @std.Json(default: true) pub wait: WaitKind,
     pub started_at_ms: u64,
+    @std.Json(default: true) pub concurrent: bool,
+    @std.Json(default: true) pub connection_id: Option<str>,
+    @std.Json(default: true) pub scheduled_fire: Option<ScheduledFireInfo>,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -259,6 +641,7 @@ pub struct CacheEntry {
 pub struct ActorRecord {
     pub actor_type: str,
     pub actor_id: str,
+    @std.Json(default: true) pub key: Vec<str>,
     pub revision: str,
     pub state: str,
     pub calls: u64,
@@ -268,6 +651,7 @@ pub struct ActorRecord {
     pub last_error: str,
     pub failed_state: Option<str>,
     pub active: Option<ActiveCall>,
+    @std.Json(default: true) pub waiting: Vec<ActiveCall>,
     pub queue: Vec<QueuedCall>,
     pub completed: Vec<CompletedCall>,
     pub cache: Vec<CacheEntry>,
@@ -280,14 +664,24 @@ pub struct ActorRecord {
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
     pub fork_parent: Option<str>,
+    pub fork_forked_at_ms: u64 = 0,
     pub fork_mode: str,
     pub phantom_id: Option<str>,
+    @std.Json(default: true) pub workflow: Option<WorkflowRun>,
+    @std.Json(default: true) pub cron_jobs: Vec<CronJob>,
+    @std.Json(default: true) pub cron_history: Vec<CronRun>,
+    @std.Json(default: true) pub started: bool,
+    @std.Json(default: true) pub awake: bool,
+    @std.Json(default: true) pub fork_input: str,
+    @std.Json(default: true) pub sleep_request: bool,
+    @std.Json(default: true) pub destroy_request: bool,
 }
 
 pub fn ActorRecord.new(def: ActorDef, actor_id: str, now_ms: u64) -> ActorRecord {
     ActorRecord {
         actor_type: def.actor_type.clone(),
         actor_id: actor_id.clone(),
+        key: [],
         revision: def.version.clone(),
         state: def.initial_state.clone(),
         calls: 0u64,
@@ -297,6 +691,7 @@ pub fn ActorRecord.new(def: ActorDef, actor_id: str, now_ms: u64) -> ActorRecord
         last_error: "",
         failed_state: .None,
         active: .None,
+        waiting: [],
         queue: [],
         completed: [],
         cache: [],
@@ -309,8 +704,17 @@ pub fn ActorRecord.new(def: ActorDef, actor_id: str, now_ms: u64) -> ActorRecord
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
         fork_parent: .None,
+        fork_forked_at_ms: 0u64,
         fork_mode: "",
         phantom_id: .None,
+        workflow: .None,
+        cron_jobs: [],
+        cron_history: [],
+        started: false,
+        awake: false,
+        fork_input: "",
+        sleep_request: false,
+        destroy_request: false,
     }
 }
 
@@ -318,6 +722,7 @@ pub fn ActorRecord.new(def: ActorDef, actor_id: str, now_ms: u64) -> ActorRecord
 pub struct ActorView {
     pub actor_type: str,
     pub actor_id: str,
+    @std.Json(default: true) pub key: Vec<str>,
     pub revision: str,
     pub state: str,
     pub calls: u64,
@@ -329,6 +734,9 @@ pub struct ActorView {
     pub snapshot_call: u64,
     pub snapshot_at_ms: Option<u64>,
     pub fork_parent: Option<str>,
+    @std.Json(default: true) pub waiting_len: u64,
+    @std.Json(default: true) pub awake: bool,
+    @std.Json(default: true) pub workflow_status: str,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -340,6 +748,7 @@ pub struct ActorHistory {
     pub oplog: Vec<OplogEntry>,
     pub completed: Vec<CompletedCall>,
     pub snapshots: u64,
+    @std.Json(default: true) pub workflow: Option<WorkflowRun>,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -355,6 +764,8 @@ pub struct ScheduledCall {
     pub fired: bool,
     pub cancelled: bool,
     pub created_at_ms: u64,
+    @std.Json(default: true) pub kind: str,
+    @std.Json(default: true) pub job_name: str,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -389,7 +800,7 @@ pub struct RetryTraceEntry {
     pub outcome: str,
 }
 
-@derive(std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show)
 pub struct AttemptResult {
     pub ok: bool,
     pub output: str,
@@ -431,12 +842,26 @@ pub struct ActorCtx {
     pub pending_promises: Vec<PromiseRecord>,
     pub base_url: str,
     pub suspended: bool,
+    pub replay_state_locked: bool,
     pub wait_kind: str,
     pub wait_until_ms: Option<u64>,
     pub wait_promise_id: Option<str>,
     pub retry_trace: Vec<RetryTraceEntry>,
     pub side_effects: u64,
     pub deferred_writes: Vec<str>,
+    pub key: Vec<str>,
+    pub vars: str,
+    pub sql_root: Option<str>,
+    pub conn_id: Option<str>,
+    pub fork_input: str,
+    pub fork_actor_id: str,
+    pub scheduled_fire: Option<ScheduledFireInfo>,
+    pub pending_events: Vec<EventEmit>,
+    pub destroy_requested: bool,
+    pub sleep_requested: bool,
+    pub vars_changed: bool,
+    pub pending_schedules: Vec<ScheduledCall>,
+    pub pending_cron_jobs: Vec<CronJob>,
 }
 
 pub fn actor_key(actor_type: str, actor_id: str) -> str {

@@ -1,107 +1,150 @@
 # durable.actors
 
-Durable actors with call verbs and Blood handlers. The API follows Golem
-actors and Rivet call verbs. `durable.actors` is the main package in this
-repository. Pure Blood 0.0.25; it uses only `std.sys.Fs` for optional
-persistence.
+Rivet Actors and Workflows in pure Blood 0.0.25. One runtime holds keyed
+actors, parallel actions, lifecycle hooks, connections, events, schedules,
+cron jobs, per-actor SQLite, and actor workflows. Golem ideas add complements
+such as snapshots, fork, retries, promises, and read-only caches.
 
-Start with the
-[golden-path example](../../examples/golden_path/README.md), then read the
-[durable actors guide](../../docs/guides/durable-actors.md). Compatibility:
-[Golem mapping](../../docs/guides/golem-mapping.md),
-[Rivet mapping](../../docs/guides/rivet-mapping.md), and
-[upstream docs parity](../../docs/guides/upstream-parity.md).
+Start with the [golden-path example](../../examples/golden_path/README.md) or
+the [Rivet live example](../../examples/rivet_live/main.blood). Read the
+[actors guide](../../docs/guides/durable-actors.md),
+[workflows guide](../../docs/guides/durable-workflows.md), and
+[Rivet mapping](../../docs/guides/rivet-mapping.md).
 
-## What it does
+## Main API
 
-- **Actor services**: register an `ActorDef` with version, initial state,
-  snapshot policy, ephemeral mode and retry metadata.
-- **Call verbs**: `call`, `action`, `send` (trigger), idempotency keys,
-  read-only calls with cache and TTL, schedule options and queued-call cancel.
-- **Single-call FIFO**: one active invocation per actor; later calls queue and
-  run in arrival order when the actor is free.
-- **Durable replay**: `ActorCtx.host_call` and `ActorCtx.durable_step` record
-  results on the actor oplog and return them on replay. Divergent names,
-  effects or inputs return `bad_value`. Each completed step is a save point:
-  the runtime suspends, persists and replays until the handler returns.
-- **Waits**: `sleep`, `sleep_ms`, `new_promise`, `await_promise`,
-  `await_promise_until` suspend the invocation. `ActorSystem.tick`,
-  `resume`, `drain` and `recover` resume ready actors.
-- **Promises and webhooks**: deterministic promise ids and webhook URLs,
-  completion with `complete_promise` or `deliver_webhook`.
-- **Snapshots and updates**: count and interval snapshot policies,
-  `snapshot_now`, `restore_snapshot`, snapshot update, replay update,
-  `revert`, copy `fork`, and `phantom_id` routing to a fork record.
-- **Retries**: schedules (`Immediate`, `Every`, `Exponential`,
-  `Fibonacci`), modifiers (`max`, `within`, `clamp`, `add_delay`, `jitter`,
-  `only`), combinators (`then`, `either`, `both`), conditions, rules, and
-  `ActorCtx.retry_with` / `retry_about`.
-- **Schema constraints**: `Refined` checks for ranges, string length, choices,
-  prefixes and suffixes.
-- **Storage**: in-memory by default, or one JSON snapshot at
-  `<root>/actors.json` for registered definitions, actor records and
-  schedules.
+- **Runtime:** `ActorRuntime.new_memory`, `new_file`, `load`, `save`, `define`,
+  `register`, `tick`, `fork` (via `ActorSystem.fork`), `destroy_actor`.
+- **Keys:** `get_or_create`, `get`, `call_key`, `actor_id_from_key`,
+  `ActorRef.action`, `dispatch`, `view`, `state`, `sleep`.
+- **Lifecycle:** `ActorBehavior` hooks `on_migrate`, `on_create`, `on_fork`,
+  `create_vars`, `on_wake`, `on_sleep`, `on_destroy`, `on_before_connect`,
+  `on_connect`, `on_disconnect`, `on_event`, `on_before_action_response`.
+  `wake_actor`, `sleep_actor`, `destroy_actor`, `migrate_actor`.
+- **Actions:** parallel active calls park in `waiting` while they sleep, await
+  a promise, or run a SQL effect. `CallOptions` adds idempotency keys, trigger
+  mode, read-only cache, schedules, phantom ids, connections, and fire info.
+  Read-only calls block every mutation helper with `READ_ONLY_SIDE_EFFECT`;
+  mutations clear the cache.
+- **Connections and events:** `connect`, `disconnect`,
+  `deliver_connection_event`, `connections_for`, `events_for`,
+  `ActorCtx.broadcast`, `send_event`.
+- **Schedules and cron:** `ActorCtx.schedule_after`, `schedule_at`,
+  `ActorRuntime.cron_every`, `cron_set`, `cron_list`, `cron_get`,
+  `cron_delete`, `cron_history`, `scheduled_for`, `cancel_scheduled`.
+  `cron_set` accepts a timezone and cron runs hold a lease; a second host cannot
+  run the same tick twice.
+- **SQLite:** `ActorCtx.db_exec`, `db_exec_script`, `db_migrate`, `db_query`,
+  `db_scalar_i64`, `db_scalar_text`, `db_transaction` record SQL effects.
+  `actor_exec`, `actor_query`, `actor_migrate`, `actor_sql_check`, and
+  `actor_transaction` run direct helpers. Databases live at
+  `<root>/actors/<type>/<id>.sqlite`.
+- **Workflows:** set `ActorDef.workflow = true` and `ActorBehavior.run`.
+  `WorkflowContext` has `step`, `try_step`, `sleep`, `sleep_until`, `wait_for`,
+  `checkpoint`, `rollback`, `version_at_least`, `set_state`, `set_vars`,
+  `db_*`, `broadcast`, and `schedule_after`. Runtime methods:
+  `start_workflow`, `resume_workflow`, `signal_workflow`, `cancel_workflow`,
+  `tick_workflows`, `workflow_history`. Waits and replay loops do not use
+  retry attempts; failed step results replay from the record.
+- **Retries:** `ActorCtx.retry_with` and `ActorCtx.retry_about` record the
+  attempt result and absolute wake time in the actor replay log, so retries
+  survive restart.
+- **Legacy core:** `ActorSystem.call`, `register`, `action`, `send`, replay
+  log helpers, snapshots, updates, revert, fork, retries, and `Refined`.
+  `ActorRuntime` wraps this core in a portable record store.
 
 ## Files
 
 | File | Role |
 | --- | --- |
-| `types.blood` | Errors, definitions, call options, records, views, history, schedules, fork types, helpers |
-| `schema.blood` | Refined input constraints |
-| `retry.blood` | Retry policies, conditions, rules and delay decisions |
-| `ctx.blood` | Replay context: host calls, durable steps, promises, waits, read-only guards |
-| `retry_ctx.blood` | In-invocation retry executor over retry policies |
-| `runtime.blood` | `ActorSystem`: calls, queue, drain, tick, resume, recover, promises, schedules, snapshots, forks, updates |
-| `actors_tests.blood` | 18 behavior tests |
-| `verify_tests.blood` | Test-only `ActorSpec` model, conformance SUT, 6 mutation gates, and 6 property tests (9 tests) |
+| `types.blood` | Errors, defs, behavior hooks, records, contexts, bounds, workflow and cron types |
+| `runtime.blood` | `ActorSystem`, `ActorRuntime`, lifecycle, actions, SQL resume, events, cron, schedules |
+| `workflow.blood` | `WorkflowContext`, workflow runner, signals, retries, history, SQL effects |
+| `ctx.blood` | Handler context, replay steps, promises, waits, emits, schedules, cron helpers |
+| `sql.blood` | Per-actor SQLite helpers, lazy fork copy, transactions, deferred SQL effects |
+| `cron.blood` | Five-field UTC cron parser, timezone shift, and next-fire math |
+| `retry.blood`, `retry_ctx.blood` | Golem-style retry policies and durable in-call retry |
+| `schema.blood` | Refined input checks |
+| `actors_tests.blood` | Legacy core behavior tests |
+| `rivet_tests.blood` | Keys, lifecycle, concurrency, SQLite, workflows, cron, events, restarts |
+| `verify_tests.blood` | ActorSpec model, mutation gates, and properties |
 
 ## Quick start
 
 ```blood
-fn parse_u64(s: str, fallback: u64) -> u64 {
-    try { std.num.parse_u64(s.clone())? } catch {
-        std.Malformed { .. } => fallback,
-        std.Overflow { .. } => fallback,
-    }
-}
-
 fn add_handler(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
-    let cur: u64 = parse_u64(ctx.state.clone(), 0u64)
-    let by: u64 = parse_u64(ctx.input.clone(), 0u64)
+    let cur: u64 = try { std.num.parse_u64(ctx.state.clone())? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+    let by: u64 = try { std.num.parse_u64(ctx.input.clone())? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
     ctx.set_state("${cur + by}")
     .Ok(ctx.state.clone())
 }
+
+provide { std.sys.Clock.Live, std.sys.MemFs } {
+    let rt: durable.actors.ActorRuntime = durable.actors.ActorRuntime.new_memory()
+    let def: durable.actors.ActorDef = durable.actors.ActorDef.new("Counter", "0")
+    let _ = durable.actors.ActorRuntime.define(
+        mut rt, def, durable.actors.ActorBehavior.actions(add_handler))?
+    let a: durable.actors.ActorRef = durable.actors.ActorRuntime.get_or_create(
+        mut rt, "Counter", ["c1"], "", 1000u64)?
+    let res: durable.actors.ActorCallResult = durable.actors.ActorRef.action(
+        a.clone(), mut rt, "add", "2", 1000u64,
+        durable.actors.CallOptions.default(), add_handler)?
+}
 ```
 
-Pass `ActorDef.new("Counter", "0")` to `ActorSystem.register`, then call
-`ActorSystem.call(mut sys, "Counter", "c1", "add", "2", now_ms, CallOptions.default(), add_handler)`.
-Use `provide { std.sys.MemFs }` in tests and `ActorSystem.new_file(root)` to
-persist.
+Call and action functions need `std.sys.Clock` and `std.sys.Fs`. Tests provide
+`std.sys.Clock.Live` and `std.sys.MemFs`. Programs use their host services.
+
+## Storage layout
+
+`ActorRuntime.new_file(root)` writes:
+
+- `<root>/meta.json`: defs, schedules, vars, connections, and stream
+  projection cursor.
+- `<root>/events.json`: actor event log and connection event queues.
+- `<root>/records/<type>/<id>.json`: one JSON record per actor.
+- `<root>/actors/<type>/<id>.sqlite`: per-actor SQLite files.
+
+A save writes only actors marked dirty. A legacy `<root>/actors.json`
+snapshot still loads when no bundle exists. Fork writes the new record at once
+and copies the SQLite file on first database use, then removes the fork
+marker. `actor_transaction` wraps several statements in one SQLite
+transaction. `ActorRuntime.load` and query APIs read persisted records before
+they return a view.
 
 ## Behavior notes
 
-- Engines take `now_ms`; they never read a wall clock.
-- Each completed host call or durable step is a save point. The runtime
-  suspends, persists and replays until the handler returns. An effect in
-  flight when a crash happens repeats on recovery.
-- Read-only calls cache successful output. A write clears the cache. A
-  side-effect attempt blocks the actor until `revert`.
-- Recurring schedules use the firing time in the call key, so each firing is
-  distinct while a repeated tick for the same time is idempotent.
-- Replay update requires an idle, unblocked actor. It restores the original
-  record if replay suspends or fails.
-- Webhook URL generation is local and deterministic. `durable.host.HostExchange`
-  serves webhook completion and resumes waiting actors; the package itself
-  has no HTTP listener. You can also bind a server to `deliver_webhook` or
-  `complete_promise`.
-- `fork` copies a record to a new id and marks it phantom. Pass
-  `CallOptions { phantom_id: .Some(fork.phantom_id), ..CallOptions.default() }`
-  to route a call to that fork.
-- The upstream sync contract is in [`parity/contract.json`](../../parity/contract.json).
+- Engines take `now_ms`; they do not read a wall clock.
+- After a restart, define actor defs and behaviors again before calls. `load`
+  runs first when a read API needs files.
+- A host must call `ActorRuntime.tick` or `ActorHost.tick` for timers,
+  schedules, cron jobs, and due workflows.
+- State changes before a wait persist. On resume the runtime keeps changes
+  from other actions that ran during the wait.
+- SQL effects and workflow SQL effects run once and replay from the record.
+- Workflow side-effect broadcasts and schedules record once per call index.
+- A workflow retry counts real attempts, not replay loops. Signals clear a
+  pending wait deadline at once.
+- Fork copies the record, vars, and SQLite database on first use. Calls with
+  `CallOptions.phantom_id` route to the fork record.
+- Bounds: `MAX_ACTOR_EVENTS` 4096, `MAX_CONNECTION_EVENTS` 4096,
+  `MAX_COMPLETED_CALLS` 2048, `MAX_CACHE_ENTRIES` 256,
+  `MAX_OPLOG_STORED_ENTRIES` 2048, `MAX_CRON_HISTORY` 100. Retained oplog
+  entries keep monotonic `seq`. `CRON_DEFAULT_LEASE_MS` is 60000.
+- `ActorOptions` enforces `max_schedules`, `max_queue_size`,
+  `max_queue_message_size`, and `parallel_actions`. Timing limits are passed
+  as `now_ms`.
+- The legacy `ActorSystem` still runs one call at a time in FIFO order. New
+  code should use `ActorRuntime`.
 
-The `verify_tests.blood` suite uses the test-only `verify` dependency. Run
-`blood test durable.actors` from the repository root (27 tests).
+Run `blood test durable.actors` and
+`blood run examples_rivet_live.main`.
 
-For one complete flow with typed JSON state, a durable step, two file-backed
-restarts, and an approval promise, see
-[`examples/golden_path`](../../examples/golden_path/README.md).
+For the older workflow layer over `durable.execution`, see
+[`durable/workflow`](../workflow/README.md).

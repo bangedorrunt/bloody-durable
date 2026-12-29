@@ -19,6 +19,14 @@ fn host_counter_handler(mut ctx: durable.actors.ActorCtx) -> Result<str, durable
     if ctx.method == "get" {
         return .Ok(ctx.state.clone())
     }
+    if ctx.method == "plan" {
+        let _ = ctx.schedule_after(500u64, "add", "1")
+        return .Ok("planned")
+    }
+    if ctx.method == "emit" {
+        ctx.broadcast("room", ctx.input.clone())
+        return .Ok("sent")
+    }
     .Ok(ctx.state.clone())
 }
 
@@ -45,6 +53,33 @@ layer HostPromiseHandler: HostHandler {
     }
 }
 
+fn host_tool_reply() -> str {
+    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"key\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}"
+}
+
+fn host_final_reply(text: str) -> str {
+    "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"${text}\"},\"finish_reason\":\"stop\"}]}"
+}
+
+fn host_tool_stub_config() -> http.ClientStubConfig {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    let route: http.StubRoute = http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/v1/chat" }, 200u16, headers, std.bytes.of_str(host_tool_reply()))
+    http.ClientStubConfig.empty().with_route(route)
+}
+
+layer SessionToolSwitch: ToolExecutor needs { http.ClientStubCtrl } {
+    fn tools() -> Vec<LlmTool> {
+        [LlmTool.with_parameters("lookup", "Lookup a key", "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}}}")]
+    }
+
+    fn execute(session_id: str, call: LlmToolCall) -> Result<str, HostError> {
+        let _ = session_id
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(http.Method.Post, http.StubMatch.Exact { path: "/v1/chat" }, 200u16, http.ClientHeaders.new(), std.bytes.of_str(host_final_reply("final after tool"))))
+        .Ok("tool-result:${call.arguments}".clone())
+    }
+}
+
 fn host_agent_def() -> AgentDef {
     AgentDef {
         name: "echo",
@@ -66,7 +101,8 @@ fn model_stub_config() -> http.ClientStubConfig {
 test "host actor API calls, views, history and errors" {
     provide {
         HostCounterHandler,
-        ActorHost.New("", "http://local", [], .None),
+        ToolExecutor.Empty,
+            ActorHost.New("", "http://local", [], .None),
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(http.ClientStubConfig.empty()),
@@ -108,7 +144,8 @@ test "host webhook delivery resumes a waiting actor" {
     let stub_cfg: http.ClientStubConfig = http.ClientStubConfig.empty()
     provide {
         HostPromiseHandler,
-        ActorHost.New("", "http://local", [], .None),
+        ToolExecutor.Empty,
+            ActorHost.New("", "http://local", [], .None),
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(stub_cfg),
@@ -146,7 +183,8 @@ test "host webhook delivery resumes a waiting actor" {
 test "host bearer auth guards actor and agent routes but not webhooks" {
     provide {
         HostCounterHandler,
-        ActorHost.New("", "http://local", [host_agent_def()], .Some("secret")),
+        ToolExecutor.Empty,
+            ActorHost.New("", "http://local", [host_agent_def()], .Some("secret")),
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(model_stub_config()),
@@ -172,7 +210,8 @@ test "host bearer auth guards actor and agent routes but not webhooks" {
 test "host agent turns journal replies and replay recorded turns" {
     provide {
         HostCounterHandler,
-        ActorHost.New("", "http://local", [host_agent_def()], .None),
+        ToolExecutor.Empty,
+            ActorHost.New("", "http://local", [host_agent_def()], .None),
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(model_stub_config()),
@@ -213,7 +252,8 @@ test "host agent turns journal replies and replay recorded turns" {
 test "host exchange routes actor-scoped durable streams alongside host routes" {
     provide {
         HostCounterHandler,
-        ActorHost.New("", "http://local", [], .None),
+        ToolExecutor.Empty,
+            ActorHost.New("", "http://local", [], .None),
         HostExchange,
         durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
         http.Client.Stub(http.ClientStubConfig.empty()),
@@ -221,14 +261,190 @@ test "host exchange routes actor-scoped durable streams alongside host routes" {
         std.sys.MemFs,
     } {
         ActorHost.register(host_counter_def())?
-        let created: http.TestRes = http.call_exchange(http.TestReq.put("/actors/Counter/a1/streams/events").header("Content-Type", "text/plain"))
+        let call: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Counter/a1/call/add").body_text("5"))
+        assert call.status == 200u16
+        let missing: http.TestRes = http.call_exchange(http.TestReq.put("/actors/Counter/nope/streams/events").header("Content-Type", "text/plain"))
+        assert missing.status == 404u16
+        let created: http.TestRes = http.call_exchange(http.TestReq.put("/actors/Counter/a1/streams/raw").header("Content-Type", "text/plain"))
         assert created.status == 201u16
-        let appended: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Counter/a1/streams/events").header("Content-Type", "text/plain").body_text("hello"))
+        let appended: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Counter/a1/streams/raw").header("Content-Type", "text/plain").body_text("hello"))
         assert appended.status == 204u16
-        let read: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1/streams/events"))
+        let read: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1/streams/raw"))
         assert read.status == 200u16
         assert read.body_text()? == "hello"
         let view: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1"))
-        assert view.status == 404u16
+        assert view.status == 200u16
+        let emitted: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Counter/a1/call/emit").body_text("hello-event"))
+        assert emitted.status == 200u16
+        let projected: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1/streams/events"))
+        assert projected.status == 200u16
+        let pbody: str = projected.body_text()?
+        assert std.text.contains(pbody.clone(), "\"event\":\"room\"") && std.text.contains(pbody.clone(), "\"payload\":\"hello-event\"")
+        let room: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1/streams/room"))
+        assert room.status == 200u16 && std.text.contains(room.body_text()?, "hello-event")
+    }
+}
+
+test "host tick fires schedules and fork and delete routes work" {
+    provide {
+        HostCounterHandler,
+        ToolExecutor.Empty,
+            ActorHost.New("", "http://local", [], .None),
+        HostExchange,
+        durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        ActorHost.register(host_counter_def())?
+        let planned: durable.actors.ActorCallResult = ActorHost.call("Counter", "a1", "plan", "", durable.actors.CallOptions.default(), 0u64)?
+        assert planned.ok
+        let early: Vec<durable.actors.ActorCallResult> = ActorHost.tick(499u64)?
+        assert early.len() == 0u64
+        let fired: Vec<durable.actors.ActorCallResult> = ActorHost.tick(500u64)?
+        assert fired.len() == 1u64 && fired[0].ok && fired[0].output.clone() == "1"
+        let view: durable.actors.ActorView = ActorHost.view("Counter", "a1")?
+        assert view.state.clone() == "1"
+        let forked: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Counter/a1/fork").body_text("copy1"))
+        assert forked.status == 201u16 && std.text.contains(forked.body_text()?, "copy1")
+        let copy_view: durable.actors.ActorView = ActorHost.view("Counter", "copy1")?
+        assert copy_view.state.clone() == "1"
+        let deleted: http.TestRes = http.call_exchange(http.TestReq.delete("/actors/Counter/copy1"))
+        assert deleted.status == 200u16 && std.text.contains(deleted.body_text()?, "true")
+        let gone: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/copy1"))
+        assert gone.status == 404u16
+    }
+}
+
+test "host view loads file-backed state after restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        provide {
+            HostCounterHandler,
+            ToolExecutor.Empty,
+            ActorHost.New("/host-restart", "http://local", [], .None),
+            HostExchange,
+            durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            ActorHost.register(host_counter_def())?
+            let call: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Counter/a1/call/add").body_text("9"))
+            assert call.status == 200u16
+        }
+        provide {
+            HostCounterHandler,
+            ToolExecutor.Empty,
+            ActorHost.New("/host-restart", "http://local", [], .None),
+            HostExchange,
+            durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+            http.Client.Stub(http.ClientStubConfig.empty()),
+        } {
+            let view: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1"))
+            assert view.status == 200u16 && std.text.contains(view.body_text()?, "\"state\":\"9\"")
+            let hist: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Counter/a1/history"))
+            assert hist.status == 200u16
+        }
+    }
+}
+
+test "actor-scoped streams require auth when configured" {
+    provide {
+        HostCounterHandler,
+        ToolExecutor.Empty,
+        ActorHost.New("", "http://local", [], .Some("secret")),
+        HostExchange,
+        durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        ActorHost.register(host_counter_def())?
+        let denied: http.TestRes = http.call_exchange(http.TestReq.put("/actors/Counter/a1/streams/events").header("Content-Type", "text/plain"))
+        assert denied.status == 401u16
+        let call: durable.actors.ActorCallResult = ActorHost.call("Counter", "a1", "add", "1", durable.actors.CallOptions.default(), 1u64)?
+        assert call.ok
+        let allowed: http.TestRes = http.call_exchange(http.TestReq.put("/actors/Counter/a1/streams/events").header("Authorization", "Bearer secret").header("Content-Type", "text/plain"))
+        assert allowed.status == 201u16
+    }
+}
+
+test "agent session persists turns, replays, steers, spawns children and streams deltas" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        provide {
+            HostCounterHandler,
+            ToolExecutor.Empty,
+            ActorHost.New("/host-sessions", "http://local", [host_agent_def()], .None),
+            HostExchange,
+            durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+            http.Client.Stub(model_stub_config()),
+        } {
+            let steer: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/s1/steer").body_text("be brief"))
+            assert steer.status == 200u16 && std.text.contains(steer.body_text()?, "be brief")
+            let p1: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/s1/prompt").header("Idempotency-Key", "r1").body_text("hello"))
+            assert p1.status == 200u16
+            let p1_body: str = p1.body_text()?
+            assert std.text.contains(p1_body.clone(), "hello from model") && std.text.contains(p1_body.clone(), "\"replayed\":false")
+            assert http.ClientStubCtrl.request_count() == 1u64
+            let replay: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/s1/prompt").header("Idempotency-Key", "r1").body_text("hello"))
+            assert replay.status == 200u16 && std.text.contains(replay.body_text()?, "\"replayed\":true")
+            assert http.ClientStubCtrl.request_count() == 1u64
+            let diverge: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/s1/prompt").header("Idempotency-Key", "r1").body_text("changed"))
+            assert diverge.status == 409u16 && std.text.contains(diverge.body_text()?, "history_diverged")
+            let snap: http.TestRes = http.call_exchange(http.TestReq.get("/agents/echo/sessions/s1"))
+            assert snap.status == 200u16
+            let snap_body: str = snap.body_text()?
+            assert std.text.contains(snap_body.clone(), "be brief") && std.text.contains(snap_body.clone(), "hello from model")
+            let stream: http.TestRes = http.call_exchange(http.TestReq.get("/actors/AgentSession/echo:s1/streams/events"))
+            assert stream.status == 200u16
+            let stream_body: str = stream.body_text()?
+            assert std.text.contains(stream_body.clone(), "session.delta") && std.text.contains(stream_body.clone(), "hello from model")
+            let child_json: str = "{\"child_agent\":\"echo\",\"child_session\":\"c1\",\"request_id\":\"child1\",\"input\":\"child task\"}"
+            let child: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/s1/children").body_text(child_json))
+            assert child.status == 200u16 && std.text.contains(child.body_text()?, "hello from model")
+            let parent_after: str = http.call_exchange(http.TestReq.get("/agents/echo/sessions/s1")).body_text()?
+            assert std.text.contains(parent_after.clone(), "echo:c1")
+            let child_snap: http.TestRes = http.call_exchange(http.TestReq.get("/agents/echo/sessions/c1"))
+            assert child_snap.status == 200u16 && std.text.contains(child_snap.body_text()?, "child task")
+            let turns: i64 = durable.actors.actor_scalar_i64("/host-sessions", "AgentSession", "echo:s1", "SELECT COUNT(*) FROM session_turns", [])?
+            assert turns == 1i64
+            let abort: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/s1/abort"))
+            assert abort.status == 200u16 && std.text.contains(abort.body_text()?, "\"status\":\"aborted\"")
+        }
+        provide {
+            HostCounterHandler,
+            ToolExecutor.Empty,
+            ActorHost.New("/host-sessions", "http://local", [host_agent_def()], .None),
+            HostExchange,
+            durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+            http.Client.Stub(model_stub_config()),
+        } {
+            let snap: http.TestRes = http.call_exchange(http.TestReq.get("/agents/echo/sessions/s1"))
+            assert snap.status == 200u16 && std.text.contains(snap.body_text()?, "hello from model")
+            let replay: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/s1/prompt").header("Idempotency-Key", "r1").body_text("hello"))
+            assert replay.status == 200u16 && std.text.contains(replay.body_text()?, "\"replayed\":true")
+            assert http.ClientStubCtrl.request_count() == 0u64
+        }
+    }
+}
+
+test "agent session runs the tool loop through ToolExecutor" {
+    provide {
+        HostCounterHandler,
+        SessionToolSwitch,
+        ActorHost.New("", "http://local", [host_agent_def()], .None),
+        HostExchange,
+        durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+        http.Client.Stub(host_tool_stub_config()),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        let p: http.TestRes = http.call_exchange(http.TestReq.post("/agents/echo/sessions/tools/prompt").header("Idempotency-Key", "tool-r1").body_text("look up x"))
+        assert p.status == 200u16
+        let body: str = p.body_text()?
+        assert std.text.contains(body.clone(), "final after tool") && std.text.contains(body.clone(), "\"tool_rounds\":2")
+        assert http.ClientStubCtrl.request_count() == 2u64
+        let snap: http.TestRes = http.call_exchange(http.TestReq.get("/agents/echo/sessions/tools"))
+        assert snap.status == 200u16
+        let snap_body: str = snap.body_text()?
+        assert std.text.contains(snap_body.clone(), "\"role\":\"tool\"") && std.text.contains(snap_body.clone(), "tool-result:")
     }
 }

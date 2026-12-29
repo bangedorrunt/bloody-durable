@@ -5,29 +5,76 @@
 namespace durable.actors
 
 @derive(std.Json, std.Eq, std.Show)
+struct VarPair {
+    key: str,
+    value: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct ConnectionEventBucket {
+    conn_id: str,
+    events: Vec<EventRecord>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
 struct SystemSnapshot {
     defs: Vec<ActorDef>
     actors: Vec<ActorRecord>
     schedules: Vec<ScheduledCall>
+    @std.Json(default: true) vars: Vec<VarPair>
+    @std.Json(default: true) connections: Vec<ConnectionRecord>
+    @std.Json(default: true) events: Vec<EventRecord>
+    @std.Json(default: true) connection_events: Vec<ConnectionEventBucket>
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct SystemMeta {
+    defs: Vec<ActorDef>
+    schedules: Vec<ScheduledCall>
+    @std.Json(default: true) vars: Vec<VarPair>
+    @std.Json(default: true) connections: Vec<ConnectionRecord>
+    @std.Json(default: true) projected_stream_seq: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct SystemEvents {
+    @std.Json(default: true) events: Vec<EventRecord>
+    @std.Json(default: true) connection_events: Vec<ConnectionEventBucket>
 }
 
 pub struct ActorSystem {
     pub defs: Vec<ActorDef>
     pub actors: Map<str, ActorRecord>
+    pub vars: Map<str, str>
     pub schedules: Vec<ScheduledCall>
+    pub connections: Vec<ConnectionRecord>
+    pub events: Vec<EventRecord>
+    pub connection_events: Map<str, Vec<EventRecord>>
     pub root: Option<str>
     pub loaded: bool
     pub base_url: str
+    pub next_event_seq: u64
+    pub projected_stream_seq: u64
+    pub dirty_actors: Map<str, bool>
+    pub removed_record_paths: Vec<str>
 }
 
 pub fn ActorSystem.new_memory() -> ActorSystem {
     ActorSystem {
         defs: [],
         actors: Map.new(),
+        vars: Map.new(),
         schedules: [],
+        connections: [],
+        events: [],
+        connection_events: Map.new(),
         root: .None,
         loaded: true,
         base_url: "http://127.0.0.1:9006",
+        next_event_seq: 1u64,
+        projected_stream_seq: 0u64,
+        dirty_actors: Map.new(),
+        removed_record_paths: [],
     }
 }
 
@@ -35,10 +82,18 @@ pub fn ActorSystem.new_file(root: str) -> ActorSystem {
     ActorSystem {
         defs: [],
         actors: Map.new(),
+        vars: Map.new(),
         schedules: [],
+        connections: [],
+        events: [],
+        connection_events: Map.new(),
         root: .Some(root.clone()),
         loaded: false,
         base_url: "http://127.0.0.1:9006",
+        next_event_seq: 1u64,
+        projected_stream_seq: 0u64,
+        dirty_actors: Map.new(),
+        removed_record_paths: [],
     }
 }
 
@@ -48,6 +103,141 @@ pub fn ActorSystem.set_base_url(sys: ActorSystem, base_url: str) -> ActorSystem 
 
 fn snapshot_path(root: str) -> str {
     "${root}/actors.json"
+}
+
+fn actor_record_path(root: str, actor_type: str, actor_id: str) -> str {
+    "${root}/records/${safe_sql_segment(actor_type)}/${safe_sql_segment(actor_id)}.json"
+}
+
+fn mark_actor_dirty(mut sys: ActorSystem, actor_type: str, actor_id: str) {
+    sys.dirty_actors.insert(actor_key(actor_type, actor_id), true)
+}
+
+fn mark_actor_removed(mut sys: ActorSystem, actor_type: str, actor_id: str) {
+    match sys.root {
+        .Some(root) => sys.removed_record_paths.push(actor_record_path(root, actor_type, actor_id)),
+        .None => {},
+    }
+}
+
+fn read_text_file(path: str, what: str) -> Result<str, ActorError> needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => return .Err(ActorError.internal("failed to read ${what}")),
+        std.Malformed { .. } => return .Err(ActorError.internal("${what} is not UTF-8")),
+    }
+    .Ok(text)
+}
+
+fn write_text_atomic(path: str, text: str, what: str) -> Result<(), ActorError> needs { std.sys.Fs } {
+    try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(text).view_of())? } catch {
+        std.sys.IoError { .. } => return .Err(ActorError.internal("failed to write ${what}")),
+    }
+    .Ok(())
+}
+
+fn apply_loaded_record(mut sys: ActorSystem, raw: ActorRecord) {
+    let rec: ActorRecord = ActorRecord.normalized(raw)
+    let active: Option<ActiveCall> = match rec.active {
+        .Some(a) => .Some(ActiveCall.normalized(a.clone())),
+        .None => .None,
+    }
+    let loaded: ActorRecord = ActorRecord { active, awake: false, cache: [], ..rec }
+    let key: str = actor_key(loaded.actor_type.clone(), loaded.actor_id.clone())
+    sys.actors.insert(key, loaded)
+}
+
+fn refresh_event_seq(mut sys: ActorSystem) {
+    let mut_seq: u64 = sys.events.len() + 1u64
+    for i in 0..sys.events.len() {
+        if sys.events[i].seq >= mut_seq {
+            mut_seq = sys.events[i].seq + 1u64
+        }
+    }
+    sys.next_event_seq = mut_seq
+}
+
+fn load_legacy_snapshot(mut sys: ActorSystem, root: str) -> Result<(), ActorError> needs { std.sys.Fs } {
+    let path: str = snapshot_path(root.clone())
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch {
+        std.sys.IoError { .. } => return .Err(ActorError.internal("failed to stat actor snapshot")),
+    }
+    if !exists {
+        return .Ok(())
+    }
+    let text: str = read_text_file(path.clone(), "actor snapshot")?
+    let parsed: Option<SystemSnapshot> = try { Option.Some<SystemSnapshot>(std.json.decode<SystemSnapshot>(text)?) } catch {
+        std.json.Bad { .. } => Option.None<SystemSnapshot>,
+    }
+    let snap: SystemSnapshot = match parsed {
+        .Some(s) => s,
+        .None => return .Err(ActorError.internal("actor snapshot is corrupt")),
+    }
+    sys.defs = snap.defs.clone()
+    for i in 0..snap.vars.len() {
+        let pair: VarPair = snap.vars[i].clone()
+        sys.vars.insert(pair.key.clone(), pair.value.clone())
+    }
+    for i in 0..snap.actors.len() {
+        apply_loaded_record(mut sys, snap.actors[i].clone())
+    }
+    for entry in sys.actors.entries() {
+        let rec: ActorRecord = entry.1.clone()
+        if rec.started && sys.vars.lookup_str(entry.0.clone()) is .None {
+            sys.vars.insert(entry.0.clone(), rec.state.clone())
+        }
+    }
+    sys.connections = snap.connections.clone()
+    sys.events = snap.events.clone()
+    refresh_event_seq(mut sys)
+    for i in 0..snap.connection_events.len() {
+        let bucket: ConnectionEventBucket = snap.connection_events[i].clone()
+        sys.connection_events.insert(bucket.conn_id.clone(), bucket.events.clone())
+    }
+    let loaded_schedules: Vec<ScheduledCall> = []
+    for i in 0..snap.schedules.len() {
+        loaded_schedules.push(ScheduledCall.normalized(snap.schedules[i].clone()))
+    }
+    sys.schedules = loaded_schedules
+    .Ok(())
+}
+
+fn load_record_bundles(mut sys: ActorSystem, root: str) -> Result<(), ActorError> needs { std.sys.Fs } {
+    let dir: str = "${root}/records"
+    let exists: bool = try { std.sys.Fs.exists(dir.clone())? } catch {
+        std.sys.IoError { .. } => return .Err(ActorError.internal("failed to stat actor records")),
+    }
+    if !exists {
+        return .Ok(())
+    }
+    let types: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir.clone())? } catch {
+        std.sys.IoError { .. } => return .Err(ActorError.internal("failed to list actor records")),
+    }
+    for t in types {
+        let type_dir: str = "${dir}/${t.name}"
+        let files_opt: Option<Vec<std.sys.DirEntry>> = try { Option.Some<Vec<std.sys.DirEntry>>(std.sys.Fs.list(type_dir.clone())?) } catch {
+            std.sys.IoError { .. } => Option.None<Vec<std.sys.DirEntry>>,
+        }
+        match files_opt {
+            .Some(files) => {
+                for f in files {
+                    if !std.text.ends_with(f.name.clone(), ".json") {
+                        continue
+                    }
+                    let path: str = "${type_dir}/${f.name}"
+                    let text: str = read_text_file(path.clone(), "actor record")?
+                    let parsed: Option<ActorRecord> = try { Option.Some<ActorRecord>(std.json.decode<ActorRecord>(text)?) } catch {
+                        std.json.Bad { .. } => Option.None<ActorRecord>,
+                    }
+                    match parsed {
+                        .Some(rec) => apply_loaded_record(mut sys, rec),
+                        .None => return .Err(ActorError.internal("actor record is corrupt")),
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    .Ok(())
 }
 
 pub fn ActorSystem.load(mut sys: ActorSystem) -> Result<(), ActorError> needs { std.sys.Fs } {
@@ -61,61 +251,124 @@ pub fn ActorSystem.load(mut sys: ActorSystem) -> Result<(), ActorError> needs { 
             return .Ok(())
         },
     }
-    let path: str = snapshot_path(root.clone())
-    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch {
-        std.sys.IoError { .. } => return .Err(ActorError.internal("failed to stat actor snapshot")),
+    let meta_path: str = "${root}/meta.json"
+    let meta_exists: bool = try { std.sys.Fs.exists(meta_path.clone())? } catch {
+        std.sys.IoError { .. } => return .Err(ActorError.internal("failed to stat actor metadata")),
     }
-    if exists {
-        let text: str = try { std.sys.Fs.read_text(path.clone())? } catch {
-            std.sys.IoError { .. } => return .Err(ActorError.internal("failed to read actor snapshot")),
-            std.Malformed { .. } => return .Err(ActorError.internal("actor snapshot is not UTF-8")),
+    if meta_exists {
+        let text: str = read_text_file(meta_path.clone(), "actor metadata")?
+        let parsed: Option<SystemMeta> = try { Option.Some<SystemMeta>(std.json.decode<SystemMeta>(text)?) } catch {
+            std.json.Bad { .. } => Option.None<SystemMeta>,
         }
-        let parsed: Option<SystemSnapshot> = try { Option.Some<SystemSnapshot>(std.json.decode<SystemSnapshot>(text)?) } catch {
-            std.json.Bad { .. } => Option.None<SystemSnapshot>,
+        let meta: SystemMeta = match parsed {
+            .Some(m) => m,
+            .None => return .Err(ActorError.internal("actor metadata is corrupt")),
         }
-        match parsed {
-            .Some(snap) => {
-                sys.defs = snap.defs.clone()
-                for i in 0..snap.actors.len() {
-                    let rec: ActorRecord = ActorRecord.normalized(snap.actors[i].clone())
-                    let active: Option<ActiveCall> = match rec.active {
-                        .Some(a) => .Some(ActiveCall.normalized(a.clone())),
-                        .None => .None,
-                    }
-                    let loaded: ActorRecord = ActorRecord { active, ..rec }
-                    let key: str = actor_key(loaded.actor_type.clone(), loaded.actor_id.clone())
-                    sys.actors.insert(key, loaded)
-                }
-                let loaded_schedules: Vec<ScheduledCall> = []
-                for i in 0..snap.schedules.len() {
-                    loaded_schedules.push(ScheduledCall.normalized(snap.schedules[i].clone()))
-                }
-                sys.schedules = loaded_schedules
-            },
-            .None => return .Err(ActorError.internal("actor snapshot is corrupt")),
+        sys.defs = meta.defs.clone()
+        for i in 0..meta.vars.len() {
+            let pair: VarPair = meta.vars[i].clone()
+            sys.vars.insert(pair.key.clone(), pair.value.clone())
         }
+        sys.connections = meta.connections.clone()
+        sys.projected_stream_seq = meta.projected_stream_seq
+        let loaded_schedules: Vec<ScheduledCall> = []
+        for i in 0..meta.schedules.len() {
+            loaded_schedules.push(ScheduledCall.normalized(meta.schedules[i].clone()))
+        }
+        sys.schedules = loaded_schedules
+        let events_path: str = "${root}/events.json"
+        let events_exists: bool = try { std.sys.Fs.exists(events_path.clone())? } catch {
+            std.sys.IoError { .. } => return .Err(ActorError.internal("failed to stat actor events")),
+        }
+        if events_exists {
+            let ev_text: str = read_text_file(events_path.clone(), "actor events")?
+            let ev_parsed: Option<SystemEvents> = try { Option.Some<SystemEvents>(std.json.decode<SystemEvents>(ev_text)?) } catch {
+                std.json.Bad { .. } => Option.None<SystemEvents>,
+            }
+            let evs: SystemEvents = match ev_parsed {
+                .Some(e) => e,
+                .None => return .Err(ActorError.internal("actor events are corrupt")),
+            }
+            sys.events = evs.events.clone()
+            for i in 0..evs.connection_events.len() {
+                let bucket: ConnectionEventBucket = evs.connection_events[i].clone()
+                sys.connection_events.insert(bucket.conn_id.clone(), bucket.events.clone())
+            }
+        }
+        refresh_event_seq(mut sys)
+        load_record_bundles(mut sys, root.clone())?
+        for entry in sys.actors.entries() {
+            let rec: ActorRecord = entry.1.clone()
+            if rec.started && sys.vars.lookup_str(entry.0.clone()) is .None {
+                sys.vars.insert(entry.0.clone(), rec.state.clone())
+            }
+        }
+    } else {
+        load_legacy_snapshot(mut sys, root.clone())?
     }
+    sys.dirty_actors = Map.new()
+    sys.removed_record_paths = []
     sys.loaded = true
     .Ok(())
 }
 
-pub fn ActorSystem.save(e: ActorSystem) -> Result<(), ActorError> needs { std.sys.Fs } {
+pub fn ActorSystem.save(mut e: ActorSystem) -> Result<(), ActorError> needs { std.sys.Fs } {
     let root: str = match e.root {
         .Some(r) => r,
         .None => return .Ok(()),
     }
-    let actors: Vec<ActorRecord> = []
-    for entry in e.actors.entries() {
-        actors.push(entry.1.clone())
-    }
-    let snap: SystemSnapshot = SystemSnapshot { defs: e.defs.clone(), actors, schedules: e.schedules.clone() }
-    let text: str = std.json.encode(snap)
     try { std.sys.Fs.make_dir_all(root.clone())? } catch {
         std.sys.IoError { .. } => return .Err(ActorError.internal("failed to create actor root")),
     }
-    try { std.sys.Fs.write_atomic(snapshot_path(root.clone()), std.bytes.of_str(text).view_of())? } catch {
-        std.sys.IoError { .. } => return .Err(ActorError.internal("failed to write actor snapshot")),
+    let vars: Vec<VarPair> = []
+    for entry in e.vars.entries() {
+        vars.push(VarPair { key: entry.0.clone(), value: entry.1.clone() })
     }
+    let meta: SystemMeta = SystemMeta {
+        defs: e.defs.clone(), schedules: e.schedules.clone(), vars, connections: e.connections.clone(),
+        projected_stream_seq: e.projected_stream_seq,
+    }
+    write_text_atomic("${root}/meta.json".clone(), std.json.encode(meta), "actor metadata")?
+    let buckets: Vec<ConnectionEventBucket> = []
+    for entry in e.connection_events.entries() {
+        buckets.push(ConnectionEventBucket { conn_id: entry.0.clone(), events: entry.1.clone() })
+    }
+    let evs: SystemEvents = SystemEvents { events: e.events.clone(), connection_events: buckets }
+    write_text_atomic("${root}/events.json".clone(), std.json.encode(evs), "actor events")?
+    let dirty_keys: Vec<str> = []
+    for entry in e.dirty_actors.entries() {
+        dirty_keys.push(entry.0.clone())
+    }
+    for i in 0..dirty_keys.len() {
+        let key: str = dirty_keys[i].clone()
+        match e.actors.lookup_str(key) {
+            .Some(rec) => {
+                let path: str = actor_record_path(root.clone(), rec.actor_type.clone(), rec.actor_id.clone())
+                let dir: str = sql_parent_dir(path.clone())
+                if dir.len() > 0u64 {
+                    try { std.sys.Fs.make_dir_all(dir)? } catch {
+                        std.sys.IoError { .. } => return .Err(ActorError.internal("failed to create actor record directory")),
+                    }
+                }
+                let persisted: ActorRecord = ActorRecord { cache: [], ..rec.clone() }
+                write_text_atomic(path, std.json.encode(persisted), "actor record")?
+            },
+            .None => {},
+        }
+    }
+    for i in 0..e.removed_record_paths.len() {
+        let path: str = e.removed_record_paths[i].clone()
+        let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch {
+            std.sys.IoError { .. } => return .Err(ActorError.internal("failed to stat stale actor record")),
+        }
+        if exists {
+            try { std.sys.Fs.remove(path)? } catch {
+                std.sys.IoError { .. } => return .Err(ActorError.internal("failed to remove stale actor record")),
+            }
+        }
+    }
+    e.dirty_actors = Map.new()
+    e.removed_record_paths = []
     .Ok(())
 }
 
@@ -141,7 +394,7 @@ pub fn ActorSystem.register(mut sys: ActorSystem, def: ActorDef) -> Result<(), A
     if !replaced {
         sys.defs.push(def.clone())
     }
-    ActorSystem.save(sys)
+    ActorSystem.save(mut sys)
 }
 
 pub fn ActorSystem.has_def(sys: ActorSystem, actor_type: str) -> bool {
@@ -153,7 +406,124 @@ fn get_record(sys: ActorSystem, actor_type: str, actor_id: str) -> Option<ActorR
 }
 
 fn put_record(mut sys: ActorSystem, rec: ActorRecord) {
+    let cleared: ActorRecord = ActorRecord { cache: [], ..rec.clone() }
+    sys.actors.insert(actor_key(cleared.actor_type.clone(), cleared.actor_id.clone()), cleared)
+    mark_actor_dirty(mut sys, rec.actor_type.clone(), rec.actor_id.clone())
+}
+
+fn put_record_keep_cache(mut sys: ActorSystem, rec: ActorRecord) {
     sys.actors.insert(actor_key(rec.actor_type.clone(), rec.actor_id.clone()), rec.clone())
+    mark_actor_dirty(mut sys, rec.actor_type.clone(), rec.actor_id.clone())
+}
+
+fn trim_events(list: Vec<EventRecord>, max_len: u64) -> Vec<EventRecord> {
+    if max_len == 0u64 || list.len() <= max_len {
+        return list.clone()
+    }
+    let start: u64 = list.len() - max_len
+    let kept: Vec<EventRecord> = []
+    for i in start..list.len() {
+        kept.push(list[i].clone())
+    }
+    kept
+}
+
+fn push_completed(mut rec: ActorRecord, call: CompletedCall) {
+    rec.completed.push(call.clone())
+    rec.completed = trim_completed(rec.completed.clone(), MAX_COMPLETED_CALLS)
+}
+
+fn trim_completed(list: Vec<CompletedCall>, max_len: u64) -> Vec<CompletedCall> {
+    if max_len == 0u64 || list.len() <= max_len {
+        return list.clone()
+    }
+    let start: u64 = list.len() - max_len
+    let kept: Vec<CompletedCall> = []
+    for i in start..list.len() {
+        kept.push(list[i].clone())
+    }
+    kept
+}
+
+fn apply_ctx_effects(mut sys: ActorSystem, rec_in: ActorRecord, ctx: ActorCtx, now_ms: u64) -> ActorRecord {
+    let rec: ActorRecord = rec_in.clone()
+    if ctx.vars_changed {
+        sys.vars.insert(actor_vars_key(rec.clone()), ctx.vars.clone())
+    }
+    for i in 0..ctx.pending_events.len() {
+        let emit: EventEmit = ctx.pending_events[i].clone()
+        let seq: u64 = sys.next_event_seq
+        sys.next_event_seq = seq + 1u64
+        let ev: EventRecord = EventRecord {
+            seq,
+            actor_type: rec.actor_type.clone(),
+            actor_id: rec.actor_id.clone(),
+            event: emit.event.clone(),
+            payload: emit.payload.clone(),
+            conn_id: emit.conn_id.clone(),
+            at_ms: now_ms,
+        }
+        sys.events.push(ev.clone())
+        sys.events = trim_events(sys.events.clone(), MAX_ACTOR_EVENTS)
+        let targets: Vec<str> = []
+        match emit.conn_id.clone() {
+            .Some(cid) => {
+                targets.push(cid.clone())
+                if !std.text.starts_with(emit.event.clone(), "actor.") {
+                    targets.push("actor:${rec.actor_type}:${rec.actor_id}".clone())
+                }
+            },
+            .None => {
+                for j in 0..sys.connections.len() {
+                    let c: ConnectionRecord = sys.connections[j].clone()
+                    if c.actor_type == rec.actor_type && c.actor_id == rec.actor_id {
+                        targets.push(c.id.clone())
+                    }
+                }
+            },
+        }
+        for t in 0..targets.len() {
+            let cid: str = targets[t].clone()
+            let existing: Vec<EventRecord> = match sys.connection_events.lookup_str(cid.clone()) {
+                .Some(list) => list.clone(),
+                .None => [],
+            }
+            let next: Vec<EventRecord> = existing.clone()
+            next.push(ev.clone())
+            sys.connection_events.insert(cid, trim_events(next, MAX_CONNECTION_EVENTS))
+        }
+    }
+    for i in 0..ctx.pending_schedules.len() {
+        let s: ScheduledCall = ctx.pending_schedules[i].clone()
+        let found: bool = false
+        for j in 0..sys.schedules.len() {
+            if sys.schedules[j].key == s.key {
+                found = true
+                break
+            }
+        }
+        if !found {
+            sys.schedules.push(s)
+        }
+    }
+    for i in 0..ctx.pending_cron_jobs.len() {
+        let mut_job: CronJob = ctx.pending_cron_jobs[i].clone()
+        if mut_job.next_run_at_ms == 0u64 {
+            mut_job.next_run_at_ms = cron_next_for_job(mut_job.clone(), now_ms)
+        }
+        let found: bool = false
+        for j in 0..rec.cron_jobs.len() {
+            if rec.cron_jobs[j].name == mut_job.name {
+                rec.cron_jobs[j] = mut_job.clone()
+                found = true
+                break
+            }
+        }
+        if !found {
+            rec.cron_jobs.push(mut_job.clone())
+        }
+    }
+    rec.clone()
 }
 
 fn completed_result(rec: ActorRecord, call: CompletedCall, cached: bool) -> ActorCallResult {
@@ -225,6 +595,11 @@ fn active_or_queued(rec: ActorRecord, key: str) -> bool {
         .Some(a) => if a.call_key == key { return true },
         .None => {},
     }
+    for i in 0..rec.waiting.len() {
+        if rec.waiting[i].call_key == key {
+            return true
+        }
+    }
     for i in 0..rec.queue.len() {
         if rec.queue[i].key == key {
             return true
@@ -259,7 +634,19 @@ fn cache_put(mut rec: ActorRecord, entry: CacheEntry) {
         out.push(c)
     }
     out.push(entry.clone())
-    rec.cache = out
+    rec.cache = trim_cache(out, MAX_CACHE_ENTRIES)
+}
+
+fn trim_cache(list: Vec<CacheEntry>, max_len: u64) -> Vec<CacheEntry> {
+    if max_len == 0u64 || list.len() <= max_len {
+        return list.clone()
+    }
+    let start: u64 = list.len() - max_len
+    let kept: Vec<CacheEntry> = []
+    for i in start..list.len() {
+        kept.push(list[i].clone())
+    }
+    kept
 }
 
 fn new_call_key(mut rec: ActorRecord, method: str) -> str {
@@ -275,8 +662,16 @@ fn enqueue_call(mut rec: ActorRecord, q: QueuedCall) {
 fn append_entries(mut rec: ActorRecord, entries: Vec<OplogEntry>, now_ms: u64) {
     for i in 0..entries.len() {
         let e: OplogEntry = entries[i].clone()
-        let seq: u64 = rec.oplog.len() + 1u64
-        rec.oplog.push(OplogEntry { seq, committed: true, at_ms: now_ms, ..e.clone() })
+        let prev: u64 = if rec.oplog.len() == 0u64 { 0u64 } else { rec.oplog[rec.oplog.len() - 1u64].seq }
+        rec.oplog.push(OplogEntry { seq: prev + 1u64, committed: true, at_ms: now_ms, ..e.clone() })
+    }
+    if rec.oplog.len() > MAX_OPLOG_STORED_ENTRIES {
+        let start: u64 = rec.oplog.len() - MAX_OPLOG_STORED_ENTRIES
+        let kept: Vec<OplogEntry> = []
+        for i in start..rec.oplog.len() {
+            kept.push(rec.oplog[i].clone())
+        }
+        rec.oplog = kept
     }
 }
 
@@ -337,11 +732,22 @@ fn build_active(q: QueuedCall, base_state: str, now_ms: u64) -> ActiveCall {
         wait_kind: "none",
         wait: .NoWait,
         started_at_ms: now_ms,
+        concurrent: q.concurrent,
+        connection_id: q.connection_id.clone(),
+        scheduled_fire: q.scheduled_fire.clone(),
     }
+}
+
+fn actor_vars_key(rec: ActorRecord) -> str {
+    actor_key(rec.actor_type.clone(), rec.actor_id.clone())
 }
 
 fn build_ctx(rec: ActorRecord, active: ActiveCall, sys: ActorSystem) -> ActorCtx {
     let idem: str = opaque_id("idem", [rec.actor_type.clone(), rec.actor_id.clone(), active.call_key.clone()])
+    let vars: str = match sys.vars.lookup_str(actor_vars_key(rec.clone())) {
+        .Some(v) => v.clone(),
+        .None => rec.state.clone(),
+    }
     ActorCtx {
         actor_type: rec.actor_type.clone(),
         actor_id: rec.actor_id.clone(),
@@ -352,7 +758,7 @@ fn build_ctx(rec: ActorRecord, active: ActiveCall, sys: ActorSystem) -> ActorCtx
         now_ms: 0u64,
         attempt: active.attempts,
         read_only: active.read_only,
-        state: active.base_state.clone(),
+        state: rec.state.clone(),
         idem_key: idem,
         replay: active.entries.clone(),
         position: 0u64,
@@ -361,12 +767,26 @@ fn build_ctx(rec: ActorRecord, active: ActiveCall, sys: ActorSystem) -> ActorCtx
         pending_promises: [],
         base_url: sys.base_url.clone(),
         suspended: false,
+        replay_state_locked: active.waiting_until_ms is .Some(_) || active.waiting_promise is .Some(_),
         wait_kind: "none",
-        wait_until_ms: .None,
+        wait_until_ms: active.waiting_until_ms,
         wait_promise_id: .None,
         retry_trace: [],
         side_effects: 0u64,
         deferred_writes: [],
+        key: rec.key.clone(),
+        vars,
+        sql_root: sys.root.clone(),
+        conn_id: active.connection_id.clone(),
+        fork_input: rec.fork_input.clone(),
+        fork_actor_id: rec.fork_parent.clone() ?? "",
+        scheduled_fire: active.scheduled_fire.clone(),
+        pending_events: [],
+        destroy_requested: false,
+        sleep_requested: false,
+        vars_changed: false,
+        pending_schedules: [],
+        pending_cron_jobs: [],
     }
 }
 
@@ -399,46 +819,57 @@ fn finish_active(mut sys: ActorSystem, key: str, ctx: ActorCtx, result: Result<s
     }
     let mut_active: ActiveCall = active.clone()
     let pending_entries: Vec<OplogEntry> = ctx.pending.clone()
-    let read_only_violation: bool = active.read_only && (ctx.side_effects > 0u64 || ctx.state != active.base_state || ctx.suspended)
-    if ctx.suspended && !read_only_violation {
-        for i in 0..pending_entries.len() {
-            mut_active.entries.push(pending_entries[i].clone())
-        }
-        let wait: WaitKind = WaitKind.from_suspend_request(ctx.wait_kind.clone())
-        let paused: ActiveCall = ActiveCall {
-            waiting_until_ms: ctx.wait_until_ms,
-            waiting_promise: ctx.wait_promise_id.clone(),
-            ..ActiveCall.with_wait(mut_active.clone(), wait)
-        }
-        merge_promises(mut mut_rec, ctx.pending_promises.clone())
-        mut_rec.active = .Some(paused.clone())
-        mut_rec = ActorRecord.with_phase(mut_rec, .Waiting)
-        mut_rec.updated_at_ms = now_ms
-        put_record(mut sys, mut_rec.clone())
-        ActorSystem.save(sys)?
-        return .Ok(active_result(mut_rec, paused, "waiting", now_ms))
-    }
+    let read_only_violation: bool = active.read_only && (ctx.side_effects > 0u64 || ctx.vars_changed || ctx.state != active.base_state || ctx.suspended)
     if read_only_violation {
         let err: ActorError = ActorError.new(READ_ONLY_SIDE_EFFECT.clone(), "a read-only method attempted a side effect")
         let call: CompletedCall = make_completed(active.call_key.clone(), active.method.clone(), active.input.clone(), active.input_hash.clone(), false, "", err.clone(), now_ms)
-        mut_rec.completed.push(call.clone())
+        push_completed(mut mut_rec, call.clone())
         mut_rec.active = .None
         mut_rec = ActorRecord.with_phase(mut_rec, .Blocked)
         mut_rec.last_error = err.message.clone()
         mut_rec.failed_state = .Some(active.base_state.clone())
         mut_rec.updated_at_ms = now_ms
         put_record(mut sys, mut_rec.clone())
-        ActorSystem.save(sys)?
+        ActorSystem.save(mut sys)?
         return .Ok(completed_result(mut_rec, call, false))
+    }
+    mut_rec = apply_ctx_effects(mut sys, mut_rec.clone(), ctx.clone(), now_ms)
+    if ctx.destroy_requested {
+        mut_rec.destroy_request = true
+    }
+    if ctx.sleep_requested {
+        mut_rec.sleep_request = true
+    }
+    if ctx.suspended {
+        for i in 0..pending_entries.len() {
+            mut_active.entries.push(pending_entries[i].clone())
+        }
+        let wait: WaitKind = WaitKind.from_suspend_request(ctx.wait_kind.clone())
+        let paused: ActiveCall = ActiveCall {
+            base_state: ctx.state.clone(),
+            waiting_until_ms: ctx.wait_until_ms,
+            waiting_promise: ctx.wait_promise_id.clone(),
+            ..ActiveCall.with_wait(mut_active.clone(), wait)
+        }
+        mut_rec.state = ctx.state.clone()
+        merge_promises(mut mut_rec, ctx.pending_promises.clone())
+        if active.concurrent {
+            mut_rec.waiting.push(paused.clone())
+            mut_rec.active = .None
+        } else {
+            mut_rec.active = .Some(paused.clone())
+        }
+        mut_rec = ActorRecord.with_phase(mut_rec, .Waiting)
+        mut_rec.updated_at_ms = now_ms
+        put_record(mut sys, mut_rec.clone())
+        ActorSystem.save(mut sys)?
+        return .Ok(active_result(mut_rec, paused, "waiting", now_ms))
     }
     for i in 0..pending_entries.len() {
         mut_active.entries.push(pending_entries[i].clone())
     }
     append_entries(mut mut_rec, mut_active.entries.clone(), now_ms)
-    let final_state: bool = true
-    if final_state {
-        mut_rec.state = ctx.state.clone()
-    }
+    mut_rec.state = ctx.state.clone()
     merge_promises(mut mut_rec, ctx.pending_promises.clone())
     let (ok, output, err): (bool, str, ActorError) = match result.clone() {
         .Ok(out) => (true, out, ActorError.new("", "")),
@@ -455,11 +886,12 @@ fn finish_active(mut sys: ActorSystem, key: str, ctx: ActorCtx, result: Result<s
         }
     }
     if !replaced_completed {
-        mut_rec.completed.push(call.clone())
+        push_completed(mut mut_rec, call.clone())
     }
     mut_rec.calls = mut_rec.calls + 1u64
     mut_rec.active = .None
-    mut_rec = ActorRecord.with_phase(mut_rec, .Idle)
+    let next_phase: ActorPhase = if mut_rec.waiting.len() > 0u64 { .Waiting } else { .Idle }
+    mut_rec = ActorRecord.with_phase(mut_rec, next_phase)
     mut_rec.last_error = ""
     mut_rec.updated_at_ms = now_ms
     if active.read_only {
@@ -480,8 +912,12 @@ fn finish_active(mut sys: ActorSystem, key: str, ctx: ActorCtx, result: Result<s
         mut_rec.cache = []
     }
     maybe_snapshot(mut mut_rec, def.clone(), now_ms)
-    put_record(mut sys, mut_rec.clone())
-    ActorSystem.save(sys)?
+    if active.read_only && ok {
+        put_record_keep_cache(mut sys, mut_rec.clone())
+    } else {
+        put_record(mut sys, mut_rec.clone())
+    }
+    ActorSystem.save(mut sys)?
     .Ok(completed_result(mut_rec, call_out, false))
 }
 
@@ -532,6 +968,7 @@ fn active_ready(active: ActiveCall, rec: ActorRecord, now_ms: u64) -> bool {
             .Some(until) => now_ms >= until,
             .None => true,
         },
+        .Sql => false,
         .Promise => match active.waiting_promise {
             .Some(pid) => {
                 for i in 0..rec.promises.len() {
@@ -565,6 +1002,34 @@ pub fn ActorSystem.drain(mut sys: ActorSystem, actor_type: str, actor_id: str, n
         if rec.phase.is_blocked() {
             break
         }
+        let ready_idx: Option<u64> = .None
+        for i in 0..rec.waiting.len() {
+            let w: ActiveCall = rec.waiting[i].clone()
+            if active_ready(w, rec.clone(), now_ms) {
+                ready_idx = .Some(i)
+                break
+            }
+        }
+        if ready_idx is .Some(_) {
+            let idx: u64 = ready_idx ?? 0u64
+            let ready_call: ActiveCall = rec.waiting[idx].clone()
+            let rest_wait: Vec<ActiveCall> = []
+            for i in 0..rec.waiting.len() {
+                if i != idx {
+                    rest_wait.push(rec.waiting[i].clone())
+                }
+            }
+            let running_rec: ActorRecord = rec.clone()
+            running_rec.waiting = rest_wait
+            running_rec.active = .Some(ready_call)
+            running_rec = ActorRecord.with_phase(running_rec, .Running)
+            running_rec.updated_at_ms = now_ms
+            put_record(mut sys, running_rec.clone())
+            ActorSystem.save(mut sys)?
+            let rep: ActorCallResult = run_active(mut sys, actor_type.clone(), actor_id.clone(), now_ms, handler)?
+            results.push(rep)
+            continue
+        }
         match rec.active {
             .Some(a) => {
                 if !active_ready(a.clone(), rec.clone(), now_ms) {
@@ -592,7 +1057,7 @@ pub fn ActorSystem.drain(mut sys: ActorSystem, actor_type: str, actor_id: str, n
                 let running_rec: ActorRecord = ActorRecord.with_phase(next_rec, .Running)
                 running_rec.updated_at_ms = now_ms
                 put_record(mut sys, running_rec.clone())
-                ActorSystem.save(sys)?
+                ActorSystem.save(mut sys)?
                 let rep: ActorCallResult = run_active(mut sys, actor_type.clone(), actor_id.clone(), now_ms, handler)?
                 results.push(rep)
             },
@@ -662,17 +1127,17 @@ pub fn ActorSystem.call(mut sys: ActorSystem, actor_type: str, actor_id: str, me
     if user_key is .Some(_) {
         match find_completed(mut_rec.clone(), call_key.clone()) {
             .Some(done) => {
-                put_record(mut sys, mut_rec.clone())
                 return .Ok(completed_result(mut_rec, done, false))
             },
             .None => {},
         }
         if active_or_queued(mut_rec.clone(), call_key.clone()) {
-            put_record(mut sys, mut_rec.clone())
             let q: QueuedCall = QueuedCall {
                 key: call_key.clone(), actor_type: actor_type.clone(), actor_id: actor_id.clone(),
                 method: method.clone(), input: input.clone(), read_only: opts.read_only,
                 read_only_ttl_ms: opts.read_only_ttl_ms, trigger: opts.trigger, enqueued_at_ms: now_ms,
+                concurrent: opts.concurrent, connection_id: opts.connection_id.clone(),
+                scheduled_fire: opts.scheduled_fire.clone(),
             }
             return .Ok(queued_result(mut_rec, q, now_ms))
         }
@@ -692,11 +1157,12 @@ pub fn ActorSystem.call(mut sys: ActorSystem, actor_type: str, actor_id: str, me
                         key: call_key.clone(), actor_type: actor_type.clone(), actor_id: actor_id.clone(),
                         method: method.clone(), input: input.clone(), at_ms: at, interval_ms: .None,
                         phase: .Pending, fired: false, cancelled: false, created_at_ms: now_ms,
+                        kind: "at", job_name: "",
                     }
                     sys.schedules.push(sched)
                 }
                 put_record(mut sys, mut_rec.clone())
-                ActorSystem.save(sys)?
+                ActorSystem.save(mut sys)?
                 return .Ok(ActorCallResult {
                     key: call_key.clone(), actor_type: actor_type.clone(), actor_id: actor_id.clone(), method: method.clone(), status: "scheduled",
                     ok: false, output: "", error_code: "", error_message: "",
@@ -706,11 +1172,17 @@ pub fn ActorSystem.call(mut sys: ActorSystem, actor_type: str, actor_id: str, me
         },
         .None => {},
     }
+    if def.options.max_queue_message_size > 0u64 && input.len() > def.options.max_queue_message_size {
+        return .Err(ActorError.refused("actor call input exceeds max_queue_message_size"))
+    }
+    if def.options.max_queue_size > 0u64 && mut_rec.queue.len() >= def.options.max_queue_size {
+        return .Err(ActorError.refused("actor queue is full"))
+    }
     let hash: str = input_hash(input.clone())
     if opts.read_only && !opts.skip_cache {
         match cache_lookup(mut_rec.clone(), method.clone(), hash.clone(), now_ms) {
             .Some(c) => {
-                put_record(mut sys, mut_rec.clone())
+                put_record_keep_cache(mut sys, mut_rec.clone())
                 return .Ok(ActorCallResult {
                     key: call_key.clone(), actor_type: actor_type.clone(), actor_id: actor_id.clone(), method: method.clone(), status: "completed",
                     ok: true, output: c.output.clone(), error_code: "", error_message: "",
@@ -730,22 +1202,39 @@ pub fn ActorSystem.call(mut sys: ActorSystem, actor_type: str, actor_id: str, me
         read_only_ttl_ms: opts.read_only_ttl_ms,
         trigger: opts.trigger,
         enqueued_at_ms: now_ms,
+        concurrent: opts.concurrent,
+        connection_id: opts.connection_id.clone(),
+        scheduled_fire: opts.scheduled_fire.clone(),
     }
-    if mut_rec.active is .Some(_) || mut_rec.queue.len() > 0u64 {
+    let active_slot: Option<ActiveCall> = if opts.concurrent && def.options.parallel_actions {
+        .None
+    } else {
+        mut_rec.active.clone()
+    }
+    if active_slot is .Some(_) || mut_rec.queue.len() > 0u64 {
         enqueue_call(mut mut_rec, q.clone())
         put_record(mut sys, mut_rec.clone())
-        ActorSystem.save(sys)?
+        ActorSystem.save(mut sys)?
         return .Ok(queued_result(mut_rec, q, now_ms))
     }
     if !opts.read_only {
         mut_rec.cache = []
+    }
+    if opts.concurrent {
+        match mut_rec.active.clone() {
+            .Some(parked) => {
+                mut_rec.waiting.push(parked)
+                mut_rec.active = .None
+            },
+            .None => {},
+        }
     }
     let active: ActiveCall = build_active(q.clone(), mut_rec.state.clone(), now_ms)
     mut_rec.active = .Some(active.clone())
     mut_rec = ActorRecord.with_phase(mut_rec, .Running)
     mut_rec.updated_at_ms = now_ms
     put_record(mut sys, mut_rec.clone())
-    ActorSystem.save(sys)?
+    ActorSystem.save(mut sys)?
     let rep: ActorCallResult = run_active(mut sys, actor_type.clone(), actor_id.clone(), now_ms, handler)?
     if opts.trigger {
         .Ok(ActorCallResult { status: if rep.ok { "triggered" } else { rep.status.clone() }.clone(), ..rep.clone() })
@@ -778,7 +1267,7 @@ pub fn ActorSystem.create(mut sys: ActorSystem, actor_type: str, actor_id: str, 
     }
     let rec: ActorRecord = ActorRecord.new(def, actor_id.clone(), now_ms)
     put_record(mut sys, rec.clone())
-    ActorSystem.save(sys)?
+    ActorSystem.save(mut sys)?
     ActorSystem.view(sys, actor_type, actor_id)
 }
 
@@ -795,9 +1284,14 @@ pub fn ActorSystem.view(sys: ActorSystem, actor_type: str, actor_id: str) -> Res
         .Some(a) => a.waiting_until_ms,
         .None => .None,
     }
+    let wf_status: str = match rec.workflow.clone() {
+        .Some(w) => w.status.clone(),
+        .None => "",
+    }
     .Ok(ActorView {
         actor_type: rec.actor_type.clone(),
         actor_id: rec.actor_id.clone(),
+        key: rec.key.clone(),
         revision: rec.revision.clone(),
         state: rec.state.clone(),
         calls: rec.calls,
@@ -809,6 +1303,9 @@ pub fn ActorSystem.view(sys: ActorSystem, actor_type: str, actor_id: str) -> Res
         snapshot_call: rec.snapshot_call,
         snapshot_at_ms: rec.snapshot_at_ms,
         fork_parent: rec.fork_parent.clone(),
+        waiting_len: rec.waiting.len(),
+        awake: rec.awake,
+        workflow_status: wf_status,
     })
 }
 
@@ -834,6 +1331,7 @@ pub fn ActorSystem.history(sys: ActorSystem, actor_type: str, actor_id: str) -> 
         oplog: rec.oplog.clone(),
         completed: rec.completed.clone(),
         snapshots: snaps,
+        workflow: rec.workflow.clone(),
     })
 }
 
@@ -846,11 +1344,13 @@ pub fn ActorSystem.list(sys: ActorSystem, actor_type: str) -> Vec<ActorView> {
         }
         let active_key: Option<str> = match rec.active { .Some(a) => .Some(a.call_key.clone()), .None => .None }
         let active_until: Option<u64> = match rec.active { .Some(a) => a.waiting_until_ms, .None => .None }
+        let wf_status: str = match rec.workflow.clone() { .Some(w) => w.status.clone(), .None => "" }
         out.push(ActorView {
-            actor_type: rec.actor_type.clone(), actor_id: rec.actor_id.clone(), revision: rec.revision.clone(),
+            actor_type: rec.actor_type.clone(), actor_id: rec.actor_id.clone(), key: rec.key.clone(), revision: rec.revision.clone(),
             state: rec.state.clone(), calls: rec.calls, status: rec.phase.as_status(), blocked: rec.phase.is_blocked(),
             queue_len: rec.queue.len(), active_key, active_until_ms: active_until,
             snapshot_call: rec.snapshot_call, snapshot_at_ms: rec.snapshot_at_ms, fork_parent: rec.fork_parent.clone(),
+            waiting_len: rec.waiting.len(), awake: rec.awake, workflow_status: wf_status,
         })
     }
     out
@@ -909,10 +1409,10 @@ pub fn ActorSystem.cancel_call(mut sys: ActorSystem, actor_type: str, actor_id: 
             }
             mut_rec.queue = out
             let call: CompletedCall = make_completed(key.clone(), q.method.clone(), q.input.clone(), input_hash(q.input.clone()), false, "", ActorError.cancelled(), now_ms)
-            mut_rec.completed.push(call)
+            push_completed(mut mut_rec, call)
             mut_rec.updated_at_ms = now_ms
             put_record(mut sys, mut_rec.clone())
-            ActorSystem.save(sys)?
+            ActorSystem.save(mut sys)?
             .Ok(true)
         },
         .None => {
@@ -954,7 +1454,7 @@ pub fn ActorSystem.complete_promise(mut sys: ActorSystem, promise_id: str, body:
         }
     }
     if done {
-        ActorSystem.save(sys)?
+        ActorSystem.save(mut sys)?
     }
     .Ok(done)
 }
@@ -997,13 +1497,30 @@ pub fn ActorSystem.schedule_call(mut sys: ActorSystem, actor_type: str, actor_id
             return .Ok(sys.schedules[i].clone())
         }
     }
+    match find_def(sys, actor_type.clone()) {
+        .Some(def) => {
+            if def.options.max_schedules > 0u64 {
+                let mut_count: u64 = 0u64
+                for i in 0..sys.schedules.len() {
+                    if sys.schedules[i].actor_type == actor_type && sys.schedules[i].actor_id == actor_id && sys.schedules[i].phase.can_fire() {
+                        mut_count = mut_count + 1u64
+                    }
+                }
+                if mut_count >= def.options.max_schedules {
+                    return .Err(ActorError.refused("actor schedule limit reached"))
+                }
+            }
+        },
+        .None => {},
+    }
     let sched: ScheduledCall = ScheduledCall {
         key: sched_key.clone(), actor_type: actor_type.clone(), actor_id: actor_id.clone(),
         method: method.clone(), input: input.clone(), at_ms, interval_ms: interval_ms,
         phase: .Pending, fired: false, cancelled: false, created_at_ms: now_ms,
+        kind: if interval_ms is .Some(_) { "every" } else { "at" }, job_name: "",
     }
     sys.schedules.push(sched.clone())
-    ActorSystem.save(sys)?
+    ActorSystem.save(mut sys)?
     .Ok(sched)
 }
 
@@ -1018,7 +1535,7 @@ pub fn ActorSystem.cancel_schedule(mut sys: ActorSystem, key: str) -> Result<boo
         }
     }
     if found {
-        ActorSystem.save(sys)?
+        ActorSystem.save(mut sys)?
     }
     .Ok(found)
 }
@@ -1031,7 +1548,14 @@ fn due_actors(mut sys: ActorSystem, now_ms: u64) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for entry in sys.actors.entries() {
         let rec: ActorRecord = entry.1.clone()
-        let due: bool = match rec.active {
+        let waiting_due: bool = false
+        for i in 0..rec.waiting.len() {
+            if active_ready(rec.waiting[i].clone(), rec.clone(), now_ms) {
+                waiting_due = true
+                break
+            }
+        }
+        let due: bool = waiting_due || match rec.active {
             .Some(a) => active_ready(a.clone(), rec.clone(), now_ms),
             .None => rec.queue.len() > 0u64,
         }
@@ -1076,8 +1600,12 @@ pub fn ActorSystem.tick(mut sys: ActorSystem, now_ms: u64, handler: |mut ActorCt
                 break
             }
         }
-        ActorSystem.save(sys)?
-        let opts: CallOptions = CallOptions { idempotency_key: .Some("${s.key}:${s.at_ms}".clone()), ..CallOptions.default() }
+        ActorSystem.save(mut sys)?
+        let fire: ScheduledFireInfo = ScheduledFireInfo {
+            kind: s.kind.clone(), id: s.key.clone(), name: if s.job_name.len() > 0u64 { s.job_name.clone() } else { s.key.clone() },
+            scheduled_at_ms: s.at_ms, fired_at_ms: now_ms,
+        }
+        let opts: CallOptions = CallOptions { idempotency_key: .Some("${s.key}:${s.at_ms}".clone()), scheduled_fire: .Some(fire), ..CallOptions.default() }
         let res: ActorCallResult = ActorSystem.call(mut sys, s.actor_type.clone(), s.actor_id.clone(), s.method.clone(), s.input.clone(), now_ms, opts, handler)?
         results.push(res)
     }
@@ -1124,7 +1652,9 @@ pub fn ActorSystem.fork(mut sys: ActorSystem, actor_type: str, actor_id: str, ne
     }
     let copy: ActorRecord = source.clone()
     copy.actor_id = phantom.clone()
+    copy.key = []
     copy.active = .None
+    copy.waiting = []
     copy.queue = []
     copy.completed = []
     copy.cache = []
@@ -1134,11 +1664,29 @@ pub fn ActorSystem.fork(mut sys: ActorSystem, actor_type: str, actor_id: str, ne
     copy.phantom_id = .Some(phantom.clone())
     copy.failed_state = .None
     copy.last_error = ""
+    copy.awake = false
+    copy.started = false
+    copy.updated_at_ms = now_ms
     let idle_copy: ActorRecord = ActorRecord.with_phase(copy, .Idle)
     idle_copy.created_at_ms = now_ms
     idle_copy.updated_at_ms = now_ms
+    if sys.root is .Some(root) {
+        let src_path: str = actor_db_path(root.clone(), actor_type.clone(), actor_id.clone())
+        let src_exists: bool = try { std.sys.Fs.exists(src_path.clone())? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if src_exists {
+            actor_mark_lazy_fork(root.clone(), actor_type.clone(), actor_id.clone(), actor_type.clone(), phantom.clone())?
+        }
+    }
+    let src_vars_key: str = actor_key(actor_type.clone(), actor_id.clone())
+    let dst_vars_key: str = actor_key(actor_type.clone(), phantom.clone())
+    match sys.vars.lookup_str(src_vars_key) {
+        .Some(v) => { sys.vars.insert(dst_vars_key, v.clone()); },
+        .None => {},
+    }
     put_record(mut sys, idle_copy)
-    ActorSystem.save(sys)?
+    ActorSystem.save(mut sys)?
     .Ok(ActorFork { outcome: .Copy, actor_type: actor_type.clone(), actor_id: phantom.clone(), phantom_id: phantom })
 }
 
@@ -1154,7 +1702,7 @@ pub fn ActorSystem.snapshot_now(mut sys: ActorSystem, actor_type: str, actor_id:
     mut_rec.updated_at_ms = now_ms
     let state: str = mut_rec.state.clone()
     put_record(mut sys, mut_rec.clone())
-    ActorSystem.save(sys)?
+    ActorSystem.save(mut sys)?
     .Ok(state)
 }
 
@@ -1169,7 +1717,7 @@ pub fn ActorSystem.restore_snapshot(mut sys: ActorSystem, actor_type: str, actor
     mut_rec.snapshot_at_ms = .Some(now_ms)
     mut_rec.updated_at_ms = now_ms
     put_record(mut sys, mut_rec.clone())
-    ActorSystem.save(sys)
+    ActorSystem.save(mut sys)
 }
 
 pub fn ActorSystem.update_actor(mut sys: ActorSystem, actor_type: str, actor_id: str, new_version: str, by_snapshot: bool, snapshot: str, now_ms: u64) -> Result<(), ActorError> needs { std.sys.Fs } {
@@ -1193,7 +1741,7 @@ pub fn ActorSystem.update_actor(mut sys: ActorSystem, actor_type: str, actor_id:
     unblocked.last_error = ""
     unblocked.updated_at_ms = now_ms
     put_record(mut sys, unblocked.clone())
-    ActorSystem.save(sys)
+    ActorSystem.save(mut sys)
 }
 
 /// Update an actor by replaying its completed calls under `handler` from the
@@ -1233,7 +1781,7 @@ pub fn ActorSystem.update_actor_replay(mut sys: ActorSystem, actor_type: str, ac
     fresh.snapshot_at_ms = .None
     fresh.updated_at_ms = now_ms
     put_record(mut sys, fresh)
-    ActorSystem.save(sys)?
+    ActorSystem.save(mut sys)?
     for i in 0..calls.len() {
         let c: CompletedCall = calls[i].clone()
         let opts: CallOptions = CallOptions { idempotency_key: .Some(c.key.clone()), ..CallOptions.default() }
@@ -1242,13 +1790,13 @@ pub fn ActorSystem.update_actor_replay(mut sys: ActorSystem, actor_type: str, ac
             .Ok(r) => {
                 if !r.ok {
                     put_record(mut sys, original.clone())
-                    ActorSystem.save(sys)?
+                    ActorSystem.save(mut sys)?
                     return .Err(ActorError.conflict("replay failed at `${c.method}`: ${r.error_message}"))
                 }
             },
             .Err(err) => {
                 put_record(mut sys, original.clone())
-                ActorSystem.save(sys)?
+                ActorSystem.save(mut sys)?
                 return .Err(ActorError.conflict("replay stopped: ${err.message}"))
             },
         }
@@ -1259,7 +1807,7 @@ pub fn ActorSystem.update_actor_replay(mut sys: ActorSystem, actor_type: str, ac
     }
     updated.revision = new_version.clone()
     put_record(mut sys, updated.clone())
-    ActorSystem.save(sys)?
+    ActorSystem.save(mut sys)?
     ActorSystem.view(sys, actor_type, actor_id)
 }
 
@@ -1283,18 +1831,1083 @@ pub fn ActorSystem.revert(mut sys: ActorSystem, actor_type: str, actor_id: str, 
     mut_rec = ActorRecord.with_phase(mut_rec, .Idle)
     mut_rec.updated_at_ms = now_ms
     put_record(mut sys, mut_rec.clone())
-    ActorSystem.save(sys)?
+    ActorSystem.save(mut sys)?
     .Ok(true)
 }
 
 pub fn ActorSystem.delete(mut sys: ActorSystem, actor_type: str, actor_id: str) -> Result<bool, ActorError> needs { std.sys.Fs } {
     ActorSystem.load(mut sys)?
-    let key: str = actor_key(actor_type, actor_id)
+    let key: str = actor_key(actor_type.clone(), actor_id.clone())
     let removed: Option<ActorRecord> = sys.actors.remove(key)
-    if removed is .Some(_) {
-        ActorSystem.save(sys)?
-        .Ok(true)
-    } else {
-        .Ok(false)
+    match removed {
+        .Some(rec) => {
+            mark_actor_removed(mut sys, rec.actor_type.clone(), rec.actor_id.clone())
+            ActorSystem.save(mut sys)?
+            .Ok(true)
+        },
+        .None => .Ok(false),
     }
+}
+
+pub fn actor_id_from_key(actor_type: str, key: Vec<str>) -> str {
+    if key.len() == 0u64 {
+        return "default"
+    }
+    opaque_id("key", [actor_type.clone(), std.json.encode(key)])
+}
+
+fn hook_active(method: str, input: str, now_ms: u64) -> ActiveCall {
+    ActiveCall {
+        call_key: "__hook", method: method.clone(), input: input.clone(),
+        input_hash: input_hash(input.clone()), read_only: false, read_only_ttl_ms: .None,
+        base_state: "{}", entries: [], attempts: 0u64,
+        waiting_until_ms: .None, waiting_promise: .None, wait_kind: "none", wait: .NoWait,
+        started_at_ms: now_ms, concurrent: false, connection_id: .None, scheduled_fire: .None,
+    }
+}
+
+fn lifecycle_ctx(rec: ActorRecord, sys: ActorSystem, now_ms: u64, method: str, input: str, vars: str, conn_id: Option<str>) -> ActorCtx {
+    let active: ActiveCall = hook_active(method.clone(), input.clone(), now_ms)
+    let ctx: ActorCtx = build_ctx(rec.clone(), active, sys)
+    ctx.method = method.clone()
+    ctx.input = input.clone()
+    ctx.call_key = "__hook"
+    ctx.now_ms = now_ms
+    ctx.attempt = 0u64
+    ctx.read_only = false
+    ctx.replay_state_locked = false
+    ctx.state = rec.state.clone()
+    ctx.vars = vars.clone()
+    ctx.conn_id = conn_id.clone()
+    ctx.fork_actor_id = rec.fork_parent.clone() ?? ""
+    ctx
+}
+
+fn merge_hook_ctx(mut sys: ActorSystem, rec: ActorRecord, ctx: ActorCtx, now_ms: u64) -> ActorRecord {
+    let next: ActorRecord = apply_ctx_effects(mut sys, rec.clone(), ctx.clone(), now_ms)
+    merge_promises(mut next, ctx.pending_promises.clone())
+    next.state = ctx.state.clone()
+    next.updated_at_ms = now_ms
+    next.clone()
+}
+
+fn call_hook0(hook: fn(mut ActorCtx) -> Result<(), ActorError>, ctx: ActorCtx) -> (Result<(), ActorError>, ActorCtx) {
+    let work: ActorCtx = ctx.clone()
+    let res: Result<(), ActorError> = hook(mut work)
+    (res, work)
+}
+
+fn call_hook_bool(hook: fn(mut ActorCtx, bool) -> Result<(), ActorError>, ctx: ActorCtx, flag: bool) -> (Result<(), ActorError>, ActorCtx) {
+    let work: ActorCtx = ctx.clone()
+    let res: Result<(), ActorError> = hook(mut work, flag)
+    (res, work)
+}
+
+fn call_hook1_str(hook: fn(mut ActorCtx, str) -> Result<(), ActorError>, ctx: ActorCtx, value: str) -> (Result<(), ActorError>, ActorCtx) {
+    let work: ActorCtx = ctx.clone()
+    let res: Result<(), ActorError> = hook(mut work, value)
+    (res, work)
+}
+
+fn call_hook_vars(hook: fn(mut ActorCtx) -> Result<str, ActorError>, ctx: ActorCtx) -> (Result<str, ActorError>, ActorCtx) {
+    let work: ActorCtx = ctx.clone()
+    let res: Result<str, ActorError> = hook(mut work)
+    (res, work)
+}
+
+fn call_hook_event(hook: fn(mut ActorCtx, str, str) -> Result<str, ActorError>, ctx: ActorCtx, event: str, payload: str) -> (Result<str, ActorError>, ActorCtx) {
+    let work: ActorCtx = ctx.clone()
+    let res: Result<str, ActorError> = hook(mut work, event, payload)
+    (res, work)
+}
+
+fn maybe_call_migrate(mut sys: ActorSystem, rec: ActorRecord, behavior: ActorBehavior, create_input: str, vars: str, now_ms: u64, is_new: bool) -> Result<ActorRecord, ActorError> {
+    let hc: ActorCtx = lifecycle_ctx(rec.clone(), sys.clone(), now_ms, "__onMigrate", create_input, vars, .None)
+    let hook: fn(mut ActorCtx, bool) -> Result<(), ActorError> = behavior.on_migrate
+    match hook(mut hc, is_new) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(e.clone()),
+    }
+    .Ok(merge_hook_ctx(mut sys, rec.clone(), hc, now_ms))
+}
+
+/// Wake an actor record: runs onMigrate, onCreate or onFork, createVars and onWake.
+pub fn wake_actor(mut sys: ActorSystem, behaviors: Map<str, ActorBehavior>, mut rec: ActorRecord, create_input: str, now_ms: u64) -> Result<ActorRecord, ActorError> needs { std.sys.Fs } {
+    if rec.awake {
+        return .Ok(rec.clone())
+    }
+    let def: ActorDef = match find_def(sys, rec.actor_type.clone()) {
+        .Some(d) => d,
+        .None => return .Err(ActorError.not_found("actor type not registered: ${rec.actor_type}")),
+    }
+    let key: str = actor_vars_key(rec.clone())
+    let vars_existed: bool = sys.vars.lookup_str(key.clone()) is .Some(_)
+    let vars0: str = match sys.vars.lookup_str(key.clone()) {
+        .Some(v) => v.clone(),
+        .None => def.vars_initial.clone(),
+    }
+    sys.vars.insert(key.clone(), vars0.clone())
+    let is_new: bool = !rec.started
+    let vars: str = vars0.clone()
+    let behavior_opt: Option<ActorBehavior> = behaviors.lookup_str(rec.actor_type.clone())
+    match behavior_opt {
+        .Some(behavior) => {
+            rec = maybe_call_migrate(mut sys, rec, behavior, create_input.clone(), vars.clone(), now_ms, is_new)?
+            if is_new {
+                if rec.fork_parent is .Some(_) {
+                    let hook: fn(mut ActorCtx) -> Result<(), ActorError> = behavior.on_fork
+                    let hc: ActorCtx = lifecycle_ctx(rec.clone(), sys.clone(), now_ms, "__onFork", create_input.clone(), vars.clone(), .None)
+                    match hook(mut hc) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err(e.clone()),
+                    }
+                    rec = merge_hook_ctx(mut sys, rec.clone(), hc, now_ms)
+                } else {
+                    let hook: fn(mut ActorCtx) -> Result<(), ActorError> = behavior.on_create
+                    let hc: ActorCtx = lifecycle_ctx(rec.clone(), sys.clone(), now_ms, "__onCreate", create_input.clone(), vars.clone(), .None)
+                    match hook(mut hc) {
+                        .Ok(_) => {},
+                        .Err(e) => return .Err(e.clone()),
+                    }
+                    rec = merge_hook_ctx(mut sys, rec.clone(), hc, now_ms)
+                }
+                rec.started = true
+            }
+            let should_create_vars: bool = is_new || !vars_existed
+            if should_create_vars && behavior.has_create_vars {
+                let hook: fn(mut ActorCtx) -> Result<str, ActorError> = behavior.create_vars
+                let hc: ActorCtx = lifecycle_ctx(rec.clone(), sys.clone(), now_ms, "__createVars", create_input.clone(), vars.clone(), .None)
+                let created_res: Result<str, ActorError> = hook(mut hc)
+                match created_res {
+                    .Ok(created) => {
+                        vars = created.clone()
+                        sys.vars.insert(key.clone(), vars.clone())
+                    },
+                    .Err(e) => return .Err(e.clone()),
+                }
+                rec = merge_hook_ctx(mut sys, rec.clone(), hc, now_ms)
+            } else if should_create_vars && is_new {
+                vars = def.vars_initial.clone()
+                sys.vars.insert(key.clone(), vars.clone())
+            }
+            let hook_wake: fn(mut ActorCtx) -> Result<(), ActorError> = behavior.on_wake
+            let hc_wake: ActorCtx = lifecycle_ctx(rec.clone(), sys.clone(), now_ms, "__onWake", create_input.clone(), vars.clone(), .None)
+            match hook_wake(mut hc_wake) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e.clone()),
+            }
+            rec = merge_hook_ctx(mut sys, rec.clone(), hc_wake, now_ms)
+        },
+        .None => {
+            if is_new {
+                rec.started = true
+            }
+        },
+    }
+    rec.awake = true
+    rec.updated_at_ms = now_ms
+    put_record(mut sys, rec.clone())
+    ActorSystem.save(mut sys)?
+    .Ok(rec.clone())
+}
+
+pub fn ActorRuntime.new_memory() -> ActorRuntime {
+    ActorRuntime { sys: ActorSystem.new_memory(), behaviors: Map.new() }
+}
+
+pub fn ActorRuntime.new_file(root: str) -> ActorRuntime {
+    ActorRuntime { sys: ActorSystem.new_file(root), behaviors: Map.new() }
+}
+
+pub fn ActorRuntime.set_base_url(rt: ActorRuntime, base_url: str) -> ActorRuntime {
+    ActorRuntime { sys: ActorSystem.set_base_url(rt.sys.clone(), base_url), behaviors: rt.behaviors.clone() }
+}
+
+pub fn ActorRuntime.load(mut rt: ActorRuntime) -> Result<(), ActorError> needs { std.sys.Fs } {
+    ActorSystem.load(mut rt.sys)
+}
+
+pub fn ActorRuntime.save(mut rt: ActorRuntime) -> Result<(), ActorError> needs { std.sys.Fs } {
+    ActorSystem.save(mut rt.sys)
+}
+
+/// Register an actor def and its lifecycle/workflow hooks.
+pub fn ActorRuntime.define(mut rt: ActorRuntime, def: ActorDef, behavior: ActorBehavior) -> Result<(), ActorError> needs { std.sys.Fs } {
+    ActorRuntime.load(mut rt)?
+    ActorSystem.register(mut rt.sys, def.clone())?
+    rt.behaviors.insert(def.actor_type.clone(), behavior)
+    .Ok(())
+}
+
+pub fn ActorRuntime.register(mut rt: ActorRuntime, def: ActorDef) -> Result<(), ActorError> needs { std.sys.Fs } {
+    ActorSystem.register(mut rt.sys, def)
+}
+
+pub fn ActorRuntime.has_def(rt: ActorRuntime, actor_type: str) -> bool {
+    ActorSystem.has_def(rt.sys, actor_type)
+}
+
+pub fn ActorRuntime.behavior_for(rt: ActorRuntime, actor_type: str) -> Option<ActorBehavior> {
+    rt.behaviors.lookup_str(actor_type.clone())
+}
+
+pub fn ActorRuntime.view(rt: ActorRuntime, actor_type: str, actor_id: str) -> Result<ActorView, ActorError> {
+    ActorSystem.view(rt.sys, actor_type, actor_id)
+}
+
+pub fn ActorRuntime.state_of(rt: ActorRuntime, actor_type: str, actor_id: str) -> Result<str, ActorError> {
+    ActorSystem.state_of(rt.sys, actor_type, actor_id)
+}
+
+fn action_has_pending_sql(active: ActiveCall) -> bool {
+    for i in 0..active.entries.len() {
+        if active.entries[i].status == "pending" && std.text.starts_with(active.entries[i].kind.clone(), "sql_") {
+            return true
+        }
+    }
+    false
+}
+
+fn finish_sql_entry(e: OplogEntry) -> Result<OplogEntry, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    if e.status != "pending" || !std.text.starts_with(e.kind.clone(), "sql_") {
+        return .Ok(e.clone())
+    }
+    let done: OplogEntry = e.clone()
+    let request: str = e.name.clone()
+    if e.kind == "sql_exec" {
+        let decoded_request: Result<SqlStepRequest, std.json.Bad> = try { std.json.decode<SqlStepRequest>(request.clone())? }
+        let req: SqlStepRequest = match decoded_request {
+            .Ok(r) => r,
+            .Err(_) => { done.status = "failed"; done.error_code = "sql_error"; done.error_message = "invalid sql request"; return .Ok(done) }
+        }
+        match actor_exec(req.root.clone(), req.actor_type.clone(), req.actor_id.clone(), req.statement.clone(), req.params.clone()) {
+            .Ok(n) => { done.status = "completed"; done.output = "${n}".clone(); },
+            .Err(err) => { done.status = "failed"; done.error_code = err.code.clone(); done.error_message = err.message.clone(); },
+        }
+        return .Ok(done)
+    }
+    if e.kind == "sql_script" {
+        let decoded_script: Result<SqlScriptRequest, std.json.Bad> = try { std.json.decode<SqlScriptRequest>(request.clone())? }
+        let req: SqlScriptRequest = match decoded_script {
+            .Ok(r) => r,
+            .Err(_) => { done.status = "failed"; done.error_code = "sql_error"; done.error_message = "invalid sql script request"; return .Ok(done) }
+        }
+        match actor_exec_script(req.root.clone(), req.actor_type.clone(), req.actor_id.clone(), req.script.clone()) {
+            .Ok(_) => { done.status = "completed"; done.output = ""; },
+            .Err(err) => { done.status = "failed"; done.error_code = err.code.clone(); done.error_message = err.message.clone(); },
+        }
+        return .Ok(done)
+    }
+    if e.kind == "sql_query" {
+        let decoded_query: Result<SqlStepRequest, std.json.Bad> = try { std.json.decode<SqlStepRequest>(request.clone())? }
+        let req: SqlStepRequest = match decoded_query {
+            .Ok(r) => r,
+            .Err(_) => { done.status = "failed"; done.error_code = "sql_error"; done.error_message = "invalid sql query request"; return .Ok(done) }
+        }
+        match actor_query(req.root.clone(), req.actor_type.clone(), req.actor_id.clone(), req.statement.clone(), req.params.clone()) {
+            .Ok(rows) => { done.status = "completed"; done.output = std.json.encode(rows); },
+            .Err(err) => { done.status = "failed"; done.error_code = err.code.clone(); done.error_message = err.message.clone(); },
+        }
+        return .Ok(done)
+    }
+    if e.kind == "sql_migrate" {
+        let decoded_migrate: Result<SqlMigrateRequest, std.json.Bad> = try { std.json.decode<SqlMigrateRequest>(request.clone())? }
+        let req: SqlMigrateRequest = match decoded_migrate {
+            .Ok(r) => r,
+            .Err(_) => { done.status = "failed"; done.error_code = "sql_error"; done.error_message = "invalid sql migrate request"; return .Ok(done) }
+        }
+        let migs: Vec<sql.Migration> = []
+        for i in 0..req.migrations.len() {
+            let m: ActorSqlMigration = req.migrations[i].clone()
+            migs.push(sql.Migration { version: m.version, name: m.name.clone(), up: m.up.clone() })
+        }
+        match actor_migrate(req.root.clone(), req.actor_type.clone(), req.actor_id.clone(), migs) {
+            .Ok(n) => { done.status = "completed"; done.output = "${n}".clone(); },
+            .Err(err) => { done.status = "failed"; done.error_code = err.code.clone(); done.error_message = err.message.clone(); },
+        }
+        return .Ok(done)
+    }
+    done.status = "failed"
+    done.error_code = "sql_error"
+    done.error_message = "unknown sql effect"
+    .Ok(done)
+}
+
+fn execute_sql_entries(entries: Vec<OplogEntry>) -> Result<Vec<OplogEntry>, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    let out: Vec<OplogEntry> = []
+    for i in 0..entries.len() {
+        let done: OplogEntry = finish_sql_entry(entries[i].clone())?
+        out.push(done)
+    }
+    .Ok(out)
+}
+
+fn call_action(mut rt: ActorRuntime, actor_type: str, actor_id: str, method: str, input: str, now_ms: u64, opts: CallOptions, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<ActorCallResult, ActorError> needs { std.sys.Fs } {
+    let beh_opt: Option<ActorBehavior> = rt.behaviors.lookup_str(actor_type.clone())
+    match beh_opt {
+        .Some(behavior) => {
+            let hook: fn(mut ActorCtx, str, str, str) -> Result<str, ActorError> = behavior.on_before_action_response
+            ActorSystem.call(mut rt.sys, actor_type, actor_id, method, input, now_ms, opts, { mut ctx: ActorCtx =>
+                let out_res: Result<str, ActorError> = handler(mut ctx)
+                match out_res {
+                    .Ok(out) => {
+                        let m: str = ctx.method.clone()
+                        let i: str = ctx.input.clone()
+                        let hr: Result<str, ActorError> = hook(mut ctx, m, i, out.clone())
+                        match hr {
+                            .Ok(v) => .Ok(v.clone()),
+                            .Err(e) => .Err(e.clone()),
+                        }
+                    },
+                    .Err(e) => .Err(e.clone()),
+                }
+            })
+        },
+        .None => ActorSystem.call(mut rt.sys, actor_type, actor_id, method, input, now_ms, opts, handler),
+    }
+}
+
+fn call_drain(mut rt: ActorRuntime, actor_type: str, actor_id: str, now_ms: u64, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<Vec<ActorCallResult>, ActorError> needs { std.sys.Fs } {
+    let beh_opt: Option<ActorBehavior> = rt.behaviors.lookup_str(actor_type.clone())
+    match beh_opt {
+        .Some(behavior) => {
+            let hook: fn(mut ActorCtx, str, str, str) -> Result<str, ActorError> = behavior.on_before_action_response
+            ActorSystem.drain(mut rt.sys, actor_type, actor_id, now_ms, { mut ctx: ActorCtx =>
+                let out_res: Result<str, ActorError> = handler(mut ctx)
+                match out_res {
+                    .Ok(out) => {
+                        let m: str = ctx.method.clone()
+                        let i: str = ctx.input.clone()
+                        let hr: Result<str, ActorError> = hook(mut ctx, m, i, out.clone())
+                        match hr {
+                            .Ok(v) => .Ok(v.clone()),
+                            .Err(e) => .Err(e.clone()),
+                        }
+                    },
+                    .Err(e) => .Err(e.clone()),
+                }
+            })
+        },
+        .None => ActorSystem.drain(mut rt.sys, actor_type, actor_id, now_ms, handler),
+    }
+}
+
+/// Call an actor action with its registered `ActorBehavior.handle`, without
+/// passing a handler closure at every call site.
+pub fn ActorRuntime.dispatch(mut rt: ActorRuntime, actor_type: str, actor_id: str, method: str, input: str, now_ms: u64, opts: CallOptions) -> Result<ActorCallResult, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    ActorRuntime.load(mut rt)?
+    let handle: fn(mut ActorCtx) -> Result<str, ActorError> = match rt.behaviors.lookup_str(actor_type.clone()) {
+        .Some(b) => b.handle,
+        .None => return .Err(ActorError.not_found("actor type not registered: ${actor_type}")),
+    }
+    ActorRuntime.call_action(mut rt, actor_type, actor_id, method, input, now_ms, opts, { mut ctx: ActorCtx =>
+        let out: Result<str, ActorError> = handle(mut ctx)
+        match out {
+            .Ok(v) => .Ok(v.clone()),
+            .Err(e) => .Err(e.clone()),
+        }
+    })
+}
+
+pub fn ActorRuntime.call_action(mut rt: ActorRuntime, actor_type: str, actor_id: str, method: str, input: str, now_ms: u64, opts: CallOptions, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<ActorCallResult, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    let rep: ActorCallResult = call_action(mut rt, actor_type.clone(), actor_id.clone(), method, input, now_ms, opts, handler)?
+    let mut_rep: ActorCallResult = rep.clone()
+    let guard: u64 = 0u64
+    loop {
+        guard = guard + 1u64
+        if guard > 1024u64 {
+            return .Err(ActorError.internal("actor action exceeded the sql resume limit"))
+        }
+        if mut_rep.status != "waiting" {
+            break
+        }
+        let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+            .Some(r) => r,
+            .None => break,
+        }
+        let active_pending: bool = match rec.active.clone() {
+            .Some(a) => action_has_pending_sql(a.clone()),
+            .None => false,
+        }
+        let waiting_idx: Option<u64> = .None
+        if !active_pending {
+            for i in 0..rec.waiting.len() {
+                if action_has_pending_sql(rec.waiting[i].clone()) {
+                    waiting_idx = .Some(i)
+                    break
+                }
+            }
+        }
+        if !active_pending && waiting_idx is .None {
+            break
+        }
+        let next_rec: ActorRecord = rec.clone()
+        if active_pending {
+            let active: ActiveCall = match rec.active.clone() { .Some(a) => a, .None => break }
+            let entries: Vec<OplogEntry> = execute_sql_entries(active.entries.clone())?
+            let resumed: ActiveCall = ActiveCall {
+                wait: .Step, wait_kind: "step", waiting_until_ms: .None, entries: entries,
+                ..active.clone()
+            }
+            next_rec.active = .Some(resumed.clone())
+            next_rec = ActorRecord.with_phase(next_rec, .Running)
+        } else {
+            let idx: u64 = waiting_idx ?? 0u64
+            let waiting: ActiveCall = rec.waiting[idx].clone()
+            let entries: Vec<OplogEntry> = execute_sql_entries(waiting.entries.clone())?
+            let resumed: ActiveCall = ActiveCall {
+                wait: .Step, wait_kind: "step", waiting_until_ms: .None, entries: entries,
+                ..waiting.clone()
+            }
+            next_rec.waiting[idx] = resumed.clone()
+            next_rec = ActorRecord.with_phase(next_rec, .Waiting)
+        }
+        next_rec.updated_at_ms = now_ms
+        put_record(mut rt.sys, next_rec)
+        ActorSystem.save(mut rt.sys)?
+        let reps: Vec<ActorCallResult> = call_drain(mut rt, actor_type.clone(), actor_id.clone(), now_ms, handler)?
+        if reps.len() == 0u64 {
+            break
+        }
+        let found: Option<ActorCallResult> = .None
+        for i in 0..reps.len() {
+            if reps[i].key == mut_rep.key {
+                found = .Some(reps[i].clone())
+            }
+        }
+        match found {
+            .Some(r) => { mut_rep = r.clone(); },
+            .None => { mut_rep = reps[reps.len() - 1u64].clone(); },
+        }
+    }
+    let _ = apply_control_if_idle(mut rt, actor_type.clone(), actor_id.clone(), now_ms)?
+    .Ok(mut_rep)
+}
+
+fn apply_control_if_idle(mut rt: ActorRuntime, actor_type: str, actor_id: str, now_ms: u64) -> Result<(), ActorError> needs { std.sys.Fs } {
+    let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Ok(()),
+    }
+    if rec.active is .Some(_) || rec.waiting.len() > 0u64 || rec.queue.len() > 0u64 || rec.phase.is_blocked() {
+        return .Ok(())
+    }
+    if rec.destroy_request {
+        let _ = ActorRuntime.destroy_actor(mut rt, actor_type, actor_id, now_ms)?
+    } else if rec.sleep_request {
+        let _ = ActorRuntime.sleep_actor(mut rt, actor_type, actor_id, now_ms)?
+    }
+    .Ok(())
+}
+
+fn apply_all_control_requests(mut rt: ActorRuntime, now_ms: u64) -> Result<(), ActorError> needs { std.sys.Fs } {
+    let keys: Vec<(str, str)> = []
+    for entry in rt.sys.actors.entries() {
+        let rec: ActorRecord = entry.1.clone()
+        if rec.destroy_request || rec.sleep_request {
+            keys.push((rec.actor_type.clone(), rec.actor_id.clone()))
+        }
+    }
+    for pair in keys {
+        let _ = apply_control_if_idle(mut rt, pair.0.clone(), pair.1.clone(), now_ms)?
+    }
+    .Ok(())
+}
+
+/// Drive legacy queues, workflows and due cron jobs on a runtime.
+pub fn ActorRuntime.tick(mut rt: ActorRuntime, now_ms: u64, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<Vec<ActorCallResult>, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    let results: Vec<ActorCallResult> = ActorSystem.tick(mut rt.sys, now_ms, handler)?
+    let _ = ActorRuntime.tick_workflows(mut rt, now_ms)?
+    let due_cron: Vec<(str, str, str)> = []
+    for entry in rt.sys.actors.entries() {
+        let rec: ActorRecord = entry.1.clone()
+        for i in 0..rec.cron_jobs.len() {
+            let job: CronJob = rec.cron_jobs[i].clone()
+            let lease_expired: bool = job.running && job.run_lease_until_ms > 0u64 && now_ms >= job.run_lease_until_ms
+            if !job.deleted && job.next_run_at_ms <= now_ms && (!job.running || lease_expired) {
+                due_cron.push((rec.actor_type.clone(), rec.actor_id.clone(), job.name.clone()))
+            }
+        }
+    }
+    for item in due_cron {
+        let rec_c: ActorRecord = match get_record(rt.sys, item.0.clone(), item.1.clone()) { .Some(r) => r, .None => continue }
+        let job_opt: Option<CronJob> = .None
+        for i in 0..rec_c.cron_jobs.len() {
+            if rec_c.cron_jobs[i].name == item.2 {
+                job_opt = .Some(rec_c.cron_jobs[i].clone())
+                break
+            }
+        }
+        let job: CronJob = match job_opt {
+            .Some(j) => j,
+            .None => continue,
+        }
+        let lease_expired: bool = job.running && job.run_lease_until_ms > 0u64 && now_ms >= job.run_lease_until_ms
+        if job.deleted || (job.running && !lease_expired) {
+            continue
+        }
+        let tick_at: u64 = job.next_run_at_ms
+        let next_rec: ActorRecord = rec_c.clone()
+        for i in 0..next_rec.cron_jobs.len() {
+            if next_rec.cron_jobs[i].name == job.name {
+                next_rec.cron_jobs[i].running = true
+                next_rec.cron_jobs[i].last_run_at_ms = now_ms
+                next_rec.cron_jobs[i].run_lease_until_ms = if now_ms > std.u64.MAX - CRON_DEFAULT_LEASE_MS { std.u64.MAX } else { now_ms + CRON_DEFAULT_LEASE_MS }
+                break
+            }
+        }
+        put_record(mut rt.sys, next_rec)
+        ActorSystem.save(mut rt.sys)?
+        if !rec_c.awake {
+            let wake_rec: ActorRecord = rec_c.clone()
+            let _ = wake_actor(mut rt.sys, rt.behaviors.clone(), mut wake_rec, job.input.clone(), now_ms)?
+        }
+        let fire: ScheduledFireInfo = ScheduledFireInfo {
+            kind: job.kind.clone(), id: "cron:${item.0}:${item.1}:${job.name}".clone(), name: job.name.clone(),
+            scheduled_at_ms: tick_at, fired_at_ms: now_ms,
+        }
+        let opts: CallOptions = CallOptions {
+            idempotency_key: .Some("cron:${job.name}:${tick_at}".clone()), scheduled_fire: .Some(fire),
+            ..CallOptions.default()
+        }
+        let call_res: Result<ActorCallResult, ActorError> = ActorRuntime.call_action(mut rt, item.0.clone(), item.1.clone(), job.action.clone(), job.input.clone(), now_ms, opts, handler)
+        let (status_text, output_text, err_text): (str, str, str) = match call_res {
+            .Ok(rep) => (rep.status.clone(), rep.output.clone(), rep.error_message.clone()),
+            .Err(e) => ("failed", "", e.message.clone()),
+        }
+        let rec_after: ActorRecord = match get_record(rt.sys, item.0.clone(), item.1.clone()) { .Some(r) => r, .None => continue }
+        let done_rec: ActorRecord = rec_after.clone()
+        for i in 0..done_rec.cron_jobs.len() {
+            if done_rec.cron_jobs[i].name == job.name {
+                done_rec.cron_jobs[i].running = false
+                done_rec.cron_jobs[i].run_lease_until_ms = 0u64
+                done_rec.cron_jobs[i].next_run_at_ms = cron_next_for_job(job.clone(), now_ms)
+                let hist: Vec<CronRun> = done_rec.cron_history.clone()
+                hist.push(CronRun { name: job.name.clone(), scheduled_at_ms: tick_at, fired_at_ms: now_ms, result: status_text.clone(), output: output_text.clone(), error: err_text.clone() })
+                let max_hist: u64 = done_rec.cron_jobs[i].max_history
+                let start: u64 = if max_hist > 0u64 && hist.len() > max_hist { hist.len() - max_hist } else { 0u64 }
+                let kept: Vec<CronRun> = []
+                for j in start..hist.len() {
+                    kept.push(hist[j].clone())
+                }
+                done_rec.cron_history = kept
+                break
+            }
+        }
+        done_rec.updated_at_ms = now_ms
+        put_record(mut rt.sys, done_rec)
+        ActorSystem.save(mut rt.sys)?
+        results.push(ActorCallResult.empty("cron:${job.name}:${tick_at}".clone(), item.0.clone(), item.1.clone(), job.action.clone()))
+    }
+    let _ = apply_all_control_requests(mut rt, now_ms)?
+    .Ok(results)
+}
+
+pub fn ActorSystem.hook_context(sys: ActorSystem, actor_type: str, actor_id: str, method: str, input: str, now_ms: u64) -> Result<ActorCtx, ActorError> {
+    let rec: ActorRecord = match get_record(sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+    }
+    let vars: str = match sys.vars.lookup_str(actor_vars_key(rec.clone())) {
+        .Some(v) => v.clone(),
+        .None => rec.state.clone(),
+    }
+    .Ok(lifecycle_ctx(rec, sys, now_ms, method, input, vars, .None))
+}
+
+pub fn ActorRuntime.get_or_create(mut rt: ActorRuntime, actor_type: str, key: Vec<str>, input: str, now_ms: u64) -> Result<ActorRef, ActorError> needs { std.sys.Fs } {
+    ActorRuntime.load(mut rt)?
+    if find_def(rt.sys, actor_type.clone()) is .None {
+        return .Err(ActorError.not_found("actor type not registered: ${actor_type}"))
+    }
+    let actor_id: str = actor_id_from_key(actor_type.clone(), key.clone())
+    if get_record(rt.sys, actor_type.clone(), actor_id.clone()) is .None {
+        let def: ActorDef = match find_def(rt.sys, actor_type.clone()) { .Some(d) => d, .None => ActorDef.default() }
+        let rec: ActorRecord = ActorRecord.new(def, actor_id.clone(), now_ms)
+        rec.key = key.clone()
+        rec.updated_at_ms = now_ms
+        put_record(mut rt.sys, rec.clone())
+    }
+    let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.internal("actor vanished while creating")),
+    }
+    let _woken: ActorRecord = wake_actor(mut rt.sys, rt.behaviors.clone(), mut rec, input.clone(), now_ms)?
+    .Ok(ActorRef { actor_type: actor_type.clone(), actor_id: actor_id.clone(), key: key.clone() })
+}
+
+pub fn ActorRuntime.get(mut rt: ActorRuntime, actor_type: str, key: Vec<str>) -> Result<ActorRef, ActorError> needs { std.sys.Fs } {
+    ActorRuntime.load(mut rt)?
+    let actor_id: str = actor_id_from_key(actor_type.clone(), key.clone())
+    if get_record(rt.sys, actor_type.clone(), actor_id.clone()) is .None {
+        return .Err(ActorError.not_found("actor not found: ${actor_id}"))
+    }
+    .Ok(ActorRef { actor_type: actor_type.clone(), actor_id: actor_id.clone(), key: key.clone() })
+}
+
+pub fn ActorRuntime.call_key(mut rt: ActorRuntime, actor_type: str, key: Vec<str>, action: str, input: str, now_ms: u64, opts: CallOptions, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<ActorCallResult, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    let actor_ref: ActorRef = ActorRuntime.get(mut rt, actor_type.clone(), key.clone())?
+    let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_ref.actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${actor_ref.actor_id}")),
+    }
+    if !rec.awake {
+        let _ = wake_actor(mut rt.sys, rt.behaviors.clone(), mut rec, input.clone(), now_ms)?
+    }
+    let eff_opts: CallOptions = CallOptions { concurrent: true, ..opts.clone() }
+    ActorRuntime.call_action(mut rt, actor_type, actor_ref.actor_id, action, input, now_ms, eff_opts, handler)
+}
+
+pub fn ActorRef.action(r: ActorRef, mut rt: ActorRuntime, action: str, input: str, now_ms: u64, opts: CallOptions, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<ActorCallResult, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    let rec: ActorRecord = match get_record(rt.sys, r.actor_type.clone(), r.actor_id.clone()) {
+        .Some(rec) => rec,
+        .None => return .Err(ActorError.not_found("actor not found: ${r.actor_id}")),
+    }
+    if !rec.awake {
+        let _ = wake_actor(mut rt.sys, rt.behaviors.clone(), mut rec, input.clone(), now_ms)?
+    }
+    let eff_opts: CallOptions = CallOptions { concurrent: true, ..opts.clone() }
+    ActorRuntime.call_action(mut rt, r.actor_type.clone(), r.actor_id.clone(), action, input, now_ms, eff_opts, handler)
+}
+
+pub fn ActorRef.dispatch(r: ActorRef, mut rt: ActorRuntime, action: str, input: str, now_ms: u64, opts: CallOptions, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<CallInfo, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    let send_opts: CallOptions = CallOptions { trigger: true, concurrent: true, ..opts.clone() }
+    let res: ActorCallResult = ActorRef.action(r.clone(), mut rt, action, input, now_ms, send_opts, handler)?
+    .Ok(CallInfo { actor_type: r.actor_type.clone(), actor_id: r.actor_id.clone(), method: action.clone(), key: res.key, invoked_at_ms: now_ms })
+}
+
+pub fn ActorRef.view(r: ActorRef, rt: ActorRuntime) -> Result<ActorView, ActorError> {
+    ActorSystem.view(rt.sys, r.actor_type.clone(), r.actor_id.clone())
+}
+
+pub fn ActorRef.state(r: ActorRef, rt: ActorRuntime) -> Result<str, ActorError> {
+    ActorSystem.state_of(rt.sys, r.actor_type.clone(), r.actor_id.clone())
+}
+
+pub fn ActorRef.destroy(r: ActorRef, mut rt: ActorRuntime, now_ms: u64) -> Result<bool, ActorError> needs { std.sys.Fs } {
+    ActorRuntime.destroy_actor(mut rt, r.actor_type.clone(), r.actor_id.clone(), now_ms)
+}
+
+pub fn ActorRef.sleep(r: ActorRef, mut rt: ActorRuntime, now_ms: u64) -> Result<ActorView, ActorError> needs { std.sys.Fs } {
+    ActorRuntime.sleep_actor(mut rt, r.actor_type.clone(), r.actor_id.clone(), now_ms)
+}
+
+fn delete_sqlite_files(sys: ActorSystem, actor_type: str, actor_id: str) -> Result<(), ActorError> needs { std.sys.Fs } {
+    let root: str = match sys.root.clone() {
+        .Some(r) => r,
+        .None => return .Ok(()),
+    }
+    let path: str = actor_db_path(root.clone(), actor_type.clone(), actor_id.clone())
+    let suffixes: Vec<str> = ["", "-wal", "-shm", ".fork"]
+    for i in 0..suffixes.len() {
+        let p: str = "${path}${suffixes[i]}".clone()
+        let exists: bool = try { std.sys.Fs.exists(p.clone())? } catch {
+            std.sys.IoError { .. } => return .Err(ActorError.internal("failed to stat actor sqlite file")),
+        }
+        if exists {
+            try { let _ = std.sys.Fs.remove(p)?; } catch {
+                std.sys.IoError { .. } => return .Err(ActorError.internal("failed to remove actor sqlite file")),
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Destroy an actor: run onDestroy when awake, delete state, SQLite and schedules.
+pub fn ActorRuntime.destroy_actor(mut rt: ActorRuntime, actor_type: str, actor_id: str, now_ms: u64) -> Result<bool, ActorError> needs { std.sys.Fs } {
+    ActorRuntime.load(mut rt)?
+    let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Ok(false),
+    }
+    let final_rec: ActorRecord = rec.clone()
+    if rec.awake {
+        if rt.behaviors.lookup_str(actor_type.clone()) is .Some(behavior) {
+            let vars: str = match rt.sys.vars.lookup_str(actor_vars_key(rec.clone())) { .Some(v) => v.clone(), .None => rec.state.clone() }
+            let hook: fn(mut ActorCtx) -> Result<(), ActorError> = behavior.on_destroy
+            let hc: ActorCtx = lifecycle_ctx(rec.clone(), rt.sys.clone(), now_ms, "__onDestroy", "", vars, .None)
+            match hook(mut hc) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e.clone()),
+            }
+            final_rec = merge_hook_ctx(mut rt.sys, final_rec.clone(), hc, now_ms)
+        }
+    }
+    let k: str = actor_key(actor_type.clone(), actor_id.clone())
+    mark_actor_removed(mut rt.sys, actor_type.clone(), actor_id.clone())
+    let _removed: Option<ActorRecord> = rt.sys.actors.remove(k.clone())
+    let _old_vars: Option<str> = rt.sys.vars.remove(k)
+    for i in 0..rt.sys.schedules.len() {
+        let s: ScheduledCall = rt.sys.schedules[i].clone()
+        if s.actor_type == actor_type && s.actor_id == actor_id && s.phase.can_cancel() {
+            rt.sys.schedules[i] = ScheduledCall.with_phase(s, .Cancelled)
+        }
+    }
+    let conns: Vec<ConnectionRecord> = []
+    for i in 0..rt.sys.connections.len() {
+        let c: ConnectionRecord = rt.sys.connections[i].clone()
+        if !(c.actor_type == actor_type && c.actor_id == actor_id) {
+            conns.push(c)
+        }
+    }
+    rt.sys.connections = conns
+    delete_sqlite_files(rt.sys, actor_type.clone(), actor_id.clone())?
+    ActorRuntime.save(mut rt)?
+    .Ok(true)
+}
+
+/// Sleep an awake actor: run onSleep, drop vars and mark it cold.
+pub fn ActorRuntime.sleep_actor(mut rt: ActorRuntime, actor_type: str, actor_id: str, now_ms: u64) -> Result<ActorView, ActorError> needs { std.sys.Fs } {
+    ActorRuntime.load(mut rt)?
+    let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+    }
+    let final_rec: ActorRecord = rec.clone()
+    if rec.awake {
+        if rt.behaviors.lookup_str(actor_type.clone()) is .Some(behavior) {
+            let vars: str = match rt.sys.vars.lookup_str(actor_vars_key(rec.clone())) { .Some(v) => v.clone(), .None => rec.state.clone() }
+            let hook: fn(mut ActorCtx) -> Result<(), ActorError> = behavior.on_sleep
+            let hc: ActorCtx = lifecycle_ctx(rec.clone(), rt.sys.clone(), now_ms, "__onSleep", "", vars, .None)
+            match hook(mut hc) {
+                .Ok(_) => {},
+                .Err(e) => return .Err(e.clone()),
+            }
+            final_rec = merge_hook_ctx(mut rt.sys, final_rec.clone(), hc, now_ms)
+        }
+    }
+    final_rec.awake = false
+    final_rec.sleep_request = false
+    final_rec.updated_at_ms = now_ms
+    let k: str = actor_vars_key(final_rec.clone())
+    let _v: Option<str> = rt.sys.vars.remove(k)
+    put_record(mut rt.sys, final_rec.clone())
+    ActorRuntime.save(mut rt)?
+    ActorSystem.view(rt.sys, actor_type, actor_id)
+}
+
+pub fn ActorRuntime.migrate_actor(mut rt: ActorRuntime, actor_type: str, actor_id: str, new_version: str, now_ms: u64) -> Result<ActorView, ActorError> needs { std.sys.Fs } {
+    ActorRuntime.load(mut rt)?
+    let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+    }
+    let final_rec: ActorRecord = ActorRecord { revision: new_version.clone(), ..rec.clone() }
+    let vars: str = match rt.sys.vars.lookup_str(actor_vars_key(rec.clone())) { .Some(v) => v.clone(), .None => rec.state.clone() }
+    if rt.behaviors.lookup_str(actor_type.clone()) is .Some(behavior) {
+        let hook: fn(mut ActorCtx, bool) -> Result<(), ActorError> = behavior.on_migrate
+        let hc: ActorCtx = lifecycle_ctx(rec.clone(), rt.sys.clone(), now_ms, "__onMigrate", "", vars, .None)
+        hc.revision = new_version.clone()
+        match hook(mut hc, false) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e.clone()),
+        }
+        final_rec = merge_hook_ctx(mut rt.sys, final_rec.clone(), hc, now_ms)
+    }
+    final_rec.updated_at_ms = now_ms
+    put_record(mut rt.sys, final_rec.clone())
+    ActorRuntime.save(mut rt)?
+    ActorSystem.view(rt.sys, actor_type, actor_id)
+}
+
+fn connection_by_id(sys: ActorSystem, conn_id: str) -> Option<ConnectionRecord> {
+    for i in 0..sys.connections.len() {
+        if sys.connections[i].id == conn_id {
+            return .Some(sys.connections[i].clone())
+        }
+    }
+    .None
+}
+
+/// Open a connection to an actor and run onBeforeConnect / onConnect.
+pub fn ActorRuntime.connect(mut rt: ActorRuntime, actor_type: str, actor_id: str, conn_id: str, params: str, now_ms: u64) -> Result<ConnectionRecord, ActorError> needs { std.sys.Fs } {
+    ActorRuntime.load(mut rt)?
+    let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+    }
+    let woken: ActorRecord = wake_actor(mut rt.sys, rt.behaviors.clone(), mut rec, params.clone(), now_ms)?
+    let vars: str = match rt.sys.vars.lookup_str(actor_vars_key(woken.clone())) { .Some(v) => v.clone(), .None => woken.state.clone() }
+    if connection_by_id(rt.sys, conn_id.clone()) is .Some(_) {
+        return .Err(ActorError.conflict("connection already exists: ${conn_id}"))
+    }
+    let hooked: ActorRecord = woken.clone()
+    if rt.behaviors.lookup_str(actor_type.clone()) is .Some(behavior) {
+        let hook0: fn(mut ActorCtx, str) -> Result<(), ActorError> = behavior.on_before_connect
+        let hc0: ActorCtx = lifecycle_ctx(hooked.clone(), rt.sys.clone(), now_ms, "__onBeforeConnect", params.clone(), vars.clone(), .Some(conn_id.clone()))
+        match hook0(mut hc0, params.clone()) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e.clone()),
+        }
+        hooked = merge_hook_ctx(mut rt.sys, hooked.clone(), hc0, now_ms)
+        let hook1: fn(mut ActorCtx, str) -> Result<(), ActorError> = behavior.on_connect
+        let hc1: ActorCtx = lifecycle_ctx(hooked.clone(), rt.sys.clone(), now_ms, "__onConnect", params.clone(), vars.clone(), .Some(conn_id.clone()))
+        match hook1(mut hc1, params.clone()) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e.clone()),
+        }
+        hooked = merge_hook_ctx(mut rt.sys, hooked.clone(), hc1, now_ms)
+    }
+    hooked.updated_at_ms = now_ms
+    put_record(mut rt.sys, hooked.clone())
+    let conn: ConnectionRecord = ConnectionRecord.new(conn_id.clone(), actor_type.clone(), actor_id.clone(), params.clone(), now_ms)
+    rt.sys.connections.push(conn.clone())
+    ActorRuntime.save(mut rt)?
+    .Ok(conn)
+}
+
+pub fn ActorRuntime.disconnect(mut rt: ActorRuntime, conn_id: str, now_ms: u64) -> Result<bool, ActorError> needs { std.sys.Fs } {
+    ActorRuntime.load(mut rt)?
+    let conn: ConnectionRecord = match connection_by_id(rt.sys, conn_id.clone()) {
+        .Some(c) => c,
+        .None => return .Ok(false),
+    }
+    let rec: ActorRecord = match get_record(rt.sys, conn.actor_type.clone(), conn.actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Ok(false),
+    }
+    let vars: str = match rt.sys.vars.lookup_str(actor_vars_key(rec.clone())) { .Some(v) => v.clone(), .None => rec.state.clone() }
+    let hooked: ActorRecord = rec.clone()
+    if rt.behaviors.lookup_str(conn.actor_type.clone()) is .Some(behavior) {
+        let hook: fn(mut ActorCtx, str) -> Result<(), ActorError> = behavior.on_disconnect
+        let hc: ActorCtx = lifecycle_ctx(hooked.clone(), rt.sys.clone(), now_ms, "__onDisconnect", conn.params.clone(), vars, .Some(conn_id.clone()))
+        match hook(mut hc, conn.params.clone()) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e.clone()),
+        }
+        hooked = merge_hook_ctx(mut rt.sys, hooked.clone(), hc, now_ms)
+    }
+    hooked.updated_at_ms = now_ms
+    put_record(mut rt.sys, hooked.clone())
+    let rest: Vec<ConnectionRecord> = []
+    for i in 0..rt.sys.connections.len() {
+        if rt.sys.connections[i].id != conn_id {
+            rest.push(rt.sys.connections[i].clone())
+        }
+    }
+    rt.sys.connections = rest
+    ActorRuntime.save(mut rt)?
+    .Ok(true)
+}
+
+pub fn ActorRuntime.connections_for(rt: ActorRuntime, actor_type: str, actor_id: str) -> Vec<ConnectionRecord> {
+    let out: Vec<ConnectionRecord> = []
+    for i in 0..rt.sys.connections.len() {
+        let c: ConnectionRecord = rt.sys.connections[i].clone()
+        if c.actor_type == actor_type && c.actor_id == actor_id {
+            out.push(c)
+        }
+    }
+    out
+}
+
+pub fn ActorRuntime.events_for(rt: ActorRuntime, conn_id: str) -> Vec<EventRecord> {
+    match rt.sys.connection_events.lookup_str(conn_id.clone()) {
+        .Some(list) => list.clone(),
+        .None => [],
+    }
+}
+
+/// Deliver a client connection event to the actor's onEvent hook or `onEvent` action.
+pub fn ActorRuntime.deliver_connection_event(mut rt: ActorRuntime, conn_id: str, event: str, payload: str, now_ms: u64, handler: |mut ActorCtx| -> Result<str, ActorError>) -> Result<ActorCallResult, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    ActorRuntime.load(mut rt)?
+    let conn: ConnectionRecord = match connection_by_id(rt.sys, conn_id.clone()) {
+        .Some(c) => c,
+        .None => return .Err(ActorError.not_found("connection not found: ${conn_id}")),
+    }
+    let def: ActorDef = match find_def(rt.sys, conn.actor_type.clone()) { .Some(d) => d, .None => ActorDef.default() }
+    let allowed: bool = (def.events.len() == 0u64) || (event == "*") || (event == "connect") || (event == "disconnect")
+    let subscribed: bool = allowed
+    for i in 0..def.events.len() {
+        if def.events[i] == event {
+            subscribed = true
+        }
+    }
+    if !subscribed {
+        return .Err(ActorError.bad_value("actor ${conn.actor_type} does not subscribe to event ${event}"))
+    }
+    let rec: ActorRecord = match get_record(rt.sys, conn.actor_type.clone(), conn.actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${conn.actor_id}")),
+    }
+    let woken: ActorRecord = wake_actor(mut rt.sys, rt.behaviors.clone(), mut rec, payload.clone(), now_ms)?
+    if rt.behaviors.lookup_str(conn.actor_type.clone()) is .Some(behavior) {
+        if behavior.handle_events {
+            let vars: str = match rt.sys.vars.lookup_str(actor_vars_key(woken.clone())) { .Some(v) => v.clone(), .None => woken.state.clone() }
+            let hook: fn(mut ActorCtx, str, str) -> Result<str, ActorError> = behavior.on_event
+            let hc: ActorCtx = lifecycle_ctx(woken.clone(), rt.sys.clone(), now_ms, "onEvent", payload.clone(), vars, .Some(conn_id.clone()))
+            let out: Result<str, ActorError> = hook(mut hc, event.clone(), payload.clone())
+            let merged: ActorRecord = merge_hook_ctx(mut rt.sys, woken.clone(), hc, now_ms)
+            let (ok, output, err): (bool, str, ActorError) = match out {
+                .Ok(v) => (true, v.clone(), ActorError.new("", "")),
+                .Err(e) => (false, "", e.clone()),
+            }
+            let call: CompletedCall = make_completed("event:${conn_id}:${now_ms}".clone(), "onEvent", payload.clone(), input_hash(payload.clone()), ok, output.clone(), err.clone(), now_ms)
+            merged.completed.push(call.clone())
+            put_record(mut rt.sys, merged)
+            ActorRuntime.save(mut rt)?
+            return .Ok(completed_result(woken, call, false))
+        }
+    }
+    let msg: ConnectionEventMsg = ConnectionEventMsg { event: event.clone(), payload: payload.clone(), conn_id: conn_id.clone() }
+    let opts: CallOptions = CallOptions { concurrent: true, connection_id: .Some(conn_id.clone()), ..CallOptions.default() }
+    ActorRuntime.call_action(mut rt, conn.actor_type.clone(), conn.actor_id.clone(), "onEvent", std.json.encode(msg), now_ms, opts, handler)
+}
+
+/// Create or replace a cron job on an actor.
+pub fn ActorRuntime.cron_set(mut rt: ActorRuntime, actor_type: str, actor_id: str, name: str, expression: str, action: str, input: str, timezone: str, now_ms: u64) -> Result<CronJob, ActorError> needs { std.sys.Fs } {
+    ActorRuntime.load(mut rt)?
+    match cron_timezone_offset_minutes(timezone.clone()) {
+        .Some(_) => {},
+        .None => return .Err(ActorError.bad_value("timezone must be UTC, UTC+N, or UTC-N")),
+    }
+    match parse_cron(expression.clone()) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(ActorError.bad_value(e.message.clone())),
+    }
+    let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+    }
+    let next_ms: u64 = cron_next_for_expression(expression.clone(), timezone.clone(), now_ms)
+    let job: CronJob = CronJob {
+        name: name.clone(), kind: "cron", expression: expression.clone(), interval_ms: 0u64,
+        action: action.clone(), input: input.clone(), timezone: timezone.clone(), next_run_at_ms: next_ms,
+        last_run_at_ms: 0u64, max_history: MAX_CRON_HISTORY, running: false, deleted: false,
+        run_lease_until_ms: 0u64,
+    }
+    let next_rec: ActorRecord = rec.clone()
+    let replaced: bool = false
+    for i in 0..next_rec.cron_jobs.len() {
+        if next_rec.cron_jobs[i].name == name {
+            next_rec.cron_jobs[i] = job.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced {
+        next_rec.cron_jobs.push(job.clone())
+    }
+    next_rec.updated_at_ms = now_ms
+    put_record(mut rt.sys, next_rec)
+    ActorRuntime.save(mut rt)?
+    .Ok(job)
+}
+
+pub fn ActorRuntime.cron_every(mut rt: ActorRuntime, actor_type: str, actor_id: str, name: str, interval_ms: u64, action: str, input: str, now_ms: u64) -> Result<CronJob, ActorError> needs { std.sys.Fs } {
+    ActorRuntime.load(mut rt)?
+    if interval_ms < 5000u64 {
+        return .Err(ActorError.bad_value("cron interval must be at least 5000 ms"))
+    }
+    let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+    }
+    let next: u64 = if now_ms > std.u64.MAX - interval_ms { std.u64.MAX } else { now_ms + interval_ms }
+    let job: CronJob = CronJob {
+        name: name.clone(), kind: "every", expression: "", interval_ms,
+        action: action.clone(), input: input.clone(), timezone: "UTC", next_run_at_ms: next,
+        last_run_at_ms: 0u64, max_history: MAX_CRON_HISTORY, running: false, deleted: false,
+        run_lease_until_ms: 0u64,
+    }
+    let next_rec: ActorRecord = rec.clone()
+    let replaced: bool = false
+    for i in 0..next_rec.cron_jobs.len() {
+        if next_rec.cron_jobs[i].name == name {
+            next_rec.cron_jobs[i] = job.clone()
+            replaced = true
+            break
+        }
+    }
+    if !replaced {
+        next_rec.cron_jobs.push(job.clone())
+    }
+    next_rec.updated_at_ms = now_ms
+    put_record(mut rt.sys, next_rec)
+    ActorRuntime.save(mut rt)?
+    .Ok(job)
+}
+
+pub fn ActorRuntime.cron_list(rt: ActorRuntime, actor_type: str, actor_id: str) -> Vec<CronJob> {
+    match get_record(rt.sys, actor_type, actor_id) {
+        .Some(rec) => {
+            let out: Vec<CronJob> = []
+            for i in 0..rec.cron_jobs.len() {
+                if !rec.cron_jobs[i].deleted {
+                    out.push(rec.cron_jobs[i].clone())
+                }
+            }
+            out
+        },
+        .None => [],
+    }
+}
+
+pub fn ActorRuntime.cron_get(rt: ActorRuntime, actor_type: str, actor_id: str, name: str) -> Option<CronJob> {
+    match get_record(rt.sys, actor_type, actor_id) {
+        .Some(rec) => {
+            for i in 0..rec.cron_jobs.len() {
+                if rec.cron_jobs[i].name == name && !rec.cron_jobs[i].deleted {
+                    return .Some(rec.cron_jobs[i].clone())
+                }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+pub fn ActorRuntime.cron_delete(mut rt: ActorRuntime, actor_type: str, actor_id: str, name: str, now_ms: u64) -> Result<bool, ActorError> needs { std.sys.Fs } {
+    ActorRuntime.load(mut rt)?
+    let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+    }
+    let final_rec: ActorRecord = rec.clone()
+    let found: bool = false
+    for i in 0..final_rec.cron_jobs.len() {
+        if final_rec.cron_jobs[i].name == name && !final_rec.cron_jobs[i].deleted {
+            final_rec.cron_jobs[i].deleted = true
+            found = true
+            break
+        }
+    }
+    if found {
+        final_rec.updated_at_ms = now_ms
+        put_record(mut rt.sys, final_rec)
+        ActorRuntime.save(mut rt)?
+    }
+    .Ok(found)
+}
+
+pub fn ActorRuntime.cron_history(rt: ActorRuntime, actor_type: str, actor_id: str, name: str, limit: u64) -> Vec<CronRun> {
+    let rec: ActorRecord = match get_record(rt.sys, actor_type, actor_id) { .Some(r) => r, .None => return [] }
+    let out: Vec<CronRun> = []
+    for i in 0..rec.cron_history.len() {
+        let run: CronRun = rec.cron_history[i].clone()
+        if run.name == name {
+            out.push(run)
+        }
+    }
+    let start: u64 = if limit > 0u64 && out.len() > limit { out.len() - limit } else { 0u64 }
+    let sliced: Vec<CronRun> = []
+    for i in start..out.len() {
+        sliced.push(out[i].clone())
+    }
+    sliced
+}
+
+pub fn ActorRuntime.scheduled_for(rt: ActorRuntime, actor_type: str, actor_id: str) -> Vec<ScheduledCall> {
+    let out: Vec<ScheduledCall> = []
+    for i in 0..rt.sys.schedules.len() {
+        let s: ScheduledCall = rt.sys.schedules[i].clone()
+        if s.actor_type == actor_type && s.actor_id == actor_id && !(s.phase is .Cancelled) {
+            out.push(s)
+        }
+    }
+    out
+}
+
+pub fn ActorRuntime.cancel_scheduled(mut rt: ActorRuntime, key: str) -> Result<bool, ActorError> needs { std.sys.Fs } {
+    ActorSystem.cancel_schedule(mut rt.sys, key)
 }

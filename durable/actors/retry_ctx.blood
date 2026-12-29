@@ -1,66 +1,198 @@
-//! In-invocation retry helpers over the pure retry policy engine.
+//! Durable retry helpers over the pure retry policy engine. Each attempt and
+//! backoff deadline is recorded in the actor log, so replay and restart do not
+//! rerun completed attempts or move their wait time.
 
 namespace durable.actors
 
 pub const MAX_RETRY_ATTEMPTS_PER_CALL: u64 = 100000u64
+
+@derive(std.Json, std.Eq, std.Show)
+struct RetryAttemptRecord {
+    kind: str,
+    output: str,
+    error: str,
+    error_code: str,
+    error_message: str,
+    decision: str,
+    reason: str,
+    delay_ms: u64,
+    until_ms: u64,
+    next_attempt: u64,
+    attempts: u64,
+}
 
 fn retry_about_default(error: str) -> Vec<(str, WhenValue)> {
     let _ = error
     []
 }
 
+fn retry_saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+fn retry_decision_record(result: AttemptResult, policy: RetryPolicy, attempt: u64, elapsed_ms: u64, about_fn: fn(str) -> Vec<(str, WhenValue)>, seed: u64, now_ms: u64) -> RetryAttemptRecord {
+    let about: Vec<(str, WhenValue)> = [("attempt", .Integer { value: attempt.to_i64() })]
+    for prop in about_fn(result.error.clone()) {
+        about.push(prop.clone())
+    }
+    match retry_delay(policy, attempt, elapsed_ms, about, seed) {
+        .Retry { delay_ms, next_attempt, .. } => {
+            RetryAttemptRecord {
+                kind: "fail", output: "", error: result.error.clone(),
+                error_code: "", error_message: "",
+                decision: "retry", reason: "", delay_ms,
+                until_ms: if delay_ms > 0u64 { retry_saturating_add(now_ms, delay_ms) } else { 0u64 },
+                next_attempt, attempts: attempt,
+            }
+        },
+        .GiveUp { reason, attempts } => {
+            RetryAttemptRecord {
+                kind: "fail", output: "", error: result.error.clone(),
+                error_code: "", error_message: "",
+                decision: "give_up", reason: reason.clone(), delay_ms: 0u64, until_ms: 0u64,
+                next_attempt: attempt, attempts,
+            }
+        },
+        .BadPolicy { reason } => {
+            RetryAttemptRecord {
+                kind: "fail", output: "", error: result.error.clone(),
+                error_code: "", error_message: "",
+                decision: "bad_policy", reason: reason.clone(), delay_ms: 0u64, until_ms: 0u64,
+                next_attempt: attempt, attempts: attempt,
+            }
+        },
+    }
+}
+
+fn retry_decode_record(text: str) -> Result<RetryAttemptRecord, ActorError> {
+    let parsed: Result<RetryAttemptRecord, std.json.Bad> = try { std.json.decode<RetryAttemptRecord>(text)? }
+    match parsed {
+        .Ok(rec) => .Ok(rec),
+        .Err(_) => .Err(ActorError.internal("recorded retry result is corrupt")),
+    }
+}
+
 /// Run work until it answers `.ok`, following `policy`. Each failed attempt is
-/// recorded in `ctx.retry_trace` with the delay the policy chose.
+/// recorded in the actor log with the delay the policy chose.
 pub fn ActorCtx.retry_with(mut ctx: ActorCtx, name: str, input: str, policy: RetryPolicy, f: fn(str, u64) -> Result<AttemptResult, ActorError>) -> Result<RetryOutcome, ActorError> {
     ActorCtx.retry_about(mut ctx, name, input, policy, retry_about_default, f)
 }
 
 /// Like `retry_with`, with `about_fn` mapping the failure text to properties
-/// that policy conditions can inspect.
+/// that policy conditions can inspect. Retry entries and waits replay from the
+/// actor log, so a restart does not rerun completed attempts or skip backoff.
 pub fn ActorCtx.retry_about(mut ctx: ActorCtx, name: str, input: str, policy: RetryPolicy, about_fn: fn(str) -> Vec<(str, WhenValue)>, f: fn(str, u64) -> Result<AttemptResult, ActorError>) -> Result<RetryOutcome, ActorError> {
+    if ctx.suspended {
+        return .Err(ActorError.suspend())
+    }
     let each_attempt: u64 = 1u64
     let elapsed_ms: u64 = 0u64
     let seed: u64 = ctx.now_ms ^ (ctx.call_key.len() * 131u64)
     while each_attempt <= MAX_RETRY_ATTEMPTS_PER_CALL {
-        match f(input.clone(), each_attempt) {
-            .Ok(result) => {
-                if result.ok {
-                    return .Ok(.Succeeded { value: result.output, attempts: each_attempt })
+        let attempt_input: str = "${each_attempt}|${input}"
+        let rec_name: str = "retry:${name}"
+        let rec_hash: str = input_hash(attempt_input.clone())
+        let recorded: Option<OplogEntry> = if ctx.position < ctx.replay.len() {
+            .Some(ctx.replay[ctx.position].clone())
+        } else {
+            .None
+        }
+        let record: RetryAttemptRecord = match recorded {
+            .Some(rec) => {
+                if rec.kind != "step" || rec.name != rec_name || rec.effect != "retry" || rec.input_hash != rec_hash {
+                    return .Err(ActorError.bad_value("retry `${name}` diverged from the actor log"))
                 }
-                let about: Vec<(str, WhenValue)> = [("attempt", .Integer { value: each_attempt.to_i64() })]
-                for prop in about_fn(result.error.clone()) {
-                    about.push(prop.clone())
-                }
-                match retry_delay(policy.clone(), each_attempt, elapsed_ms, about, seed) {
-                    .Retry { delay_ms, next_attempt, .. } => {
-                        ctx.retry_trace.push(RetryTraceEntry {
-                            name: name.clone(),
-                            attempt: each_attempt,
-                            delay_ms,
-                            outcome: "retry:${result.error}".clone(),
-                        })
-                        elapsed_ms = if elapsed_ms > std.u64.MAX - delay_ms { std.u64.MAX } else { elapsed_ms + delay_ms }
-                        if next_attempt <= each_attempt {
-                            return .Ok(.BadPolicy { reason: "retry attempt did not advance", attempts: each_attempt })
-                        }
-                        each_attempt = next_attempt
-                    },
-                    .GiveUp { reason, attempts } => {
-                        ctx.retry_trace.push(RetryTraceEntry {
-                            name: name.clone(),
-                            attempt: each_attempt,
-                            delay_ms: 0u64,
-                            outcome: "gave_up:${reason}".clone(),
-                        })
-                        return .Ok(.GaveUp { error: result.error.clone(), attempts })
-                    },
-                    .BadPolicy { reason } => {
-                        return .Ok(.BadPolicy { reason, attempts: each_attempt })
-                    },
+                ctx.position = ctx.position + 1u64
+                if rec.status == "failed" {
+                    RetryAttemptRecord {
+                        kind: "error", output: "", error: rec.error_message.clone(),
+                        error_code: rec.error_code.clone(), error_message: rec.error_message.clone(),
+                        decision: "", reason: "", delay_ms: 0u64, until_ms: 0u64,
+                        next_attempt: each_attempt, attempts: each_attempt,
+                    }
+                } else {
+                    retry_decode_record(rec.output.clone())?
                 }
             },
-            .Err(err) => return .Err(err.clone()),
+            .None => {
+                let ran: Result<AttemptResult, ActorError> = f(input.clone(), each_attempt)
+                let built: RetryAttemptRecord = match ran {
+                    .Ok(result) => {
+                        if result.ok {
+                            RetryAttemptRecord {
+                                kind: "ok", output: result.output.clone(), error: "",
+                                error_code: "", error_message: "",
+                                decision: "", reason: "", delay_ms: 0u64, until_ms: 0u64,
+                                next_attempt: each_attempt, attempts: each_attempt,
+                            }
+                        } else {
+                            retry_decision_record(result, policy.clone(), each_attempt, elapsed_ms, about_fn, seed, ctx.now_ms)
+                        }
+                    },
+                    .Err(err) => RetryAttemptRecord {
+                        kind: "error", output: "", error: err.message.clone(),
+                        error_code: err.code.clone(), error_message: err.message.clone(),
+                        decision: "", reason: "", delay_ms: 0u64, until_ms: 0u64,
+                        next_attempt: each_attempt, attempts: each_attempt,
+                    },
+                }
+                let entry: OplogEntry = OplogEntry {
+                    seq: ctx.position + ctx.pending.len() + 1u64,
+                    call_key: ctx.call_key.clone(),
+                    kind: "step",
+                    name: rec_name.clone(),
+                    effect: "retry",
+                    input_hash: rec_hash.clone(),
+                    status: "completed",
+                    output: std.json.encode(built.clone()),
+                    error_code: "",
+                    error_message: "",
+                    attempt: each_attempt,
+                    committed: false,
+                    at_ms: ctx.now_ms,
+                }
+                ctx.pending.push(entry)
+                ctx.side_effects = ctx.side_effects + 1u64
+                ctx.suspended = true
+                ctx.wait_kind = "step"
+                ctx.wait_until_ms = .None
+                ctx.wait_promise_id = .None
+                return .Err(ActorError.suspend())
+            },
         }
+        if record.kind == "error" {
+            return .Err(ActorError.new(record.error_code.clone(), record.error_message.clone()))
+        }
+        if record.kind == "ok" {
+            return .Ok(.Succeeded { value: record.output.clone(), attempts: each_attempt })
+        }
+        if record.decision == "retry" {
+            ctx.retry_trace.push(RetryTraceEntry {
+                name: name.clone(),
+                attempt: each_attempt,
+                delay_ms: record.delay_ms,
+                outcome: "retry:${record.error}".clone(),
+            })
+            elapsed_ms = retry_saturating_add(elapsed_ms, record.delay_ms)
+            if record.next_attempt <= each_attempt {
+                return .Ok(.BadPolicy { reason: "retry attempt did not advance", attempts: each_attempt })
+            }
+            each_attempt = record.next_attempt
+            if record.until_ms > 0u64 {
+                ctx.sleep(record.until_ms)?
+            }
+            continue
+        }
+        if record.decision == "give_up" {
+            ctx.retry_trace.push(RetryTraceEntry {
+                name: name.clone(),
+                attempt: each_attempt,
+                delay_ms: 0u64,
+                outcome: "gave_up:${record.reason}".clone(),
+            })
+            return .Ok(.GaveUp { error: record.error.clone(), attempts: record.attempts })
+        }
+        return .Ok(.BadPolicy { reason: record.reason.clone(), attempts: each_attempt })
     }
     .Ok(.BadPolicy { reason: "retry attempt limit reached", attempts: each_attempt })
 }

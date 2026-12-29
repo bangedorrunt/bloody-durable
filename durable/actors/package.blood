@@ -1,7 +1,11 @@
 Package {
     name: "durable.actors"
-    version: "0.1.0"
-    caps: [.Fs]
+    version: "0.2.0"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
     test_deps: [
         Dep { name: "verify", source: .Blood }
     ]

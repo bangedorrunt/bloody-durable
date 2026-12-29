@@ -666,6 +666,10 @@ fn observe_spec_actor(sut: ActorSpecSut) -> ActorSpecState {
             snapshot_call: 0u64,
             snapshot_at_ms: .None,
             fork_parent: .None,
+            key: [],
+            waiting_len: 0u64,
+            awake: false,
+            workflow_status: "",
         },
     }
     let state_val: u8 = spec_parse_u8(view.state.clone())
@@ -986,6 +990,21 @@ test "handler retry gives up and records traces at the policy budget" {
             let res: ActorCallResult = match ActorSystem.call(mut sys, "RetryActor", "r1", "retry", "${threshold}|${max_retries}", 1u64, CallOptions.default(), spec_retry_handler) {
                 .Ok(v) => v,
                 .Err(_) => return false,
+            }
+            let key: str = res.key.clone()
+            let guard: u64 = 0u64
+            while !res.ok && res.status == "waiting" && guard < 20u64 {
+                guard = guard + 1u64
+                let at: u64 = res.until_ms ?? (1u64 + guard * 1000u64)
+                let reps: Vec<ActorCallResult> = match ActorSystem.tick(mut sys, at, spec_retry_handler) {
+                    .Ok(v) => v,
+                    .Err(_) => return false,
+                }
+                for i in 0..reps.len() {
+                    if reps[i].key == key {
+                        res = reps[i].clone()
+                    }
+                }
             }
             if !res.ok {
                 return false

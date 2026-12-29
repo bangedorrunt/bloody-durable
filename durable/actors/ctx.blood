@@ -8,7 +8,107 @@ pub fn ActorCtx.idempotency_key(ctx: ActorCtx) -> str {
 }
 
 pub fn ActorCtx.set_state(mut ctx: ActorCtx, state: str) {
+    if ctx.replay_state_locked {
+        return
+    }
     ctx.state = state.clone()
+}
+
+pub fn ActorCtx.key_at(ctx: ActorCtx, index: u64) -> str {
+    if index < ctx.key.len() {
+        ctx.key[index].clone()
+    } else {
+        ""
+    }
+}
+
+pub fn ActorCtx.set_vars(mut ctx: ActorCtx, vars: str) {
+    ctx.vars = vars.clone()
+    ctx.vars_changed = true
+    ctx.side_effects = ctx.side_effects + 1u64
+}
+
+/// Broadcast an event to every connection on this actor.
+pub fn ActorCtx.broadcast(mut ctx: ActorCtx, event: str, payload: str) {
+    ctx.pending_events.push(EventEmit { event: event.clone(), payload: payload.clone(), conn_id: .None })
+    ctx.side_effects = ctx.side_effects + 1u64
+}
+
+/// Send an event to one connection on this actor.
+pub fn ActorCtx.send_event(mut ctx: ActorCtx, conn_id: str, event: str, payload: str) {
+    ctx.pending_events.push(EventEmit { event: event.clone(), payload: payload.clone(), conn_id: .Some(conn_id.clone()) })
+    ctx.side_effects = ctx.side_effects + 1u64
+}
+
+/// Request actor sleep for the next idle boundary.
+pub fn ActorCtx.sleep_self(mut ctx: ActorCtx) {
+    ctx.sleep_requested = true
+    ctx.side_effects = ctx.side_effects + 1u64
+}
+
+/// Destroy this actor after the current action returns.
+pub fn ActorCtx.destroy(mut ctx: ActorCtx) {
+    ctx.destroy_requested = true
+    ctx.side_effects = ctx.side_effects + 1u64
+}
+
+/// Schedule another action on this actor once after `delay_ms`.
+pub fn ActorCtx.schedule_after(mut ctx: ActorCtx, delay_ms: u64, action: str, input: str) -> str {
+    let at: u64 = if ctx.now_ms > std.u64.MAX - delay_ms { std.u64.MAX } else { ctx.now_ms + delay_ms }
+    let id: str = opaque_id("s", [ctx.actor_type.clone(), ctx.actor_id.clone(), action.clone(), "${at}", ctx.call_key.clone()])
+    ctx.pending_schedules.push(ScheduledCall {
+        key: id.clone(), actor_type: ctx.actor_type.clone(), actor_id: ctx.actor_id.clone(),
+        method: action.clone(), input: input.clone(), at_ms: at, interval_ms: .None,
+        phase: .Pending, fired: false, cancelled: false, created_at_ms: ctx.now_ms,
+        kind: "at", job_name: "",
+    })
+    ctx.side_effects = ctx.side_effects + 1u64
+    id
+}
+
+/// Schedule another action on this actor once at an absolute Unix time.
+pub fn ActorCtx.schedule_at(mut ctx: ActorCtx, timestamp_ms: u64, action: str, input: str) -> str {
+    let id: str = opaque_id("s", [ctx.actor_type.clone(), ctx.actor_id.clone(), action.clone(), "${timestamp_ms}", ctx.call_key.clone()])
+    ctx.pending_schedules.push(ScheduledCall {
+        key: id.clone(), actor_type: ctx.actor_type.clone(), actor_id: ctx.actor_id.clone(),
+        method: action.clone(), input: input.clone(), at_ms: timestamp_ms, interval_ms: .None,
+        phase: .Pending, fired: false, cancelled: false, created_at_ms: ctx.now_ms,
+        kind: "at", job_name: "",
+    })
+    ctx.side_effects = ctx.side_effects + 1u64
+    id
+}
+
+/// Create or update a recurring fixed-interval job on this actor.
+pub fn ActorCtx.cron_every(mut ctx: ActorCtx, name: str, interval_ms: u64, action: str, input: str) -> Result<(), ActorError> {
+    if interval_ms < 5000u64 {
+        return .Err(ActorError.bad_value("cron interval must be at least 5000 ms"))
+    }
+    let next: u64 = ctx.now_ms + interval_ms
+    ctx.pending_cron_jobs.push(CronJob {
+        name: name.clone(), kind: "every", expression: "", interval_ms,
+        action: action.clone(), input: input.clone(), timezone: "UTC",
+        next_run_at_ms: next, last_run_at_ms: 0u64, max_history: MAX_CRON_HISTORY, running: false, deleted: false,
+        run_lease_until_ms: 0u64,
+    })
+    ctx.side_effects = ctx.side_effects + 1u64
+    .Ok(())
+}
+
+/// Create or update a five-field UTC cron job on this actor.
+pub fn ActorCtx.cron_set(mut ctx: ActorCtx, name: str, expression: str, action: str, input: str, timezone: str) -> Result<(), ActorError> {
+    match cron_timezone_offset_minutes(timezone.clone()) {
+        .Some(_) => {},
+        .None => return .Err(ActorError.bad_value("cron timezone must be UTC, UTC+N, or UTC-N")),
+    }
+    ctx.pending_cron_jobs.push(CronJob {
+        name: name.clone(), kind: "cron", expression: expression.clone(), interval_ms: 0u64,
+        action: action.clone(), input: input.clone(), timezone: timezone.clone(),
+        next_run_at_ms: 0u64, last_run_at_ms: 0u64, max_history: MAX_CRON_HISTORY, running: false, deleted: false,
+        run_lease_until_ms: 0u64,
+    })
+    ctx.side_effects = ctx.side_effects + 1u64
+    .Ok(())
 }
 
 fn ctx_next_seq(ctx: ActorCtx) -> u64 {
@@ -164,6 +264,59 @@ pub fn ActorCtx.durable_step(mut ctx: ActorCtx, name: str, effect: str, input: s
     }
 }
 
+fn pause_for_sql(mut ctx: ActorCtx) {
+    ctx.suspended = true
+    ctx.wait_kind = "sql"
+    ctx.wait_until_ms = .Some(std.u64.MAX)
+    ctx.wait_promise_id = .None
+}
+
+/// Record or replay one SQL effect. Pending entries are executed by the
+/// runtime, which then resumes the handler with the recorded result.
+pub fn ActorCtx.sql_effect(mut ctx: ActorCtx, kind: str, request: str, input: str) -> Result<str, ActorError> {
+    if ctx.suspended {
+        return .Err(ActorError.suspend())
+    }
+    let hash: str = input_hash(input)
+    match next_expected(ctx.clone()) {
+        .Some(rec) => {
+            if rec.kind != kind || rec.effect != "sql" || rec.input_hash != hash {
+                return .Err(ActorError.bad_value("sql effect diverged from the oplog"))
+            }
+            if rec.status == "completed" {
+                ctx.position = ctx.position + 1u64
+                return .Ok(rec.output.clone())
+            }
+            if rec.status == "failed" {
+                ctx.position = ctx.position + 1u64
+                return .Err(ActorError.new(rec.error_code.clone(), rec.error_message.clone()))
+            }
+            .Err(ActorError.internal("sql effect is still pending"))
+        },
+        .None => {
+            let entry: OplogEntry = OplogEntry {
+                seq: ctx_next_seq(ctx),
+                call_key: ctx.call_key.clone(),
+                kind: kind.clone(),
+                name: request.clone(),
+                effect: "sql",
+                input_hash: hash,
+                status: "pending",
+                output: "",
+                error_code: "",
+                error_message: "",
+                attempt: ctx.attempt,
+                committed: false,
+                at_ms: ctx.now_ms,
+            }
+            ctx.pending.push(entry)
+            ctx.side_effects = ctx.side_effects + 1u64
+            pause_for_sql(mut ctx)
+            .Err(ActorError.suspend())
+        },
+    }
+}
+
 /// Return the recorded result for the next step when the next oplog entry
 /// matches. A match advances `ctx.position`; a mismatch returns a `bad_value`
 /// error. Returns `None` when no recorded entry is next.
@@ -284,6 +437,7 @@ fn suspend_on_promise(mut ctx: ActorCtx, promise_id: str, until_ms: Option<u64>)
         .None => return .Err(ActorError.bad_value("unknown promise: ${promise_id}")),
         .Some(p) => {
             if p.completed {
+                ctx.replay_state_locked = false
                 return .Ok(.Some(p.value.clone()))
             }
         },
@@ -291,6 +445,7 @@ fn suspend_on_promise(mut ctx: ActorCtx, promise_id: str, until_ms: Option<u64>)
     match until_ms {
         .Some(deadline) => {
             if ctx.now_ms >= deadline {
+                ctx.replay_state_locked = false
                 return .Ok(.None)
             }
         },
@@ -323,6 +478,8 @@ pub fn ActorCtx.await_promise_until(mut ctx: ActorCtx, promise_id: str, until_ms
 /// Park the invocation until `until_ms`; returns Ok when the deadline has passed.
 pub fn ActorCtx.sleep(mut ctx: ActorCtx, until_ms: u64) -> Result<(), ActorError> {
     if ctx.now_ms >= until_ms {
+        ctx.wait_until_ms = .None
+        ctx.replay_state_locked = false
         return .Ok(())
     }
     ctx.suspended = true
@@ -333,6 +490,17 @@ pub fn ActorCtx.sleep(mut ctx: ActorCtx, until_ms: u64) -> Result<(), ActorError
 }
 
 pub fn ActorCtx.sleep_ms(mut ctx: ActorCtx, delta_ms: u64) -> Result<(), ActorError> {
+    match ctx.wait_until_ms.clone() {
+        .Some(existing) => {
+            if ctx.now_ms >= existing {
+                ctx.wait_until_ms = .None
+                ctx.replay_state_locked = false
+                return .Ok(())
+            }
+            return ActorCtx.sleep(mut ctx, existing)
+        },
+        .None => {},
+    }
     let until: u64 = if ctx.now_ms > std.u64.MAX - delta_ms { std.u64.MAX } else { ctx.now_ms + delta_ms }
     ActorCtx.sleep(mut ctx, until)
 }

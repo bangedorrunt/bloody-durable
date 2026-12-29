@@ -1,5 +1,5 @@
 Workspace {
-    members: ["durable/stream", "durable/execution", "durable/workflow", "durable/actors", "durable/host", "durable/sql", "durable/deploy", "parity", "xstate", "benchmarks", "examples", "examples/server", "examples/host", "examples/golem", "examples/golden_path"]
+    members: ["durable/stream", "durable/execution", "durable/workflow", "durable/actors", "durable/host", "durable/sql", "durable/deploy", "parity", "xstate", "benchmarks", "examples", "examples/server", "examples/host", "examples/golem", "examples/golden_path", "examples/rivet_live"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

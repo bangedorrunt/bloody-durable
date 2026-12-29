@@ -1,8 +1,9 @@
 # Host services
 
-`durable.host` puts an HTTP face on durable actors, webhooks and journaled
-agent turns. It uses the same `http` server stack as Durable Streams, so one
-`HostExchange` serves host routes and stream routes together.
+`durable.host` puts an HTTP face on durable actors, webhooks, durable agent
+sessions, and journaled agent turns. It uses the same `http` server stack as
+Durable Streams, so one `HostExchange` serves host routes and stream routes
+together.
 
 Upstream references: [Blood for Golem](https://golemcloud.github.io/blood-golem/)
 host and web sections, and the [Golem mapping](golem-mapping.md). The contract
@@ -37,6 +38,7 @@ provide {
     std.tasks.Tasks = std.tasks.PoolTasks,
     http.DnsLookup,
     AppHandler,
+    durable.host.ToolExecutor.Empty,
     durable.stream.DurableStreamsShared.New("", seed, base.clone()),
     durable.stream.DurableStreamsWorker,
     durable.host.ActorHost.New("/var/lib/app", base, [], .None),
@@ -69,10 +71,19 @@ provide {
 ```
 
 `ActorHost.New(root, base_url, agents, auth_token)` keeps state in memory when
-`root` is empty. With a root, actors persist in `<root>/actors.json` and agent
-journals in `<root>/agents`. `auth_token` is `.None` or `.Some(token)`. A set
-token requires `Authorization: Bearer <token>` on `/actors/*` routes and
-`/agents/*` routes. Webhook routes use the unguessable promise id instead.
+`root` is empty. With a root, actors and sessions use the actor bundle
+(`meta.json`, `events.json`, `records/`, and `actors/` SQLite files), and agent
+journals live in `<root>/agents`. `ActorHost.New` needs a `ToolExecutor`
+layer; use `ToolExecutor.Empty` for chat-only agents. `auth_token` is `.None`
+or `.Some(token)`. A set token requires `Authorization: Bearer <token>` on
+`/actors/*` routes, session routes, and `/agents/*` routes. Webhook routes use
+the unguessable promise id instead.
+
+`HostExchange` calls `ActorHost.tick` before each host route. The host also
+exposes `POST /__host/tick` for an explicit scheduler loop. Read routes load
+persisted state first, so views and session snapshots survive a restart.
+`ActorHost.pending_events` and `mark_events_projected` own the stream
+projection cursor.
 
 ## Routes
 
@@ -84,9 +95,17 @@ token requires `Authorization: Bearer <token>` on `/actors/*` routes and
 | `GET /actors/{type}/{id}/promises` | Return the actor's `PromiseRecord` list, including webhook URLs. |
 | `POST /webhooks/{name}/{promise_id}` | Complete a promise with the request body, resume the waiting actor, and return `{ "completed": true, "results": [...] }`. `404` when the promise id is unknown. |
 | `GET /webhooks/{name}/{promise_id}` | Return the promise record or `404`. |
-| `POST /agents/{agent_id}/runs/{run_id}/turns/{turn}` | Run or replay one agent turn. The body is the user message. |
-| `GET /agents/{agent_id}/runs/{run_id}` | Return the recorded turns of a run. |
-| Stream methods on `/*path` | Delegate to `durable.stream.exchange_handle`, including `/actors/{type}/{id}/streams/...` path mapping. |
+| `POST /__host/tick` | Run `ActorHost.tick` at the current time and return counts. |
+| `POST /actors/{type}/{id}/fork` | Fork the actor to the requested id or a generated phantom id. |
+| `DELETE /actors/{type}/{id}` | Delete the actor record and its SQLite files. |
+| `POST /agents/{agent_id}/runs/{run_id}/turns/{turn}` | Run or replay one legacy agent turn. The body is the user message. |
+| `GET /agents/{agent_id}/runs/{run_id}` | Return the recorded turns of a legacy run. |
+| `POST /agents/{agent_id}/sessions/{session_id}/prompt` | Run or replay one session turn. The body is the prompt text. `Idempotency-Key` sets the request id; the default is the input hash. |
+| `POST /agents/{agent_id}/sessions/{session_id}/steer` | Queue a steering message for the next prompt. The body is the message. |
+| `POST /agents/{agent_id}/sessions/{session_id}/abort` | Mark the session aborted and return its snapshot. |
+| `POST /agents/{agent_id}/sessions/{session_id}/children` | Spawn or replay a child session from JSON `AgentSessionSpawn`. |
+| `GET /agents/{agent_id}/sessions/{session_id}` | Return `AgentSessionSnapshot` or `404`. |
+| Stream methods on `/*path` | Delegate to `durable.stream.exchange_handle`, including `/actors/{type}/{id}/streams/...` path mapping. Actor-scoped paths require an existing actor and pass bearer auth when configured. |
 
 Host responses carry the same browser security and CORS headers as stream
 responses. Error bodies are `{"code":"...","message":"..."}`. Host routes keep
@@ -118,6 +137,56 @@ HTTP call. A changed input for a recorded turn returns `409 history_diverged`.
 A missing earlier turn returns `409 run_gap`. A turn at or past `max_turns`
 returns `409 turn_limit`. A failed model call returns `502` and records nothing,
 so the same turn can be retried.
+
+## Agent sessions
+
+An agent session is a durable actor of type `AgentSession`. Its actor id is
+`<agent_id>:<session_id>`. The actor stores the system message, user and
+assistant messages, tool messages, queued steers, child links, and up to 64
+request stamps. A repeated request id with the same input returns the stored
+reply with `replayed: true` and makes no model call. A repeated request id with
+different input returns `409 history_diverged`.
+
+A `ToolExecutor` layer supplies the model-visible tool list and runs one tool
+call. It can use any service it needs, including `http.ClientStubCtrl` in tests.
+
+```blood
+layer AppTools: durable.host.ToolExecutor {
+    fn tools() -> Vec<durable.host.LlmTool> {
+        [durable.host.LlmTool.with_parameters(
+            "lookup".clone(), "Look up a key".clone(),
+            "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}}}".clone())]
+    }
+
+    fn execute(session_id: str, call: durable.host.LlmToolCall) -> Result<str, durable.host.HostError> {
+        let _ = session_id
+        .Ok("value-for:${call.arguments}".clone())
+    }
+}
+```
+
+Provide `AppTools` in place of `ToolExecutor.Empty` in the host `provide`
+block. Each prompt runs `llm_chat` until the model returns no tool call. Tool
+rounds are bounded by `AgentDef.max_turns` (or 4 when zero). A failed tool call
+or model error stores a failed turn, records a stamp, and broadcasts
+`session.error`. Successful turns broadcast `session.delta` and
+`session.message`.
+
+Actor events project into streams on the same exchange. Each event goes to
+`actors/<type>/<actor_id>/events` and to
+`actors/<type>/<actor_id>/<event>` when the event name is not `events`. For a
+session, read `/actors/AgentSession/<agent>:<session>/streams/events` or
+`/streams/session.delta`. The event body is JSON with `seq`, `actor_type`,
+`actor_id`, `event`, `payload`, `conn_id`, and `at_ms`. `Stream-Seq` uses a
+zero-padded event sequence, so a repeated route call does not append the same
+event twice.
+
+Steering queues a message for the next prompt. Abort marks the snapshot
+`aborted`; a prompt runs as one actor call, so abort does not stop a call that
+is already in flight. Child spawn requires the parent session to exist. It
+prompts the child agent, then links `<child_agent>:<child_session>` into the
+parent `children` list. With a file root, each prompt also updates the
+`session_turns` table in the session actor SQLite database.
 
 ## LLM helpers
 
@@ -200,16 +269,18 @@ agent, and Durable Streams on the same exchange.
 - Host routes have no OpenAPI document or generated typed clients.
 - `POST /actors/.../call/...` passes the raw request body as the actor input
   string; JSON fields are not extracted.
-- Agent turns are one request and one reply per turn. The LLM helpers add
-  retries, structured JSON output, and journaled or direct tool loops, but
-  there is no streaming output, MCP client, sandbox, code generator, or
-  hosted deployment control plane.
-- The agent journal uses `durable.execution.Engine`, so it needs `std.sys.Fs`
-  and `http.Client` but no other package.
+- Agent sessions run one prompt at a time and return one final reply. Deltas
+  are event broadcasts, not token-by-token streaming. There is no MCP client,
+  sandbox, code generator, or hosted deployment control plane.
+- Session state is actor state JSON. History grows with every turn; the 64
+  request stamps bound only replay records. The session SQLite mirror stores
+  one row per prompt and needs a file root.
+- `ToolExecutor` is one global layer, not per agent. A tool call can mutate
+  outside state; make tools idempotent if callers may retry a failed prompt.
+- The legacy agent journal uses `durable.execution.Engine`, so it needs
+  `std.sys.Fs` and `http.Client`.
 - `auth_token` is compared as plain text and is not rate limited. Put TLS and
   TLS termination in front of the server.
-- Actor-scoped stream paths map onto `actors/{type}/{id}/...` without checking
-  that the actor exists.
 
 ## Testing
 
@@ -217,8 +288,10 @@ agent, and Durable Streams on the same exchange.
 blood test durable.host
 ```
 
-The 11 tests cover actor calls, views, history, idempotency keys, errors,
-webhook completion and actor resume, bearer auth, agent turn replay and
-divergence checks, actor-scoped stream routes on `HostExchange`, backoff,
-structured output, retries, tool loops, and journaled tool replay in
+The tests cover actor calls, views, history, idempotency keys, errors,
+webhook completion and actor resume, bearer auth, tick/fork/delete routes,
+restart reload, agent sessions (replay, divergence, steering, abort, child
+spawn, SQLite mirror, delta projection), tool loops through `ToolExecutor`,
+actor-scoped stream auth and existence checks, plus backoff, structured
+output, retries, direct tool loops, and journaled tool replay in
 `llm_tests.blood`.

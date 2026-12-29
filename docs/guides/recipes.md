@@ -3,32 +3,90 @@
 Short, copyable patterns adapted from the Rivet guide topics. Each recipe
 links to the package guide for the full API.
 
-## Durable multi-step workflow
+## Durable actor workflow
 
-Use `durable.workflow` when a process has named steps and must replay safely
-after a retry or crash.
+Use actor workflow mode when a process has named steps, sleeps, signals, and
+per-key state, and must replay safely after a retry or restart.
 
 ```blood
-fn step_ok(input: str) -> Result<str, str> {
+fn step_ok(input: str) -> Result<str, durable.actors.ActorError> {
     .Ok("out:${input}")
 }
 
-fn hello(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
-    let a: str = ctx.step("greet", "world", step_ok)?
-    let b: str = ctx.step("shout", a.clone(), step_ok)?
+fn hello(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.actors.ActorError> {
+    let a: str = ctx.step("greet".clone(), ctx.input.clone(), step_ok)?
+    let b: str = ctx.step("shout".clone(), a.clone(), step_ok)?
+    .Ok("${a}|${b}")
+}
+
+fn hello_action(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+    .Ok(ctx.state.clone())
+}
+
+provide { std.sys.Clock.Live, std.sys.MemFs } {
+    let rt: durable.actors.ActorRuntime = durable.actors.ActorRuntime.new_file("/var/lib/app/actors".clone())
+    let def: durable.actors.ActorDef = durable.actors.ActorDef {
+        actor_type: "HelloFlow".clone(), workflow: true, ..durable.actors.ActorDef.default()
+    }
+    let behavior: durable.actors.ActorBehavior = durable.actors.ActorBehavior {
+        run: hello, ..durable.actors.ActorBehavior.actions(hello_action)
+    }
+    let _ = durable.actors.ActorRuntime.define(mut rt, def, behavior)?
+    let a: durable.actors.ActorRef = durable.actors.ActorRuntime.get_or_create(
+        mut rt, "HelloFlow".clone(), ["wf-1".clone()], "".clone(), 1000u64)?
+    let h: durable.actors.ActorWorkflowHistory = durable.actors.ActorRuntime.start_workflow(
+        mut rt, "HelloFlow".clone(), a.actor_id.clone(), "in".clone(), 1000u64)?
+}
+```
+
+After a restart, redefine the actor and call `resume_workflow`, `tick`, or
+`signal_workflow`. Completed steps replay from the actor record. Each step
+runs once even when the handler replays. See
+[Durable workflows guide](durable-workflows.md).
+
+## Legacy WfCtx workflow
+
+Keep `durable.workflow` for existing `WfCtx` code over `durable.execution`.
+
+```blood
+fn legacy_step(input: str) -> Result<str, str> {
+    .Ok("out:${input}")
+}
+
+fn legacy_hello(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
+    let a: str = ctx.step("greet", "world", legacy_step)?
+    let b: str = ctx.step("shout", a.clone(), legacy_step)?
     .Ok("${a}|${b}")
 }
 
 let e: durable.execution.Engine = durable.execution.Engine.new_memory()
 let def: durable.workflow.WorkflowDef = durable.workflow.workflow_def("hello".clone(), "".clone())
 let res: durable.workflow.WorkflowResult = durable.workflow.run_workflow(
-    mut e, def, "wf-1".clone(), "in".clone(), 1000u64, hello)?
+    mut e, def, "wf-1".clone(), "in".clone(), 1000u64, legacy_hello)?
 ```
 
-If the handler fails, call `run_workflow` again with the same key and input;
-completed steps replay from the journal instead of running again. A completed
-run returns its recorded result. See
-[Durable workflows guide](durable-workflows.md).
+See [Durable workflows guide](durable-workflows.md).
+
+## Agent session with tools and subagents
+
+Add an `AgentDef` to `ActorHost.New`, provide a `ToolExecutor` layer, and send
+prompts with an idempotency key:
+
+```sh
+curl -X POST http://127.0.0.1:8081/agents/echo/sessions/s1/steer -d 'be brief'
+curl -X POST http://127.0.0.1:8081/agents/echo/sessions/s1/prompt \
+  -H 'Idempotency-Key: r1' -d 'find x'
+curl http://127.0.0.1:8081/agents/echo/sessions/s1
+curl -N 'http://127.0.0.1:8081/actors/AgentSession/echo:s1/streams/events?offset=now&live=sse'
+curl -X POST http://127.0.0.1:8081/agents/echo/sessions/s1/children \
+  -d '{"child_agent":"echo","child_session":"c1","request_id":"child1","input":"child task"}'
+```
+
+Repeat the same `Idempotency-Key` and input to replay without a model call.
+Change the input for the same key to get `409 history_diverged`. Use `/abort`
+to mark the snapshot aborted. The session broadcasts delta, message, and error
+events; `HostExchange` projects them to actor streams. See
+[Host services guide: agent sessions](host-services.md#agent-sessions).
 
 ## Human-in-the-loop approval
 
@@ -225,20 +283,23 @@ See [XState guide](xstate.md).
 
 A practical layering:
 
-1. **Transport and log**: `durable.stream` stores events, journals, and live
+1. **State and process**: `durable.actors` owns keys, actions, SQLite,
+   schedules, promises, and workflow mode. An agent session is an
+   `AgentSession` actor on the same runtime.
+2. **Host and projection**: `durable.host` serves actor and session routes,
+   drives `tick`, checks actor stream auth and existence, and projects actor
+   events into streams. Provide a `ToolExecutor` layer for tools.
+3. **Transport and log**: `durable.stream` stores events, journals, and live
    progress; the HTTP server exposes streams and SSE.
-2. **Job control**: `durable.execution` owns run rows, leases, retries,
-   parks, signals, cron planning, and recovery.
-3. **Business process**: `durable.workflow` adds named workflows, `WfCtx`
-   steps, replay, sagas, and history.
-4. **State model**: `xstate` models UI/agent/process modes; drive effects
-   through `durable.execution` or `durable.workflow` when they must be
-   durable.
+4. **Low-level job control**: `durable.execution` owns run rows, leases,
+   retries, parks, signals, cron planning, and recovery. Legacy
+   `durable.workflow` and legacy agent runs use it.
+5. **State model**: `xstate` models UI/agent/process modes; drive effects
+   through `durable.actors` when they must be durable.
 
-For example, a workflow can append progress events to a `durable.stream`
-stream, while a separate SSE server streams those events to clients. The
-workflow's steps remain journaled in `durable.execution`, and the stream is
-just the observable projection.
+For example, an actor workflow can broadcast progress events, and
+`HostExchange` projects them to a stream that an SSE client reads. The actor
+record keeps workflow state; the stream carries the observable log.
 
 ## Per-actor SQLite with journaled steps
 

@@ -1,214 +1,186 @@
-# Durable workflows
+# Workflows
 
-`durable.workflow` is a multi-step workflow layer over `durable.execution`
-and `durable.stream`. Its API shape follows Rivet Workflows. It adds workflow
-definitions, a registry with external actions, `WfCtx` handlers with journaled
-steps, durable sleeps and signals, persisted state, version/input pinning,
-LIFO saga rollback, history, and joins.
+Rivet workflows are actors with a `run` function. In `bloody-durable`, set
+`workflow: true` on an `ActorDef` and give its `ActorBehavior` a `run`
+function. The workflow shares the actor key, SQLite file, actions, state,
+vars, events, and schedules. The runtime records steps, SQL statements,
+sleeps, signals, and retries in the actor record.
 
-Use it when a process has named steps and needs replay, durable waits,
-signals, or compensation. For stateful services and agents, start with
-`durable.actors` and the
-[golden-path example](../../examples/golden_path/README.md). Workflows run on
-`durable.execution`; they do not use actor identity, queues, or promises. For
-lower-level job control, use `durable.execution` directly.
+This guide follows the [Rivet workflows docs](https://rivet.dev/docs/actors/workflows/).
+Use the [Durable actors guide](durable-actors.md) for keys, actions, lifecycle,
+connections, schedules, cron, and SQLite.
 
 ## Quick start
 
 ```blood
-fn step_ok(input: str) -> Result<str, str> {
-    .Ok("out:${input}")
+fn order_step(input: str) -> Result<str, durable.actors.ActorError> {
+    .Ok("order:${input}")
 }
 
-fn hello(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
-    let a: str = ctx.step("greet", "world", step_ok)?
-    let b: str = ctx.step("shout", a.clone(), step_ok)?
-    .Ok("${a}|${b}")
+fn order_run(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.actors.ActorError> {
+    let item: str = ctx.step("item", ctx.input.clone(), order_step)?
+    ctx.sleep("wait", 2000u64)?
+    let ok: str = ctx.wait_for("approval", "approve", .None)?
+    ctx.set_state("approved")
+    .Ok("${item}:${ok}")
 }
 
-let e: durable.execution.Engine = durable.execution.Engine.new_memory()
-let def: durable.workflow.WorkflowDef = durable.workflow.workflow_def("hello".clone(), "".clone())
-let res: durable.workflow.WorkflowResult = durable.workflow.run_workflow(
-    mut e,
-    def,
-    "wf-1".clone(),
-    "in".clone(),
-    1000u64,
-    hello,
-)?
-```
+fn order_action(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError> {
+    .Ok(ctx.state.clone())
+}
 
-`run_workflow` is a single worker pass: it starts or re-attaches, claims,
-replays recorded effects, and returns a `WorkflowResult`. A completed run
-returns the recorded result without re-running the handler. A handler that
-sleeps or waits returns `status == .Sleeping` with `until_ms`; call
-`run_workflow` again at or after that time, or after `signal_workflow`.
-
-## Definitions and registry
-
-`workflow_def(name, initial_state)` creates a definition with defaults:
-version `"1"`, 4 attempts, and exponential retry from 100 ms to 30 s.
-
-```blood
-let def: durable.workflow.WorkflowDef = durable.workflow.workflow_def("hello".clone(), "".clone())
-let versioned: durable.workflow.WorkflowDef = durable.workflow.WorkflowDef.with_version(def, "2".clone())
-let bounded: durable.workflow.WorkflowDef = durable.workflow.WorkflowDef.with_max_attempts(versioned, 1u64)
-let retrying: durable.workflow.WorkflowDef = durable.workflow.WorkflowDef.with_retry(
-    bounded,
-    .Fixed { delay_ms: 100u64 },
-)
-```
-
-A registry holds workflow definitions and external action definitions:
-
-```blood
-let defs: Vec<durable.workflow.WorkflowDef> = [
-    durable.workflow.workflow_def("hello".clone(), "".clone()),
-    durable.workflow.workflow_def("approval".clone(), "".clone()),
-]
-let actions: Vec<durable.workflow.ActionDef> = [
-    durable.workflow.action_def("greet".clone(), "hello".clone(), "say hello".clone()),
-]
-let reg: durable.workflow.Registry = durable.workflow.setup(defs, actions)
-```
-
-Registry methods: `register`, `register_action`, `get`, `has`, `names`,
-`actions_for`, and `find_action`. `run_registered` dispatches by workflow
-name and applies the registered definition's version, attempts, and retry
-policy.
-
-## WfCtx
-
-Handlers are plain Blood functions `fn(mut WfCtx) -> Result<str, str>`.
-There are no closures or dynamic dispatch in the workflow context.
-
-| Method | Behavior |
-| --- | --- |
-| `ctx.step(name, input, f)` | Journaled effect keyed by `(run_key, name)`. Replays recorded output without calling `f`; fails on input divergence. |
-| `ctx.try_step(name, input, f)` | Like `step`, but returns a `TryResult` so a failure can be handled as data. |
-| `ctx.step_retry(name, input, max_attempts, f)` | Retry a step within one attempt, then record the final outcome. |
-| `ctx.action(name, input, f)` | Run a journaled action step. |
-| `ctx.sleep(until_ms)` | Park until `until_ms`; returns `true` when parked. |
-| `ctx.wait_for(name, until_ms)` | Park until a named signal arrives or the deadline; returns the payload or `.None`. |
-| `ctx.signal(name)` | Read a latched signal payload if present. |
-| `ctx.state()` / `ctx.set_state(state)` | Read or persist workflow state across retries. |
-| `ctx.rollback_checkpoint(name, input)` | Record a checkpoint for LIFO compensation. |
-| `ctx.compensate(name, input, f)` | Run a journaled compensation step. |
-| `ctx.attempt()`, `ctx.run_key()`, `ctx.steps()` | Inspect the current attempt, key, and step log. |
-
-## Replay and pinning
-
-Every step is a journaled effect keyed by `(run_key, step)`. On a retry or
-recovery pass:
-
-- Recorded outputs are replayed without calling the effect again.
-- Recorded failures replay as failures.
-- A changed input for the same step fails the run with input divergence.
-- The first attempt records `__version` and `__input`; a later pass with a
-  different definition version or input fails with `version_mismatch` or
-  `input_divergence`.
-
-Reserved effect names (`__state`, `__input`, `__version`, `__output`,
-`__error`, `__rollback`) are hidden from `WorkflowHistory.steps`.
-
-## Sleeps and signals
-
-```blood
-fn approval(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
-    let a: str = ctx.step("prep", "order", step_ok)?
-    match ctx.wait_for("approve", 5000u64) {
-        .Some(v) => .Ok("${a}:${v}"),
-        .None => .Ok("waiting"),
+provide { std.sys.Clock.Live, std.sys.MemFs } {
+    let rt: durable.actors.ActorRuntime = durable.actors.ActorRuntime.new_memory()
+    let def: durable.actors.ActorDef = durable.actors.ActorDef {
+        actor_type: "OrderFlow",
+        initial_state: "new",
+        workflow: true,
+        ..durable.actors.ActorDef.default()
     }
+    let behavior: durable.actors.ActorBehavior = durable.actors.ActorBehavior {
+        run: order_run,
+        ..durable.actors.ActorBehavior.actions(order_action)
+    }
+    let _ = durable.actors.ActorRuntime.define(mut rt, def, behavior)?
+    let a: durable.actors.ActorRef = durable.actors.ActorRuntime.get_or_create(
+        mut rt, "OrderFlow", ["order-1"], "", 1000u64)?
+    let started: durable.actors.ActorWorkflowHistory = durable.actors.ActorRuntime.start_workflow(
+        mut rt, "OrderFlow", a.actor_id.clone(), "books", 1000u64)?
+    assert started.status == "sleeping"
+    let woke: durable.actors.ActorWorkflowHistory = durable.actors.ActorRuntime.resume_workflow(
+        mut rt, "OrderFlow", a.actor_id.clone(), 3000u64)?
+    assert woke.status == "sleeping"
+    let done: durable.actors.ActorWorkflowHistory = durable.actors.ActorRuntime.signal_workflow(
+        mut rt, "OrderFlow", a.actor_id.clone(), "approve", "yes", 4000u64)?
+    assert done.status == "completed"
 }
 ```
 
-Drive the workflow in two passes:
+## Steps and effects
 
-```blood
-let parked: durable.workflow.WorkflowResult = durable.workflow.run_registered(
-    mut e, reg.clone(), "approval".clone(), "wf-2".clone(), "in".clone(), 1000u64, approval)?
+`ctx.step(name, input, f)` runs a named step once. The runtime records its
+output in the workflow effects. On replay, the step returns the recorded output
+without calling `f` again. A changed input for the same name returns a
+divergence error.
 
-let _ = durable.workflow.signal_workflow(
-    mut e, "wf-2".clone(), "approve".clone(), "yes".clone(), 1100u64)?
+`ctx.try_step(name, input, f)` records a failed result as data. It returns
+`WorkflowTryResult { ok, value, error }` instead of failing the run. A replay
+returns the recorded failure without calling `f` again.
 
-let resumed: durable.workflow.WorkflowResult = durable.workflow.run_registered(
-    mut e, reg.clone(), "approval".clone(), "wf-2".clone(), "in".clone(), 1100u64, approval)?
-```
+For side work, `ctx.db_exec`, `ctx.db_exec_script`, `ctx.db_migrate`,
+`ctx.db_query`, `ctx.db_scalar_i64`, and `ctx.db_scalar_text` record SQL
+effects. Each SQL effect runs once. A replay returns the stored result.
 
-`WorkflowStatus` values are `Pending`, `Running`, `Sleeping`, `Completed`,
-`Failed`, `Cancelled`, `RollingBack`, and `Unknown`. Use
-`WorkflowStatus.as_str` and `WorkflowStatus.is_terminal`.
+`ctx.broadcast(event, payload)` and `ctx.schedule_after(delay_ms, action,
+input)` record effects too. Each broadcasts once and schedules once across
+replays.
 
-## Saga rollback
+Steps and SQL effects use call counters stored in the workflow context, not
+names inferred from the effect list. This keeps replay stable when a workflow
+adds more calls in later versions.
 
-Record checkpoints as work succeeds. If the handler fails terminally,
-`run_workflow_saga` compensates checkpoints in LIFO order through the
-compensator function, journaling each compensation so a resumed rollback does
-not repeat one.
+## Sleep and signals
 
-```blood
-fn reserve(mut ctx: durable.workflow.WfCtx) -> Result<str, str> {
-    let _ = ctx.rollback_checkpoint("reserve", "seat-1")?
-    let _ = ctx.rollback_checkpoint("charge", "42")?
-    .Err("payment declined".clone())
-}
+`ctx.sleep(name, duration_ms)` parks the run until the wake time. The runtime
+stores the wake time in the sleep effect, so a restart does not move the
+deadline. `ctx.sleep_until(name, until_ms)` parks until an absolute time.
 
-fn compensator(name: str, input: str) -> Result<str, str> {
-    .Ok("undo:${name}:${input}")
-}
+`ctx.wait_for(name, signal_id, timeout_ms)` waits for a named signal. With no
+timeout, it parks until `signal_workflow` delivers the signal. With a timeout,
+it records a deadline. A signal that arrives before the deadline clears the
+deadline and wakes the workflow at once. If the deadline passes with no signal,
+the wait returns `signal_timeout`.
 
-let saga_def: durable.workflow.WorkflowDef = durable.workflow.WorkflowDef.with_max_attempts(
-    durable.workflow.workflow_def("saga".clone(), "".clone()),
-    1u64,
-)
-let saga: durable.workflow.WorkflowResult = durable.workflow.run_workflow_saga(
-    mut e, saga_def, "wf-3".clone(), "in".clone(), 1000u64, reserve, compensator)?
-```
+`signal_workflow(rt, type, id, signal_id, payload, now_ms)` stores the signal
+and resumes the workflow when it waits for that signal. Signals stay on the
+run until the workflow consumes them.
 
-Rollback checkpoints are recorded as `rollback:<name>` steps and
-compensations as `compensate:<name>` steps. A compensation failure reports
-`rollback_failed`.
+## State and vars
 
-## Actions, history, and joins
+`ctx.state` and `ctx.set_state` change workflow state. `ctx.vars` and
+`ctx.set_vars` change actor vars. Both persist across sleeps, signals, retries,
+and restarts. `ctx.key_at(index)` reads one key part.
 
-- `ctx.action(name, input, f)` runs a journaled action step inside a
-  workflow.
-- `invoke_action(e, reg, workflow, action, key, input, now_ms, handler)` runs
-  a registered action as a standalone journaled effect using the run key
-  `action:<workflow>:<key>`.
-- `query_workflow(e, key)` returns the current `WorkflowStatus`.
-- `workflow_history(e, key)` returns status, state, input, version, and
-  non-reserved steps.
-- `cancel_workflow(e, key, now_ms)` cancels a sleeping/running workflow.
-- `signal_workflow(e, key, signal_id, payload, now_ms)` latches a signal.
-- `join_workflows(e, keys)` evaluates child workflow statuses with fail-fast
-  join semantics.
+`ctx.version_at_least("2.0.0")` checks the actor def's `workflow_version`.
+Use version checks to keep old runs compatible after code changes.
 
-```blood
-let hist: durable.workflow.WorkflowHistory = durable.workflow.workflow_history(e, "wf-1".clone())?
-```
+## Scheduling and restart
 
-## Limits and notes
+`ActorRuntime.tick(rt, now_ms, handler)` calls `ActorSystem.tick` for legacy
+timers and schedules, calls `tick_workflows` for due workflows, and fires due
+cron jobs. `tick_workflows(rt, now_ms)` resumes workflows whose sleep, retry, or
+timeout is due. `resume_workflow` also checks the deadline and signal wait.
 
-- Handlers are plain Blood functions; there are no closures or dynamic
-  dispatch in the workflow context.
-- `run_workflow` is a single worker pass. A scheduler drives due runs with
-  `durable.execution.tick` or by calling `run_workflow` again.
-- `run_workflow` is idempotent for a completed run.
-- Reserved effect names are hidden from history.
-- `invoke_action` uses a separate run key so action effects do not collide
-  with workflow steps.
-- The engine is deterministic: pass `now_ms` explicitly.
+After a restart, create a new `ActorRuntime.new_file(root)`, define the same
+actor defs and behaviors, then call `tick`, `resume_workflow`, or
+`signal_workflow`. The workflow state, effects, signals, SQLite file, vars,
+connections, and events load from disk. File storage writes `meta.json`,
+`events.json`, and per-actor records under `records/`; a legacy
+`actors.json` snapshot also loads. `workflow_history` loads first and shows
+status, input, output, error, state, and steps.
+
+## Retries and errors
+
+`ActorDef.workflow_max_attempts` sets the attempt limit.
+`workflow_retry_base_ms` and `workflow_retry_cap_ms` set exponential backoff.
+Only a real run attempt counts toward the limit. Replay loops after a step,
+SQL effect, or sleep do not use up attempts.
+
+When a run fails and attempts remain, the workflow sleeps until the retry time.
+Only real attempts count; replay after a step, SQL effect, or sleep does not.
+A failed step recorded by `try_step` replays as failed without calling the
+step function again. When attempts are used up, the workflow status becomes
+`failed`, the error text is stored, and `behavior.on_workflow_error` runs with
+the failure message.
+
+## Rollback and checkpoints
+
+`ctx.checkpoint(name, input)` records an effect count under a name. `ctx.rollback(name)`
+drops effects recorded after that checkpoint so later code runs them again.
+`ctx.rollback` returns `true` when it finds the checkpoint and `false` otherwise.
+Checkpoints persist in the actor record.
+
+The legacy [`durable.workflow`](../../durable/workflow/README.md) package keeps
+the older `WfCtx`, registry, joins, and LIFO saga API over `durable.execution`.
+Use it for existing code. New workflows should use the actor workflow runtime.
+
+## History and inspection
+
+`ActorRuntime.workflow_history(rt, type, id)` returns
+`ActorWorkflowHistory { actor_type, actor_id, version, status, input, state,
+output, error, steps }`. Each step has name, kind, status, output, error,
+attempts, and time. Status values are `pending`, `running`, `sleeping`,
+`completed`, `failed`, and `cancelled`.
+
+`ActorRef.view(rt)` shows `workflow_status` and `workflow_until_ms`.
+`cancel_workflow(rt, type, id, now_ms)` stops an unfinished run.
+
+## Workflow actions
+
+Workflow actors still have actions. Call them with `ActorRef.action` or
+`dispatch`. Actions use the actor state, vars, SQLite file, and records. Use
+actions to inspect progress, apply admin changes, or return workflow state.
+
+## Limits
+
+- `run_workflow` is not a hosted worker. A host must call `tick` or
+  `resume_workflow` with time.
+- A handler replays from the start at each effect and wait. Keep local work
+  deterministic and use `step`, SQL effects, or explicit counters for
+  external work.
+- There is no hosted dashboard, control plane, or JavaScript worker.
+- Rollback uses the recorded checkpoint counts. It does not undo external side
+  effects that already ran. Record a compensation step for those.
 
 ## Testing
 
 ```sh
-blood test durable.workflow
+blood test durable.actors
+blood run examples_rivet_live.main
 ```
 
-The suite covers workflow run/replay, sleep and signal wakeups, state
-persistence, `try_step`, version/input pinning, LIFO saga compensation,
-rollback failure, journaled actions, registry dispatch, cancellation, joins,
-and the `WfSpec` `pkg/verify` model with mutation gates and property tests.
-See [`durable/workflow/README.md`](../../durable/workflow/README.md).
+`rivet_tests.blood` covers workflow steps, sleep, signals, signal deadlines,
+SQL effects, retry attempt counting, state merge at waits, side-effect replay,
+state, vars, and restarts. The live example adds bundle files, lazy SQLite
+fork, transaction, and read-only cache checks.
+`durable/workflow/verify_tests.blood` covers the legacy workflow engine model.

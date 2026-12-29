@@ -8,6 +8,25 @@ const WEBHOOK_GET_ROUTE: u32 = 105u32
 const AGENT_TURN_ROUTE: u32 = 106u32
 const AGENT_RUN_ROUTE: u32 = 107u32
 const ACTOR_PROMISES_ROUTE: u32 = 108u32
+const TICK_ROUTE: u32 = 109u32
+const ACTOR_FORK_ROUTE: u32 = 110u32
+const ACTOR_DELETE_ROUTE: u32 = 111u32
+
+@derive(std.Json)
+struct ProjectedActorEvent {
+    seq: u64,
+    actor_type: str,
+    actor_id: str,
+    event: str,
+    payload: str,
+    conn_id: Option<str>,
+    at_ms: u64,
+}
+
+@derive(std.Json)
+struct HostDeleteResult {
+    deleted: bool,
+}
 
 fn host_now_ms() -> u64 needs { std.sys.Clock } {
     let ns: i64 = std.time.wall_ns()
@@ -159,6 +178,221 @@ fn handle_agent_run(req: http.Request) -> http.Response needs { durable.host.Act
     }
 }
 
+fn handle_tick(req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    match ActorHost.tick(now_ms) {
+        .Ok(results) => http.Response.json(200u16, results).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_session_prompt(mut req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let agent_id: str = host_param(req, 0u64)
+    let session_id: str = host_param(req, 1u64)
+    let input: str = std.text.from_utf8_lossy(req.body_bytes())
+    let request_id: str = match req.header("Idempotency-Key") {
+        .Some(k) => k.clone(),
+        .None => durable.execution.input_hash(input.clone()),
+    }
+    match ActorHost.session_prompt(agent_id, session_id, request_id, input, now_ms) {
+        .Ok(t) => http.Response.json(200u16, t).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_session_steer(req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let agent_id: str = host_param(req, 0u64)
+    let session_id: str = host_param(req, 1u64)
+    let message: str = std.text.from_utf8_lossy(req.body_bytes())
+    match ActorHost.session_steer(agent_id, session_id, message, now_ms) {
+        .Ok(s) => http.Response.json(200u16, s).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_session_abort(req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let agent_id: str = host_param(req, 0u64)
+    let session_id: str = host_param(req, 1u64)
+    match ActorHost.session_abort(agent_id, session_id, now_ms) {
+        .Ok(s) => http.Response.json(200u16, s).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_session_get(req: http.Request) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let agent_id: str = host_param(req, 0u64)
+    let session_id: str = host_param(req, 1u64)
+    match ActorHost.session_get(agent_id, session_id) {
+        .Ok(s) => http.Response.json(200u16, s).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_session_spawn(req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let agent_id: str = host_param(req, 0u64)
+    let session_id: str = host_param(req, 1u64)
+    let text: str = std.text.from_utf8_lossy(req.body_bytes())
+    let parsed: Result<AgentSessionSpawn, std.json.Bad> = try { std.json.decode<AgentSessionSpawn>(text)? }
+    let spawn: AgentSessionSpawn = match parsed {
+        .Ok(s) => s,
+        .Err(_) => return host_json_error(400u16, "bad_json", "invalid child session payload"),
+    }
+    match ActorHost.session_spawn(agent_id, session_id, spawn.child_agent, spawn.child_session, spawn.request_id, spawn.input, now_ms) {
+        .Ok(t) => http.Response.json(200u16, t).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_actor_fork(mut req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let actor_type: str = host_param(req, 0u64)
+    let actor_id: str = host_param(req, 1u64)
+    let raw_id: str = std.text.from_utf8_lossy(req.body_bytes())
+    let new_id: str = std.text.trim(raw_id)
+    match ActorHost.fork(actor_type, actor_id, new_id, now_ms) {
+        .Ok(f) => http.Response.json(201u16, f).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_actor_delete(req: http.Request) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let actor_type: str = host_param(req, 0u64)
+    let actor_id: str = host_param(req, 1u64)
+    match ActorHost.delete(actor_type, actor_id) {
+        .Ok(done) => {
+            if done {
+                http.Response.json(200u16, HostDeleteResult { deleted: true }).with_header("Cache-Control", "no-store")
+            } else {
+                host_json_error(404u16, "not_found", "actor not found")
+            }
+        },
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn actor_stream_owner(path: str) -> Option<Vec<str>> {
+    let raw: str = if std.text.starts_with(path.clone(), "/") { path[1..].clone() } else { path.clone() }
+    let segs: Vec<str> = std.text.split(raw, "/")
+    if segs.len() >= 5u64 && segs[0] == "actors" && segs[3] == "streams" && segs[1].len() > 0u64 && segs[2].len() > 0u64 {
+        .Some([segs[1].clone(), segs[2].clone()])
+    } else {
+        .None
+    }
+}
+
+fn actor_stream_error(req: http.Request) -> Option<http.Response> needs { durable.host.ActorHost } {
+    if req.method() is .Options {
+        return .None
+    }
+    let path: str = std.text.from_utf8_lossy(req.path())
+    if durable.stream.actor_stream_path(path.clone()) is .None {
+        return .None
+    }
+    match host_auth_error(req) {
+        .Some(res) => return .Some(res),
+        .None => { },
+    }
+    match actor_stream_owner(path) {
+        .Some(owner) => {
+            match ActorHost.view(owner[0].clone(), owner[1].clone()) {
+                .Ok(_) => .None,
+                .Err(e) => .Some(host_json_error(e.status, e.code, e.message)),
+            }
+        },
+        .None => .None,
+    }
+}
+
+fn zero_pad_seq(n: u64) -> str {
+    let s: str = "${n}".clone()
+    if s.len() >= 20u64 {
+        return s
+    }
+    let pad: str = "00000000000000000000"[..20u64 - s.len()].clone()
+    "${pad}${s}".clone()
+}
+
+fn append_projected_stream(path: str, body: str, seq_text: str, now_ms: u64) -> bool needs { durable.stream.DurableStreamsShared, std.sys.Clock, std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<durable.stream.ServerState>> = durable.stream.DurableStreamsShared.server_state()
+    let result: bool = std.sync.Shared.with_mutex<durable.stream.ServerState, bool>(state, { mut st: durable.stream.ServerState =>
+        durable.stream.ServerState.ensure_loaded(mut st)
+        let copts: durable.stream.CreateOptions = durable.stream.CreateOptions {
+            content_type: .Some("application/json"), ..durable.stream.CreateOptions.empty()
+        }
+        match durable.stream.Engine.create(mut st.engine, path.clone(), copts, now_ms) {
+            .Ok(_) => {
+                let aopts: durable.stream.AppendOptions = durable.stream.AppendOptions {
+                    content_type: .Some("application/json"), seq: .Some(seq_text.clone()), ..durable.stream.AppendOptions.empty()
+                }
+                match durable.stream.Engine.append(mut st.engine, path.clone(), std.bytes.of_str(body.clone()), aopts, now_ms) {
+                    .Ok(_) => true,
+                    .Err(err) => err.code == "seq_regression",
+                }
+            },
+            .Err(_) => false,
+        }
+    })
+    std.sync.Shared.release_mutex(move state)
+    result
+}
+
+fn project_actor_events(now_ms: u64) needs { ActorHost, durable.stream.DurableStreamsShared, std.sys.Clock, std.sys.Fs } {
+    let pending: Vec<durable.actors.EventRecord> = ActorHost.pending_events(64u64)
+    let last_seq: u64 = 0u64
+    for i in 0..pending.len() {
+        let ev: durable.actors.EventRecord = pending[i].clone()
+        let projected: ProjectedActorEvent = ProjectedActorEvent {
+            seq: ev.seq, actor_type: ev.actor_type.clone(), actor_id: ev.actor_id.clone(),
+            event: ev.event.clone(), payload: ev.payload.clone(), conn_id: ev.conn_id.clone(), at_ms: ev.at_ms,
+        }
+        let body: str = std.json.encode(projected)
+        let seq_text: str = zero_pad_seq(ev.seq)
+        let base: str = "actors/${ev.actor_type}/${ev.actor_id}"
+        if !append_projected_stream("${base}/events".clone(), body.clone(), seq_text.clone(), now_ms) {
+            break
+        }
+        if ev.event != "events" {
+            if !append_projected_stream("${base}/${ev.event}".clone(), body.clone(), seq_text.clone(), now_ms) {
+                break
+            }
+        }
+        last_seq = ev.seq
+    }
+    if last_seq > 0u64 {
+        let _ = ActorHost.mark_events_projected(last_seq)
+    }
+}
+
 /// Combined host exchange: actor, webhook and agent routes share one server
 /// with the Durable Streams routes. Stream routes keep the Worker body plan,
 /// so a worker pool can offload long-poll and SSE while host routes run inline.
@@ -172,6 +406,14 @@ pub layer HostExchange: http.Exchange needs { ActorHost, durable.stream.DurableS
         b.add(http.Method.Get, "/webhooks/{webhook_name}/{promise_id}", WEBHOOK_GET_ROUTE)?
         b.add(http.Method.Post, "/agents/{agent_id}/runs/{run_id}/turns/{turn}", AGENT_TURN_ROUTE)?
         b.add(http.Method.Get, "/agents/{agent_id}/runs/{run_id}", AGENT_RUN_ROUTE)?
+        b.add(http.Method.Post, "/agents/{agent_id}/sessions/{session_id}/prompt", SESSION_PROMPT_ROUTE)?
+        b.add(http.Method.Post, "/agents/{agent_id}/sessions/{session_id}/steer", SESSION_STEER_ROUTE)?
+        b.add(http.Method.Post, "/agents/{agent_id}/sessions/{session_id}/abort", SESSION_ABORT_ROUTE)?
+        b.add(http.Method.Get, "/agents/{agent_id}/sessions/{session_id}", SESSION_GET_ROUTE)?
+        b.add(http.Method.Post, "/agents/{agent_id}/sessions/{session_id}/children", SESSION_SPAWN_ROUTE)?
+        b.add(http.Method.Post, "/__host/tick", TICK_ROUTE)?
+        b.add(http.Method.Post, "/actors/{actor_type}/{actor_id}/fork", ACTOR_FORK_ROUTE)?
+        b.add(http.Method.Delete, "/actors/{actor_type}/{actor_id}", ACTOR_DELETE_ROUTE)?
         b.add_with_plan(http.Method.Put, "/*path", 1u32, http.BodyPlan.Worker {})?
         b.add_with_plan(http.Method.Post, "/*path", 2u32, http.BodyPlan.Worker {})?
         b.add_with_plan(http.Method.Get, "/*path", 3u32, http.BodyPlan.Worker {})?
@@ -186,6 +428,10 @@ pub layer HostExchange: http.Exchange needs { ActorHost, durable.stream.DurableS
         }
         let rid: u32 = req.route_id()
         if rid < 100u32 {
+            match actor_stream_error(req) {
+                .Some(res) => return http.Outcome.Reply(durable.stream.with_common_headers(res)),
+                .None => { },
+            }
             let state: std.sync.Shared<std.sync.Mutex<durable.stream.ServerState>> = durable.stream.DurableStreamsShared.server_state()
             let live: std.sync.Shared<std.sync.Mutex<Map<str, durable.stream.SseLive>>> = durable.stream.DurableStreamsShared.live_state()
             defer {
@@ -195,6 +441,7 @@ pub layer HostExchange: http.Exchange needs { ActorHost, durable.stream.DurableS
             return durable.stream.exchange_handle(meta, mut req, state, live, host_now_ms())
         }
         let now_ms: u64 = host_now_ms()
+        let _ = ActorHost.tick(now_ms)
         let resp: http.Response = if rid == ACTOR_CALL_ROUTE {
             handle_actor_call(mut req, now_ms)
         } else if rid == ACTOR_VIEW_ROUTE {
@@ -211,9 +458,26 @@ pub layer HostExchange: http.Exchange needs { ActorHost, durable.stream.DurableS
             handle_agent_turn(req, now_ms)
         } else if rid == AGENT_RUN_ROUTE {
             handle_agent_run(req)
+        } else if rid == TICK_ROUTE {
+            handle_tick(req, now_ms)
+        } else if rid == ACTOR_FORK_ROUTE {
+            handle_actor_fork(mut req, now_ms)
+        } else if rid == ACTOR_DELETE_ROUTE {
+            handle_actor_delete(req)
+        } else if rid == SESSION_PROMPT_ROUTE {
+            handle_session_prompt(mut req, now_ms)
+        } else if rid == SESSION_STEER_ROUTE {
+            handle_session_steer(req, now_ms)
+        } else if rid == SESSION_ABORT_ROUTE {
+            handle_session_abort(req, now_ms)
+        } else if rid == SESSION_GET_ROUTE {
+            handle_session_get(req)
+        } else if rid == SESSION_SPAWN_ROUTE {
+            handle_session_spawn(req, now_ms)
         } else {
             host_json_error(404u16, "not_found", "unknown route")
         }
+        project_actor_events(now_ms)
         http.Outcome.Reply(durable.stream.with_common_headers(resp))
     }
 

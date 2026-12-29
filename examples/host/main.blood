@@ -61,6 +61,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, s
         http.SseHub.None,
         http.PipeLane.None,
         DemoHandler,
+        durable.host.ToolExecutor.Empty,
         durable.host.ActorHost.New("", base, agents, .None),
     } {
         durable.host.ActorHost.register(durable.actors.ActorDef { actor_type: "Counter", initial_state: "0", ..durable.actors.ActorDef.default() })?;

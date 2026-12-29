@@ -39,6 +39,16 @@ pub service ActorHost {
     fn promise(promise_id: str) -> Option<durable.actors.PromiseRecord>;
     fn agent_turn(agent_id: str, run_id: str, turn: u64, input: str, now_ms: u64) -> Result<AgentTurn, HostError>;
     fn agent_run(agent_id: str, run_id: str) -> Result<AgentRun, HostError>;
+    fn tick(now_ms: u64) -> Result<Vec<durable.actors.ActorCallResult>, HostError>;
+    fn fork(actor_type: str, actor_id: str, new_id: str, now_ms: u64) -> Result<durable.actors.ActorFork, HostError>;
+    fn delete(actor_type: str, actor_id: str) -> Result<bool, HostError>;
+    fn pending_events(limit: u64) -> Vec<durable.actors.EventRecord>;
+    fn mark_events_projected(seq: u64) -> Result<(), HostError>;
+    fn session_get(agent_id: str, session_id: str) -> Result<AgentSessionSnapshot, HostError>;
+    fn session_prompt(agent_id: str, session_id: str, request_id: str, input: str, now_ms: u64) -> Result<AgentSessionTurn, HostError>;
+    fn session_steer(agent_id: str, session_id: str, message: str, now_ms: u64) -> Result<AgentSessionSnapshot, HostError>;
+    fn session_abort(agent_id: str, session_id: str, now_ms: u64) -> Result<AgentSessionSnapshot, HostError>;
+    fn session_spawn(agent_id: str, session_id: str, child_agent: str, child_session: str, request_id: str, input: str, now_ms: u64) -> Result<AgentSessionTurn, HostError>;
 }
 
 fn actor_call_impl(mut st: HostState, actor_type: str, actor_id: str, method: str, input: str, opts: durable.actors.CallOptions, now_ms: u64) -> Result<durable.actors.ActorCallResult, HostError> needs { std.sys.Fs, HostHandler } {
@@ -48,22 +58,90 @@ fn actor_call_impl(mut st: HostState, actor_type: str, actor_id: str, method: st
     }
 }
 
-fn actor_view_impl(st: HostState, actor_type: str, actor_id: str) -> Result<durable.actors.ActorView, HostError> {
+fn actor_view_impl(mut st: HostState, actor_type: str, actor_id: str) -> Result<durable.actors.ActorView, HostError> needs { std.sys.Fs } {
+    match durable.actors.ActorSystem.load(mut st.actors) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(host_error_from_actor(e)),
+    }
     match durable.actors.ActorSystem.view(st.actors, actor_type, actor_id) {
         .Ok(v) => .Ok(v),
         .Err(e) => .Err(host_error_from_actor(e)),
     }
 }
 
-fn actor_history_impl(st: HostState, actor_type: str, actor_id: str) -> Result<durable.actors.ActorHistory, HostError> {
+fn actor_history_impl(mut st: HostState, actor_type: str, actor_id: str) -> Result<durable.actors.ActorHistory, HostError> needs { std.sys.Fs } {
+    match durable.actors.ActorSystem.load(mut st.actors) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(host_error_from_actor(e)),
+    }
     match durable.actors.ActorSystem.history(st.actors, actor_type, actor_id) {
         .Ok(h) => .Ok(h),
         .Err(e) => .Err(host_error_from_actor(e)),
     }
 }
 
-fn actor_promises_impl(st: HostState, actor_type: str, actor_id: str) -> Vec<durable.actors.PromiseRecord> {
+fn actor_promises_impl(mut st: HostState, actor_type: str, actor_id: str) -> Vec<durable.actors.PromiseRecord> needs { std.sys.Fs } {
+    let _ = durable.actors.ActorSystem.load(mut st.actors)
     durable.actors.ActorSystem.promises_for(st.actors, actor_type, actor_id)
+}
+
+fn promise_impl(mut st: HostState, promise_id: str) -> Option<durable.actors.PromiseRecord> needs { std.sys.Fs } {
+    let _ = durable.actors.ActorSystem.load(mut st.actors)
+    durable.actors.ActorSystem.promise_status(st.actors, promise_id)
+}
+
+fn tick_impl(mut st: HostState, now_ms: u64) -> Result<Vec<durable.actors.ActorCallResult>, HostError> needs { std.sys.Fs, HostHandler } {
+    match durable.actors.ActorSystem.tick(mut st.actors, now_ms, { mut ctx: durable.actors.ActorCtx => HostHandler.handle(mut ctx) }) {
+        .Ok(reps) => .Ok(reps),
+        .Err(e) => .Err(host_error_from_actor(e)),
+    }
+}
+
+fn fork_impl(mut st: HostState, actor_type: str, actor_id: str, new_id: str, now_ms: u64) -> Result<durable.actors.ActorFork, HostError> needs { std.sys.Fs } {
+    match durable.actors.ActorSystem.fork(mut st.actors, actor_type, actor_id, new_id, now_ms) {
+        .Ok(f) => .Ok(f),
+        .Err(e) => .Err(host_error_from_actor(e)),
+    }
+}
+
+fn delete_impl(mut st: HostState, actor_type: str, actor_id: str) -> Result<bool, HostError> needs { std.sys.Fs } {
+    match durable.actors.ActorSystem.delete(mut st.actors, actor_type, actor_id) {
+        .Ok(done) => .Ok(done),
+        .Err(e) => .Err(host_error_from_actor(e)),
+    }
+}
+
+fn pending_events_impl(mut st: HostState, limit: u64) -> Vec<durable.actors.EventRecord> needs { std.sys.Fs } {
+    let _ = durable.actors.ActorSystem.load(mut st.actors)
+    let cap: u64 = if limit == 0u64 || limit > 256u64 { 64u64 } else { limit }
+    let cursor: u64 = st.actors.projected_stream_seq
+    let out: Vec<durable.actors.EventRecord> = []
+    for i in 0..st.actors.events.len() {
+        let ev: durable.actors.EventRecord = st.actors.events[i].clone()
+        if ev.seq > cursor {
+            out.push(ev.clone())
+            if out.len() >= cap {
+                break
+            }
+        }
+    }
+    out
+}
+
+fn mark_events_projected_impl(mut st: HostState, seq: u64) -> Result<(), HostError> needs { std.sys.Fs } {
+    match durable.actors.ActorSystem.load(mut st.actors) {
+        .Ok(_) => {},
+        .Err(e) => return .Err(host_error_from_actor(e)),
+    }
+    if seq > st.actors.projected_stream_seq {
+        st.actors.projected_stream_seq = seq
+        match durable.actors.ActorSystem.save(mut st.actors) {
+            .Ok(_) => .Ok(()),
+            .Err(e) => .Err(host_error_from_actor(e)),
+        }
+    } else {
+        .Ok(())
+    }
 }
 
 fn register_impl(mut st: HostState, def: durable.actors.ActorDef) -> Result<(), HostError> needs { std.sys.Fs } {
@@ -291,11 +369,11 @@ fn host_state_new(root: str, base_url: str, move agents: Vec<AgentDef>, move aut
     })
 }
 
-/// Host layer. `root` empty keeps actor state and agent journals in memory;
-/// otherwise actors persist under `<root>/actors.json` and agent turns under
-/// `<root>/agents`. `auth_token` set to `.Some(token)` requires a matching
-/// bearer token on actor and agent routes.
-pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<AgentDef>, move auth_token: Option<str>): ActorHost needs { HostHandler, std.sys.Fs, http.Client } {
+/// Host layer. `root` empty keeps actor state, sessions, and agent journals in
+/// memory; otherwise actors and sessions use the actor bundle under `<root>`
+/// and agent turns live under `<root>/agents`. `auth_token` set to `.Some(token)`
+/// requires a matching bearer token on actor, session, and agent routes.
+pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<AgentDef>, move auth_token: Option<str>): ActorHost needs { HostHandler, ToolExecutor, std.sys.Fs, std.sys.Clock, http.Client } {
     let state: std.sync.Mutex<HostState> = host_state_new(root, base_url, move agents, move auth_token)
 
     fn authorized(token: Option<str>) -> bool {
@@ -319,15 +397,15 @@ pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<Age
     }
 
     fn view(actor_type: str, actor_id: str) -> Result<durable.actors.ActorView, HostError> {
-        state.with { mut st: HostState => actor_view_impl(st.clone(), actor_type, actor_id) }
+        state.with { mut st: HostState => actor_view_impl(mut st, actor_type, actor_id) }
     }
 
     fn history(actor_type: str, actor_id: str) -> Result<durable.actors.ActorHistory, HostError> {
-        state.with { mut st: HostState => actor_history_impl(st.clone(), actor_type, actor_id) }
+        state.with { mut st: HostState => actor_history_impl(mut st, actor_type, actor_id) }
     }
 
     fn promises(actor_type: str, actor_id: str) -> Vec<durable.actors.PromiseRecord> {
-        state.with { mut st: HostState => actor_promises_impl(st.clone(), actor_type, actor_id) }
+        state.with { mut st: HostState => actor_promises_impl(mut st, actor_type, actor_id) }
     }
 
     fn deliver_promise(promise_id: str, body: str, now_ms: u64) -> Result<Vec<durable.actors.ActorCallResult>, HostError> {
@@ -335,7 +413,7 @@ pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<Age
     }
 
     fn promise(promise_id: str) -> Option<durable.actors.PromiseRecord> {
-        state.with { mut st: HostState => durable.actors.ActorSystem.promise_status(st.actors.clone(), promise_id) }
+        state.with { mut st: HostState => promise_impl(mut st, promise_id) }
     }
 
     fn agent_turn(agent_id: str, run_id: str, turn: u64, input: str, now_ms: u64) -> Result<AgentTurn, HostError> {
@@ -344,5 +422,45 @@ pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<Age
 
     fn agent_run(agent_id: str, run_id: str) -> Result<AgentRun, HostError> {
         state.with { mut st: HostState => agent_run_impl(mut st, agent_id, run_id) }
+    }
+
+    fn tick(now_ms: u64) -> Result<Vec<durable.actors.ActorCallResult>, HostError> {
+        state.with { mut st: HostState => tick_impl(mut st, now_ms) }
+    }
+
+    fn fork(actor_type: str, actor_id: str, new_id: str, now_ms: u64) -> Result<durable.actors.ActorFork, HostError> {
+        state.with { mut st: HostState => fork_impl(mut st, actor_type, actor_id, new_id, now_ms) }
+    }
+
+    fn delete(actor_type: str, actor_id: str) -> Result<bool, HostError> {
+        state.with { mut st: HostState => delete_impl(mut st, actor_type, actor_id) }
+    }
+
+    fn pending_events(limit: u64) -> Vec<durable.actors.EventRecord> {
+        state.with { mut st: HostState => pending_events_impl(mut st, limit) }
+    }
+
+    fn mark_events_projected(seq: u64) -> Result<(), HostError> {
+        state.with { mut st: HostState => mark_events_projected_impl(mut st, seq) }
+    }
+
+    fn session_get(agent_id: str, session_id: str) -> Result<AgentSessionSnapshot, HostError> {
+        state.with { mut st: HostState => session_get_impl(mut st, agent_id, session_id) }
+    }
+
+    fn session_prompt(agent_id: str, session_id: str, request_id: str, input: str, now_ms: u64) -> Result<AgentSessionTurn, HostError> {
+        state.with { mut st: HostState => session_prompt_impl(mut st, agent_id, session_id, request_id, input, now_ms) }
+    }
+
+    fn session_steer(agent_id: str, session_id: str, message: str, now_ms: u64) -> Result<AgentSessionSnapshot, HostError> {
+        state.with { mut st: HostState => session_command_impl(mut st, agent_id, session_id, "steer", std.json.encode(AgentSessionSteer { message: message.clone() }), now_ms) }
+    }
+
+    fn session_abort(agent_id: str, session_id: str, now_ms: u64) -> Result<AgentSessionSnapshot, HostError> {
+        state.with { mut st: HostState => session_command_impl(mut st, agent_id, session_id, "abort", "{}", now_ms) }
+    }
+
+    fn session_spawn(agent_id: str, session_id: str, child_agent: str, child_session: str, request_id: str, input: str, now_ms: u64) -> Result<AgentSessionTurn, HostError> {
+        state.with { mut st: HostState => session_spawn_impl(mut st, agent_id, session_id, child_agent, child_session, request_id, input, now_ms) }
     }
 }

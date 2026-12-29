@@ -8,7 +8,7 @@ description: Guides work in the bloody-durable Blood repository and its durable 
 ## Overview
 
 `bloody-durable` is a pure-Blood library workspace with nine packages.
-`durable.actors` is the main model; `durable.workflow` is a separate layer on
+`durable.actors` is the main model with actor workflows (`ActorDef.workflow`); `durable.workflow` is the legacy layer on
 `durable.execution`.
 
 - `durable.stream` — append-only streams, HTTP/SSE server layers, typed
@@ -17,11 +17,16 @@ description: Guides work in the bloody-durable Blood repository and its durable 
   signals, cron, journal, recovery, and journaled effects.
 - `durable.workflow` — workflow definitions, registry, `WfCtx`, replay,
   version/input pinning, saga rollback, history, and joins.
-- `durable.actors` — main model: durable actors with call verbs, FIFO
-  queues, replay, step save points, snapshots, promises, schedules, retries,
-  forks, and phantom ids.
-- `durable.host` — HTTP host for actor routes, webhooks, bearer auth,
-  journaled agent turns, LLM helpers, and shared Durable Streams routes.
+- `durable.actors` — main model: keyed actors, workflow mode, parallel
+  actions, lifecycle, connections, events, schedules, cron with leases and
+  timezones, per-actor SQLite effects, lazy fork, transactions, durable
+  retry, read-only guards, snapshots, promises, and bounded bounds. File
+  storage writes `meta.json`, `events.json`, and per-actor records under
+  `records/`; legacy `actors.json` snapshots load.
+- `durable.host` — HTTP host for actor routes, webhooks, durable
+  `AgentSession` actors with a `ToolExecutor` layer, steering, abort, child
+  sessions, SQLite turn mirror, stream projection, bearer auth, legacy
+  journaled turns, LLM helpers, and shared Durable Streams routes.
 - `durable.sql` — per-actor SQLite databases and journaled SQL steps on
   Blood's `sql`, `sql.sqlite`, and `bsqlite`.
 - `durable.deploy` — `golem.yaml` config, deploy plan/manifest, CLI, and a
@@ -65,16 +70,17 @@ adding dependencies or capabilities.
 | Append-only log, journal, SSE, webhooks, subscriptions | `durable.stream` | [`docs/guides/durable-streams.md`](../../docs/guides/durable-streams.md) |
 | Durable job with leases, retries, parks, signals, cron, recovery | `durable.execution` | [`docs/guides/durable-execution.md`](../../docs/guides/durable-execution.md) |
 | Named multi-step workflow with replay, sleeps, signals, saga, history | `durable.workflow` | [`docs/guides/durable-workflows.md`](../../docs/guides/durable-workflows.md) |
-| Addressable actor with call verbs, state, snapshots, promises, retries | `durable.actors` | [`docs/guides/durable-actors.md`](../../docs/guides/durable-actors.md) |
-| Actor HTTP API, webhooks, bearer auth, journaled agent turns, LLM helpers | `durable.host` | [`docs/guides/host-services.md`](../../docs/guides/host-services.md) |
+| Addressable actor with state, actions, SQLite, schedules, workflows, snapshots, promises | `durable.actors` | [`docs/guides/durable-actors.md`](../../docs/guides/durable-actors.md) |
+| Durable agent session with tools, steering, child sessions, streamed events | `durable.host` sessions | [`docs/guides/host-services.md#agent-sessions`](../../docs/guides/host-services.md#agent-sessions) |
+| Actor HTTP API, webhooks, bearer auth, tick, projection, legacy agent turns, LLM helpers | `durable.host` | [`docs/guides/host-services.md`](../../docs/guides/host-services.md) |
 | Per-actor SQLite or journaled SQL steps | `durable.sql` | [`durable/sql/README.md`](../../durable/sql/README.md) |
 | `golem.yaml`, deploy plan/manifest, or a config-driven server | `durable.deploy` | [`durable/deploy/README.md`](../../durable/deploy/README.md) |
 | State machine, guards, parallel/history states, deterministic actors | `xstate` | [`docs/guides/xstate.md`](../../docs/guides/xstate.md) |
 
-If the task is a workflow that also exposes live progress, combine
-`durable.workflow` with `durable.stream`. If a statechart needs durable side
-effects, keep the model in `xstate` and put effects in
-`durable.execution`/`durable.workflow`.
+If the task is a workflow that also exposes live progress, use actor workflow
+mode with `ctx.broadcast` and `HostExchange` projection or `durable.stream`.
+If a statechart needs durable side effects, keep the model in `xstate` and
+put effects in `durable.actors`.
 
 ### 3. Read the matching guide and skill
 
@@ -100,7 +106,8 @@ effects, keep the model in `xstate` and put effects in
   `DurableStreamsShared.New` plus `DurableStreamsExchange`, for socket-free
   HTTP tests. For host tests, use `http.call_exchange` with `ActorHost.New`,
   `HostExchange`, `DurableStreamsShared.New`, `http.Client.Stub`,
-  `std.sys.Clock.Test`, and `std.sys.MemFs`.
+  `ToolExecutor.Empty` (or a test `ToolExecutor` layer), `std.sys.Clock.Test`,
+  and `std.sys.MemFs`.
 - Preserve existing public API names and error codes unless the task is an
   intentional API change.
 
@@ -131,7 +138,10 @@ For a focused change, run the package suite first (`blood test xstate`,
 
 | Mistake | Fix |
 | --- | --- |
-| Using `durable.execution` when a workflow-shaped API is needed | Use `durable.workflow` over `durable.execution` |
+| Using `durable.execution` or legacy `durable.workflow` for new workflows | Use actor workflow mode (`ActorDef.workflow`, `ActorBehavior.run`) |
+| Expecting `tick`, cron, schedules, or workflows to fire without a driver | Call `ActorRuntime.tick` or serve through `HostExchange` / `ActorHost.tick` |
+| Missing `ToolExecutor` when wiring `ActorHost.New` | Provide `ToolExecutor.Empty` for chat or a custom `ToolExecutor` layer |
+| Expecting abort to stop an in-flight prompt call | Abort marks the snapshot aborted; run one prompt at a time or add cooperative checks in your tools |
 | Calling a step effect again on retry | Use `ctx.step` / `run_effect`; replay returns the recorded result |
 | Reading the wall clock inside an engine | Pass `now_ms` from the caller |
 | Adding `verify` as a runtime dependency | Keep it in `verify_tests.blood` as a test dependency |

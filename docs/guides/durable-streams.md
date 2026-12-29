@@ -302,9 +302,11 @@ provide { http.Client.Stub(http.ClientStubConfig.empty()), http.Call.Loopback, .
 
 Actor-scoped stream paths are accepted by both server layers: a request for
 `/actors/{type}/{id}/streams/{path}` maps to stream path
-`actors/{type}/{id}/{path}`. The server does not check that the actor exists or
-authorize per actor. `durable.host.HostExchange` serves these stream routes
-alongside actor and agent routes on one exchange; see the
+`actors/{type}/{id}/{path}`. The standalone stream layers do not check that the
+actor exists or authorize per actor. `durable.host.HostExchange` serves these
+stream routes alongside actor and agent routes, checks actor existence and
+bearer auth, and projects actor events into
+`actors/{type}/{id}/events` and event-named streams; see the
 [Host services guide](host-services.md).
 
 There are two server layers plus a worker handler:

@@ -3,6 +3,6 @@ Package {
     version: "0.1.0"
     entry: "examples_golden_path.main"
     deps: [
-        Dep { name: "durable.actors", caps: [.Fs] }
+        Dep { name: "durable.actors", caps: [.Clock, .Fs, .Stdio] }
     ]
 }

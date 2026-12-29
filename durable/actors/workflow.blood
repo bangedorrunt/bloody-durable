@@ -1,0 +1,977 @@
+namespace durable.actors
+
+@derive(std.Json, std.Eq, std.Show)
+struct WfBroadcastReq {
+    event: str,
+    payload: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+struct WfScheduleReq {
+    delay_ms: u64,
+    action: str,
+    input: str,
+}
+
+fn wf_kind_count(effects: Vec<WorkflowEffect>, kind: str) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..effects.len() {
+        if effects[i].kind == kind {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+fn wf_find_effect(effects: Vec<WorkflowEffect>, kind: str, name: str) -> Option<WorkflowEffect> {
+    for i in 0..effects.len() {
+        if effects[i].kind == kind && effects[i].name == name {
+            return .Some(effects[i].clone())
+        }
+    }
+    .None
+}
+
+fn wf_next_effect_seq(effects: Vec<WorkflowEffect>) -> u64 {
+    effects.len()
+}
+
+fn wf_vec_has(items: Vec<str>, value: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == value {
+            return true
+        }
+    }
+    false
+}
+
+pub fn WorkflowContext.input_value(ctx: WorkflowContext) -> str { ctx.input.clone() }
+pub fn WorkflowContext.state_value(ctx: WorkflowContext) -> str { ctx.state.clone() }
+pub fn WorkflowContext.version_value(ctx: WorkflowContext) -> str { ctx.version.clone() }
+pub fn WorkflowContext.now_ms_value(ctx: WorkflowContext) -> u64 { ctx.now_ms }
+pub fn WorkflowContext.effects_value(ctx: WorkflowContext) -> Vec<WorkflowEffect> { ctx.effects.clone() }
+
+pub fn WorkflowContext.set_state(mut ctx: WorkflowContext, state: str) {
+    ctx.state = state.clone()
+    ctx.state_changed = true
+    ctx.actor.set_state(state)
+}
+
+pub fn WorkflowContext.set_vars(mut ctx: WorkflowContext, vars: str) {
+    let idx: u64 = ctx.vars_call_index
+    ctx.vars_call_index = idx + 1u64
+    let name: str = "set_vars_${idx}"
+    match wf_find_effect(ctx.effects.clone(), "set_vars", name.clone()) {
+        .Some(_) => {},
+        .None => {
+            let work: ActorCtx = ctx.actor.clone()
+            ActorCtx.set_vars(mut work, vars.clone())
+            ctx.actor = work
+            ctx.pending_effects.push(WorkflowEffect {
+                name: name.clone(), kind: "set_vars", input_hash: input_hash(vars.clone()), input: vars.clone(),
+                status: "completed", output: "", error: "",
+                attempts: 1u64, at_ms: ctx.now_ms,
+            })
+        },
+    }
+}
+
+pub fn WorkflowContext.vars_value(ctx: WorkflowContext) -> str { ctx.actor.vars.clone() }
+
+pub fn WorkflowContext.key_at(ctx: WorkflowContext, index: u64) -> str {
+    ctx.actor.key_at(index)
+}
+
+fn wf_suspend(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    ctx.suspended = true
+    .Err(ActorError.suspend())
+}
+
+/// Run or replay a durable workflow step. Step names must be unique in a run.
+pub fn WorkflowContext.step(mut ctx: WorkflowContext, name: str, input: str, f: fn(str) -> Result<str, ActorError>) -> Result<str, ActorError> {
+    if ctx.suspended {
+        return .Err(ActorError.suspend())
+    }
+    let hash: str = input_hash(input.clone())
+    match wf_find_effect(ctx.effects.clone(), "step", name.clone()) {
+        .Some(existing) => {
+            if existing.input_hash != hash {
+                return .Err(ActorError.bad_value("workflow step `${name}` diverged from recorded input"))
+            }
+            if existing.status == "completed" {
+                return .Ok(existing.output.clone())
+            }
+            return .Err(ActorError.new("step_failed", existing.error.clone()))
+        },
+        .None => {
+            match f(input.clone()) {
+                .Ok(output) => {
+                    ctx.pending_effects.push(WorkflowEffect {
+                        name: name.clone(), kind: "step", input_hash: hash.clone(), input: input.clone(),
+                        status: "completed", output: output.clone(), error: "",
+                        attempts: 1u64, at_ms: ctx.now_ms,
+                    })
+                    ctx.current_effect = "step:${name}".clone()
+                    wf_suspend(mut ctx)
+                },
+                .Err(e) => .Err(e),
+            }
+        },
+    }
+}
+
+/// Run or replay a step that returns an error value instead of failing the run.
+pub fn WorkflowContext.try_step(mut ctx: WorkflowContext, name: str, input: str, f: fn(str) -> Result<str, ActorError>) -> Result<WorkflowTryResult, ActorError> {
+    if ctx.suspended {
+        return .Err(ActorError.suspend())
+    }
+    let hash: str = input_hash(input.clone())
+    match wf_find_effect(ctx.effects.clone(), "try_step", name.clone()) {
+        .Some(existing) => {
+            if existing.input_hash != hash {
+                return .Err(ActorError.bad_value("workflow tryStep `${name}` diverged from recorded input"))
+            }
+            if existing.status == "completed" {
+                return .Ok(WorkflowTryResult { ok: true, value: existing.output.clone(), error: "" })
+            }
+            return .Ok(WorkflowTryResult { ok: false, value: "", error: existing.error.clone() })
+        },
+        .None => {
+            match f(input.clone()) {
+                .Ok(output) => {
+                    ctx.pending_effects.push(WorkflowEffect {
+                        name: name.clone(), kind: "try_step", input_hash: hash.clone(), input: input.clone(),
+                        status: "completed", output: output.clone(), error: "",
+                        attempts: 1u64, at_ms: ctx.now_ms,
+                    })
+                    ctx.current_effect = "try_step:${name}".clone()
+                    wf_suspend(mut ctx)?;
+                    .Err(ActorError.suspend())
+                },
+                .Err(e) => {
+                    ctx.pending_effects.push(WorkflowEffect {
+                        name: name.clone(), kind: "try_step", input_hash: hash.clone(), input: input.clone(),
+                        status: "failed", output: "", error: e.message.clone(),
+                        attempts: 1u64, at_ms: ctx.now_ms,
+                    })
+                    ctx.current_effect = "try_step:${name}".clone()
+                    wf_suspend(mut ctx)?;
+                    .Err(ActorError.suspend())
+                },
+            }
+        },
+    }
+}
+
+fn wf_parse_u64_or_zero(s: str) -> u64 {
+    try { std.num.parse_u64(s.clone())? } catch {
+        std.Malformed { .. } => 0u64,
+        std.Overflow { .. } => 0u64,
+    }
+}
+
+/// Sleep for a duration. Replays the recorded wake time across restarts.
+pub fn WorkflowContext.sleep(mut ctx: WorkflowContext, name: str, duration_ms: u64) -> Result<(), ActorError> {
+    if ctx.suspended {
+        return .Err(ActorError.suspend())
+    }
+    match wf_find_effect(ctx.effects.clone(), "sleep", name.clone()) {
+        .Some(existing) => {
+            let until: u64 = wf_parse_u64_or_zero(existing.output.clone())
+            if ctx.now_ms >= until {
+                .Ok(())
+            } else {
+                ctx.park_until = .Some(until)
+                ctx.current_effect = "sleep:${name}".clone()
+                ctx.suspended = true
+                .Err(ActorError.suspend())
+            }
+        },
+        .None => {
+            let until: u64 = if ctx.now_ms > std.u64.MAX - duration_ms { std.u64.MAX } else { ctx.now_ms + duration_ms }
+            ctx.pending_effects.push(WorkflowEffect {
+                name: name.clone(), kind: "sleep", input_hash: "${duration_ms}".clone(), input: "${duration_ms}".clone(),
+                status: "completed", output: "${until}".clone(), error: "",
+                attempts: 1u64, at_ms: ctx.now_ms,
+            })
+            ctx.park_until = .Some(until)
+            ctx.current_effect = "sleep:${name}".clone()
+            ctx.suspended = true
+            .Err(ActorError.suspend())
+        },
+    }
+}
+
+/// Sleep until an absolute Unix millisecond timestamp.
+pub fn WorkflowContext.sleep_until(mut ctx: WorkflowContext, name: str, until_ms: u64) -> Result<(), ActorError> {
+    if ctx.suspended {
+        return .Err(ActorError.suspend())
+    }
+    match wf_find_effect(ctx.effects.clone(), "sleep", name.clone()) {
+        .Some(existing) => {
+            let until: u64 = wf_parse_u64_or_zero(existing.output.clone())
+            if ctx.now_ms >= until {
+                .Ok(())
+            } else {
+                ctx.park_until = .Some(until)
+                ctx.current_effect = "sleep:${name}".clone()
+                ctx.suspended = true
+                .Err(ActorError.suspend())
+            }
+        },
+        .None => {
+            ctx.pending_effects.push(WorkflowEffect {
+                name: name.clone(), kind: "sleep", input_hash: "until", input: "until",
+                status: "completed", output: "${until_ms}".clone(), error: "",
+                attempts: 1u64, at_ms: ctx.now_ms,
+            })
+            ctx.park_until = .Some(until_ms)
+            ctx.current_effect = "sleep:${name}".clone()
+            ctx.suspended = true
+            .Err(ActorError.suspend())
+        },
+    }
+}
+
+fn wf_signal_payload(signals: Vec<WorkflowSignal>, id: str) -> Option<WorkflowSignal> {
+    for i in 0..signals.len() {
+        if signals[i].id == id {
+            return .Some(signals[i].clone())
+        }
+    }
+    .None
+}
+
+/// Wait for a named signal. Optional timeout returns a `signal_timeout` error.
+pub fn WorkflowContext.wait_for(mut ctx: WorkflowContext, name: str, signal_id: str, timeout_ms: Option<u64>) -> Result<str, ActorError> {
+    if ctx.suspended {
+        return .Err(ActorError.suspend())
+    }
+    match wf_find_effect(ctx.effects.clone(), "signal", name.clone()) {
+        .Some(existing) => {
+            if existing.status == "completed" {
+                return .Ok(existing.output.clone())
+            }
+            match wf_signal_payload(ctx.signals.clone(), signal_id.clone()) {
+                .Some(sig) => {
+                    ctx.pending_effects.push(WorkflowEffect {
+                        name: name.clone(), kind: "signal", input_hash: signal_id.clone(), input: signal_id.clone(),
+                        status: "completed", output: sig.payload.clone(), error: "",
+                        attempts: 1u64, at_ms: ctx.now_ms,
+                    })
+                    if !wf_vec_has(ctx.consumed_signals.clone(), signal_id.clone()) {
+                        ctx.consumed_signals.push(signal_id.clone())
+                    }
+                    ctx.current_effect = "signal:${name}".clone()
+                    ctx.suspended = true
+                    return .Err(ActorError.suspend())
+                },
+                .None => {
+                    let until: u64 = wf_parse_u64_or_zero(existing.output.clone())
+                    if ctx.now_ms >= until {
+                        return .Err(ActorError.new("signal_timeout", "workflow waited too long for signal `${signal_id}`"))
+                    }
+                    ctx.park_until = .Some(until)
+                    ctx.signal_wait = signal_id.clone()
+                    ctx.current_effect = "signal:${name}".clone()
+                    ctx.suspended = true
+                    return .Err(ActorError.suspend())
+                },
+            }
+        },
+        .None => {
+            match wf_signal_payload(ctx.signals.clone(), signal_id.clone()) {
+                .Some(sig) => {
+                    ctx.pending_effects.push(WorkflowEffect {
+                        name: name.clone(), kind: "signal", input_hash: signal_id.clone(), input: signal_id.clone(),
+                        status: "completed", output: sig.payload.clone(), error: "",
+                        attempts: 1u64, at_ms: ctx.now_ms,
+                    })
+                    if !wf_vec_has(ctx.consumed_signals.clone(), signal_id.clone()) {
+                        ctx.consumed_signals.push(signal_id.clone())
+                    }
+                    ctx.current_effect = "signal:${name}".clone()
+                    ctx.suspended = true
+                    .Err(ActorError.suspend())
+                },
+                .None => {
+                    match timeout_ms {
+                        .Some(ms) => {
+                            let until: u64 = if ctx.now_ms > std.u64.MAX - ms { std.u64.MAX } else { ctx.now_ms + ms }
+                            ctx.pending_effects.push(WorkflowEffect {
+                                name: name.clone(), kind: "signal", input_hash: signal_id.clone(), input: signal_id.clone(),
+                                status: "waiting", output: "${until}".clone(), error: "",
+                                attempts: 1u64, at_ms: ctx.now_ms,
+                            })
+                            ctx.park_until = .Some(until)
+                        },
+                        .None => {},
+                    }
+                    ctx.signal_wait = signal_id.clone()
+                    ctx.current_effect = "signal:${name}".clone()
+                    ctx.suspended = true
+                    .Err(ActorError.suspend())
+                },
+            }
+        },
+    }
+}
+
+/// Record a checkpoint for rollback.
+pub fn WorkflowContext.checkpoint(mut ctx: WorkflowContext, name: str, input: str) -> u64 {
+    let count: u64 = wf_next_effect_seq(ctx.effects.clone())
+    let cp: WorkflowCheckpoint = WorkflowCheckpoint { name: name.clone(), input: input.clone(), effect_count: count }
+    ctx.pending_checkpoints.push(cp)
+    count
+}
+
+/// Drop effects recorded after a named checkpoint so replay runs them again.
+pub fn WorkflowContext.rollback(mut ctx: WorkflowContext, name: str) -> Result<bool, ActorError> {
+    for i in 0..ctx.pending_checkpoints.len() {
+        if ctx.pending_checkpoints[i].name == name {
+            let count: u64 = ctx.pending_checkpoints[i].effect_count
+            let kept: Vec<WorkflowEffect> = []
+            for j in 0..ctx.effects.len() {
+                if j < count {
+                    kept.push(ctx.effects[j].clone())
+                }
+            }
+            ctx.effects = kept
+            ctx.pending_effects = []
+            return .Ok(true)
+        }
+    }
+    for i in 0..ctx.checkpoints.len() {
+        if ctx.checkpoints[i].name == name {
+            let count: u64 = ctx.checkpoints[i].effect_count
+            let kept: Vec<WorkflowEffect> = []
+            for j in 0..ctx.effects.len() {
+                if j < count {
+                    kept.push(ctx.effects[j].clone())
+                }
+            }
+            ctx.effects = kept
+            ctx.pending_effects = []
+            ctx.pending_checkpoints = []
+            let keep_cp: Vec<WorkflowCheckpoint> = []
+            for k in 0..ctx.checkpoints.len() {
+                if k <= i {
+                    keep_cp.push(ctx.checkpoints[k].clone())
+                }
+            }
+            ctx.checkpoints = keep_cp
+            return .Ok(true)
+        }
+    }
+    .Ok(false)
+}
+
+fn wf_version_num(v: str) -> u64 {
+    let trimmed: str = std.text.trim(v.clone())
+    let n: u64 = 0u64
+    let started: bool = false
+    for i in 0..trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b >= '0' && b <= '9' {
+            started = true
+            let digit: u64 = (b - '0').to_u64()
+            n = if n > (std.u64.MAX - digit) / 10u64 { std.u64.MAX } else { n * 10u64 + digit }
+        } else if started {
+            break
+        }
+    }
+    n
+}
+
+/// Version gate for workflow code changes.
+pub fn WorkflowContext.version_at_least(ctx: WorkflowContext, min_version: str) -> bool {
+    wf_version_num(ctx.version.clone()) >= wf_version_num(min_version)
+}
+
+fn wf_sql_count(effects: Vec<WorkflowEffect>) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..effects.len() {
+        if std.text.starts_with(effects[i].kind.clone(), "sql_") {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+fn wf_sql_call(mut ctx: WorkflowContext, kind: str, request: str) -> Result<str, ActorError> {
+    if ctx.suspended {
+        return .Err(ActorError.suspend())
+    }
+    let call_idx: u64 = ctx.sql_call_index
+    ctx.sql_call_index = call_idx + 1u64
+    let name: str = "${kind}_${call_idx}"
+    let hash: str = input_hash(request.clone())
+    match wf_find_effect(ctx.effects.clone(), kind.clone(), name.clone()) {
+        .Some(existing) => {
+            if existing.input_hash != hash {
+                return .Err(ActorError.bad_value("workflow sql effect diverged from recorded input"))
+            }
+            if existing.status == "completed" {
+                return .Ok(existing.output.clone())
+            }
+            if existing.status == "failed" {
+                return .Err(ActorError.new("sql_error", existing.error.clone()))
+            }
+            ctx.suspended = true
+            .Err(ActorError.suspend())
+        },
+        .None => {
+            ctx.pending_effects.push(WorkflowEffect {
+                name: name.clone(), kind: kind.clone(), input_hash: hash, input: request.clone(),
+                status: "pending", output: "", error: "",
+                attempts: 1u64, at_ms: ctx.now_ms,
+            })
+            ctx.current_effect = "${kind}:${name}".clone()
+            ctx.suspended = true
+            .Err(ActorError.suspend())
+        },
+    }
+}
+
+fn wf_execute_sql_effect(effect: WorkflowEffect) -> Result<WorkflowEffect, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    if effect.status != "pending" || !std.text.starts_with(effect.kind.clone(), "sql_") {
+        return .Ok(effect.clone())
+    }
+    let done: WorkflowEffect = effect.clone()
+    if effect.kind == "sql_exec" {
+        let decoded_exec: Result<SqlStepRequest, std.json.Bad> = try { std.json.decode<SqlStepRequest>(effect.input.clone())? }
+        let req: SqlStepRequest = match decoded_exec {
+            .Ok(r) => r,
+            .Err(_) => {
+                done.status = "failed"
+                done.error = "invalid sql request"
+                return .Ok(done)
+            },
+        }
+        match actor_exec(req.root.clone(), req.actor_type.clone(), req.actor_id.clone(), req.statement.clone(), req.params.clone()) {
+            .Ok(n) => { done.status = "completed"; done.output = "${n}".clone(); },
+            .Err(e) => { done.status = "failed"; done.error = e.message.clone(); },
+        }
+        return .Ok(done)
+    }
+    if effect.kind == "sql_script" {
+        let decoded_script: Result<SqlScriptRequest, std.json.Bad> = try { std.json.decode<SqlScriptRequest>(effect.input.clone())? }
+        let req: SqlScriptRequest = match decoded_script {
+            .Ok(r) => r,
+            .Err(_) => { done.status = "failed"; done.error = "invalid sql script request"; return .Ok(done) }
+        }
+        match actor_exec_script(req.root.clone(), req.actor_type.clone(), req.actor_id.clone(), req.script.clone()) {
+            .Ok(_) => { done.status = "completed"; done.output = ""; },
+            .Err(e) => { done.status = "failed"; done.error = e.message.clone(); },
+        }
+        return .Ok(done)
+    }
+    if effect.kind == "sql_query" {
+        let decoded_query: Result<SqlStepRequest, std.json.Bad> = try { std.json.decode<SqlStepRequest>(effect.input.clone())? }
+        let req: SqlStepRequest = match decoded_query {
+            .Ok(r) => r,
+            .Err(_) => { done.status = "failed"; done.error = "invalid sql query request"; return .Ok(done) }
+        }
+        match actor_query(req.root.clone(), req.actor_type.clone(), req.actor_id.clone(), req.statement.clone(), req.params.clone()) {
+            .Ok(rows) => { done.status = "completed"; done.output = std.json.encode(rows); },
+            .Err(e) => { done.status = "failed"; done.error = e.message.clone(); },
+        }
+        return .Ok(done)
+    }
+    if effect.kind == "sql_migrate" {
+        let decoded_migrate: Result<SqlMigrateRequest, std.json.Bad> = try { std.json.decode<SqlMigrateRequest>(effect.input.clone())? }
+        let req: SqlMigrateRequest = match decoded_migrate {
+            .Ok(r) => r,
+            .Err(_) => { done.status = "failed"; done.error = "invalid sql migrate request"; return .Ok(done) }
+        }
+        let migs: Vec<sql.Migration> = []
+        for i in 0..req.migrations.len() {
+            let m: ActorSqlMigration = req.migrations[i].clone()
+            migs.push(sql.Migration { version: m.version, name: m.name.clone(), up: m.up.clone() })
+        }
+        match actor_migrate(req.root.clone(), req.actor_type.clone(), req.actor_id.clone(), migs) {
+            .Ok(n) => { done.status = "completed"; done.output = "${n}".clone(); },
+            .Err(e) => { done.status = "failed"; done.error = e.message.clone(); },
+        }
+        return .Ok(done)
+    }
+    done.status = "failed"
+    done.error = "unknown sql effect"
+    .Ok(done)
+}
+
+/// Run SQL against this actor's database from a workflow.
+pub fn WorkflowContext.db_exec(mut ctx: WorkflowContext, statement: str, params: Vec<SqlValue>) -> Result<i64, ActorError> {
+    let root: str = ctx_sql_root(ctx.actor.clone())?
+    let req: SqlStepRequest = SqlStepRequest {
+        root: root.clone(), actor_type: ctx.actor.actor_type.clone(), actor_id: ctx.actor.actor_id.clone(),
+        statement: statement.clone(), params: params.clone(),
+    }
+    let input: str = std.json.encode(req)
+    let out: str = wf_sql_call(mut ctx, "sql_exec", input)?
+    parse_recorded_i64(out)
+}
+
+pub fn WorkflowContext.db_exec_script(mut ctx: WorkflowContext, script: str) -> Result<(), ActorError> {
+    let root: str = ctx_sql_root(ctx.actor.clone())?
+    let req: SqlScriptRequest = SqlScriptRequest {
+        root: root.clone(), actor_type: ctx.actor.actor_type.clone(), actor_id: ctx.actor.actor_id.clone(), script: script.clone(),
+    }
+    let input: str = std.json.encode(req)
+    let _ = wf_sql_call(mut ctx, "sql_script", input)?
+    .Ok(())
+}
+
+pub fn WorkflowContext.db_query(mut ctx: WorkflowContext, statement: str, params: Vec<SqlValue>) -> Result<Vec<Vec<SqlValue>>, ActorError> {
+    let root: str = ctx_sql_root(ctx.actor.clone())?
+    let req: SqlStepRequest = SqlStepRequest {
+        root: root.clone(), actor_type: ctx.actor.actor_type.clone(), actor_id: ctx.actor.actor_id.clone(),
+        statement: statement.clone(), params: params.clone(),
+    }
+    let input: str = std.json.encode(req)
+    let out: str = wf_sql_call(mut ctx, "sql_query", input)?
+    decode_sql_rows(out)
+}
+
+pub fn WorkflowContext.db_scalar_i64(mut ctx: WorkflowContext, statement: str, params: Vec<SqlValue>) -> Result<i64, ActorError> {
+    let rows: Vec<Vec<SqlValue>> = WorkflowContext.db_query(mut ctx, statement, params)?
+    if rows.len() == 0u64 || rows[0].len() == 0u64 {
+        return .Err(ActorError.not_found("sql query returned no rows"))
+    }
+    match rows[0][0] {
+        .Int(n) => .Ok(n),
+        _ => .Err(ActorError.bad_value("sql scalar is not an integer")),
+    }
+}
+
+pub fn WorkflowContext.db_scalar_text(mut ctx: WorkflowContext, statement: str, params: Vec<SqlValue>) -> Result<str, ActorError> {
+    let rows: Vec<Vec<SqlValue>> = WorkflowContext.db_query(mut ctx, statement, params)?
+    if rows.len() == 0u64 || rows[0].len() == 0u64 {
+        return .Err(ActorError.not_found("sql query returned no rows"))
+    }
+    match rows[0][0].clone() {
+        .Text(s) => .Ok(s),
+        _ => .Err(ActorError.bad_value("sql scalar is not text")),
+    }
+}
+
+pub fn WorkflowContext.db_migrate(mut ctx: WorkflowContext, migrations: Vec<sql.Migration>) -> Result<u64, ActorError> {
+    let root: str = ctx_sql_root(ctx.actor.clone())?
+    let migs: Vec<ActorSqlMigration> = []
+    for i in 0..migrations.len() {
+        let m: sql.Migration = migrations[i].clone()
+        migs.push(ActorSqlMigration { version: m.version, name: m.name.clone(), up: m.up.clone() })
+    }
+    let req: SqlMigrateRequest = SqlMigrateRequest {
+        root: root.clone(), actor_type: ctx.actor.actor_type.clone(), actor_id: ctx.actor.actor_id.clone(), migrations: migs,
+    }
+    let input: str = std.json.encode(req)
+    let out: str = wf_sql_call(mut ctx, "sql_migrate", input)?
+    parse_sql_u64(out)
+}
+
+/// Broadcast an actor event from a workflow once per recorded effect.
+pub fn WorkflowContext.broadcast(mut ctx: WorkflowContext, event: str, payload: str) {
+    let req: WfBroadcastReq = WfBroadcastReq { event: event.clone(), payload: payload.clone() }
+    let input: str = std.json.encode(req)
+    let idx: u64 = ctx.broadcast_call_index
+    ctx.broadcast_call_index = idx + 1u64
+    let name: str = "broadcast_${idx}"
+    match wf_find_effect(ctx.effects.clone(), "broadcast", name.clone()) {
+        .Some(_) => {},
+        .None => {
+            ctx.pending_effects.push(WorkflowEffect {
+                name: name.clone(), kind: "broadcast", input_hash: input_hash(input.clone()), input: input,
+                status: "completed", output: "", error: "",
+                attempts: 1u64, at_ms: ctx.now_ms,
+            })
+            let work: ActorCtx = ctx.actor.clone()
+            ActorCtx.broadcast(mut work, event, payload)
+            ctx.actor = work
+        },
+    }
+}
+
+/// Schedule an actor action from a workflow once per recorded effect.
+pub fn WorkflowContext.schedule_after(mut ctx: WorkflowContext, delay_ms: u64, action: str, input: str) -> str {
+    let req: WfScheduleReq = WfScheduleReq { delay_ms, action: action.clone(), input: input.clone() }
+    let encoded: str = std.json.encode(req)
+    let idx: u64 = ctx.schedule_call_index
+    ctx.schedule_call_index = idx + 1u64
+    let name: str = "schedule_${idx}"
+    match wf_find_effect(ctx.effects.clone(), "schedule", name.clone()) {
+        .Some(existing) => existing.output.clone(),
+        .None => {
+            let work: ActorCtx = ctx.actor.clone()
+            let id: str = ActorCtx.schedule_after(mut work, delay_ms, action, input)
+            ctx.actor = work
+            ctx.pending_effects.push(WorkflowEffect {
+                name: name.clone(), kind: "schedule", input_hash: input_hash(encoded.clone()), input: encoded,
+                status: "completed", output: id.clone(), error: "",
+                attempts: 1u64, at_ms: ctx.now_ms,
+            })
+            id
+        },
+    }
+}
+
+/// Delete a named signal from the pending signal list after consumption.
+fn wf_consume_signal(mut wf: WorkflowRun, id: str) {
+    let rest: Vec<WorkflowSignal> = []
+    let removed: bool = false
+    for i in 0..wf.signals.len() {
+        let sig: WorkflowSignal = wf.signals[i].clone()
+        if !removed && sig.id == id {
+            removed = true
+            continue
+        }
+        rest.push(sig)
+    }
+    wf.signals = rest
+}
+
+fn wf_upsert_effect(mut wf: WorkflowRun, effect: WorkflowEffect) {
+    for i in 0..wf.effects.len() {
+        if wf.effects[i].kind == effect.kind && wf.effects[i].name == effect.name {
+            wf.effects[i] = effect.clone()
+            return
+        }
+    }
+    wf.effects.push(effect.clone())
+}
+
+fn wf_upsert_checkpoint(mut wf: WorkflowRun, cp: WorkflowCheckpoint) {
+    for i in 0..wf.checkpoints.len() {
+        if wf.checkpoints[i].name == cp.name {
+            wf.checkpoints[i] = cp.clone()
+            return
+        }
+    }
+    wf.checkpoints.push(cp.clone())
+}
+
+fn wf_history(rec: ActorRecord, wf: WorkflowRun) -> ActorWorkflowHistory {
+    let steps: Vec<WorkflowHistoryEntry> = []
+    for i in 0..wf.effects.len() {
+        let e: WorkflowEffect = wf.effects[i].clone()
+        steps.push(WorkflowHistoryEntry {
+            name: e.name.clone(), kind: e.kind.clone(), status: e.status.clone(),
+            output: e.output.clone(), error: e.error.clone(), attempts: e.attempts, at_ms: e.at_ms,
+        })
+    }
+    ActorWorkflowHistory {
+        actor_type: rec.actor_type.clone(), actor_id: rec.actor_id.clone(), version: wf.version.clone(),
+        status: wf.status.clone(), input: wf.input.clone(), state: wf.state.clone(),
+        output: wf.output.clone(), error: wf.error.clone(), steps,
+    }
+}
+
+pub fn ActorRuntime.workflow_history(mut rt: ActorRuntime, actor_type: str, actor_id: str) -> Result<ActorWorkflowHistory, ActorError> needs { std.sys.Fs } {
+    ActorSystem.load(mut rt.sys)?
+    let rec: ActorRecord = match rt.sys.actors.lookup_str(actor_key(actor_type.clone(), actor_id.clone())) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+    }
+    match rec.workflow.clone() {
+        .Some(wf) => .Ok(wf_history(rec, wf)),
+        .None => .Err(ActorError.not_found("workflow has not started for actor ${actor_id}")),
+    }
+}
+
+fn wf_persist(mut rt: ActorRuntime, rec: ActorRecord, wf: WorkflowRun, now_ms: u64) -> Result<ActorRecord, ActorError> needs { std.sys.Fs } {
+    let next: ActorRecord = rec.clone()
+    next.workflow = .Some(wf.clone())
+    next.updated_at_ms = now_ms
+    put_record(mut rt.sys, next.clone())
+    ActorSystem.save(mut rt.sys)?
+    .Ok(next.clone())
+}
+
+/// Start (or resume) the actor's workflow with the given input.
+pub fn ActorRuntime.start_workflow(mut rt: ActorRuntime, actor_type: str, actor_id: str, input: str, now_ms: u64) -> Result<ActorWorkflowHistory, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    ActorSystem.load(mut rt.sys)?
+    let def: ActorDef = match find_def(rt.sys, actor_type.clone()) {
+        .Some(d) => d,
+        .None => return .Err(ActorError.not_found("actor type not registered: ${actor_type}")),
+    }
+    if !def.workflow {
+        return .Err(ActorError.bad_value("actor type ${actor_type} is not configured with workflow: true"))
+    }
+    if rt.behaviors.lookup_str(actor_type.clone()) is .None {
+        return .Err(ActorError.bad_value("actor type ${actor_type} has no registered behavior"))
+    }
+    let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+    }
+    let woken: ActorRecord = wake_actor(mut rt.sys, rt.behaviors.clone(), mut rec, input.clone(), now_ms)?
+    let wf: WorkflowRun = match woken.workflow.clone() {
+        .Some(existing) if existing.status != "completed" && existing.status != "failed" && existing.status != "cancelled" => existing,
+        _ => WorkflowRun.new(input.clone(), woken.state.clone(), def.workflow_version.clone(), now_ms),
+    }
+    let wf: WorkflowRun = WorkflowRun { state: woken.state.clone(), ..wf.clone() }
+    let _saved: ActorRecord = wf_persist(mut rt, woken, wf, now_ms)?
+    ActorRuntime.resume_workflow(mut rt, actor_type, actor_id, now_ms)
+}
+
+/// Resume a due or pending actor workflow.
+pub fn ActorRuntime.resume_workflow(mut rt: ActorRuntime, actor_type: str, actor_id: str, now_ms: u64) -> Result<ActorWorkflowHistory, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    ActorSystem.load(mut rt.sys)?
+    let def: ActorDef = match find_def(rt.sys, actor_type.clone()) {
+        .Some(d) => d,
+        .None => return .Err(ActorError.not_found("actor type not registered: ${actor_type}")),
+    }
+    let behavior: ActorBehavior = match rt.behaviors.lookup_str(actor_type.clone()) {
+        .Some(b) => b,
+        .None => return .Err(ActorError.bad_value("actor type ${actor_type} has no registered behavior")),
+    }
+    let rec0_in: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+    }
+    let wf0: WorkflowRun = match rec0_in.workflow.clone() {
+        .Some(w) => w,
+        .None => return .Err(ActorError.not_found("workflow has not started for actor ${actor_id}")),
+    }
+    if wf0.status == "completed" || wf0.status == "failed" || wf0.status == "cancelled" {
+        return .Ok(wf_history(rec0_in, wf0))
+    }
+    if wf0.until_ms is .Some(until) && now_ms < until {
+        return .Ok(wf_history(rec0_in, wf0))
+    }
+    if wf0.signal_wait.len() > 0u64 {
+        let has_signal: bool = wf_signal_payload(wf0.signals.clone(), wf0.signal_wait.clone()) is .Some(_)
+        if !has_signal {
+            return .Ok(wf_history(rec0_in, wf0))
+        }
+    }
+    let woken_opt: Option<ActorRecord> = if !rec0_in.awake {
+        let wake_rec: ActorRecord = rec0_in.clone()
+        .Some(wake_actor(mut rt.sys, rt.behaviors.clone(), mut wake_rec, wf0.input.clone(), now_ms)?)
+    } else {
+        .None
+    }
+    let rec0: ActorRecord = match woken_opt {
+        .Some(w) => match get_record(rt.sys, actor_type.clone(), actor_id.clone()) { .Some(r) => r, .None => w },
+        .None => rec0_in.clone(),
+    }
+    let mut_wf0: WorkflowRun = match rec0.workflow.clone() {
+        .Some(w) => w,
+        .None => return .Err(ActorError.not_found("workflow has not started for actor ${actor_id}")),
+    }
+    let wf: WorkflowRun = WorkflowRun { until_ms: .None, state: rec0.state.clone(), ..mut_wf0.clone() }
+    let guard: u64 = 0u64
+    let count_attempt: bool = wf.status == "pending" || (wf.status == "sleeping" && wf.error.len() > 0u64)
+    loop {
+        guard = guard + 1u64
+        if guard > 2048u64 {
+            wf.status = "failed"
+            wf.error = "workflow exceeded the replay limit"
+            wf.completed_at_ms = .Some(now_ms)
+            let _ = wf_persist(mut rt, rec0.clone(), wf.clone(), now_ms)?
+            return .Ok(wf_history(rec0, wf))
+        }
+        let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+            .Some(r) => r,
+            .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+        }
+        let actor_ctx: ActorCtx = ActorSystem.hook_context(rt.sys.clone(), actor_type.clone(), actor_id.clone(), "run", wf.input.clone(), now_ms)?
+        let loop_state: str = actor_ctx.state.clone()
+        if count_attempt {
+            wf.attempts = wf.attempts + 1u64
+        }
+        let wfc: WorkflowContext = WorkflowContext {
+            actor: actor_ctx, state_changed: false, workflow: actor_type.clone(), version: wf.version.clone(),
+            input: wf.input.clone(), state: loop_state.clone(), attempt: wf.attempts,
+            now_ms, effects: wf.effects.clone(), pending_effects: [], signals: wf.signals.clone(),
+            consumed_signals: [], checkpoints: wf.checkpoints.clone(), pending_checkpoints: [],
+            park_until: .None, signal_wait: "", steps: [], cancelled: false,
+            current_effect: "", sql_call_index: 0u64, broadcast_call_index: 0u64, schedule_call_index: 0u64, vars_call_index: 0u64,
+            suspended: false, failure: "", retry_after_ms: .None, signal_seq: wf.next_signal_seq,
+        }
+        let hook: fn(mut WorkflowContext) -> Result<str, ActorError> = behavior.run
+        let res: Result<str, ActorError> = hook(mut wfc)
+        let next_state: str = if wfc.state != loop_state { wfc.state.clone() } else { loop_state.clone() }
+        let rec_effects0: ActorRecord = apply_ctx_effects(mut rt.sys, rec.clone(), wfc.actor.clone(), now_ms)
+        let rec_effects: ActorRecord = ActorRecord { state: next_state.clone(), ..rec_effects0.clone() }
+        let next_wf: WorkflowRun = wf.clone()
+        next_wf.effects = wfc.effects.clone()
+        for i in 0..wfc.pending_effects.len() {
+            wf_upsert_effect(mut next_wf, wfc.pending_effects[i].clone())
+        }
+        for i in 0..wfc.pending_checkpoints.len() {
+            wf_upsert_checkpoint(mut next_wf, wfc.pending_checkpoints[i].clone())
+        }
+        for i in 0..wfc.consumed_signals.len() {
+            wf_consume_signal(mut next_wf, wfc.consumed_signals[i].clone())
+        }
+        next_wf.state = next_state.clone()
+        next_wf.until_ms = wfc.park_until
+        next_wf.signal_wait = wfc.signal_wait.clone()
+        let checked_effects: Vec<WorkflowEffect> = []
+        for i in 0..next_wf.effects.len() {
+            let done: WorkflowEffect = wf_execute_sql_effect(next_wf.effects[i].clone())?
+            checked_effects.push(done)
+        }
+        next_wf.effects = checked_effects
+        match res {
+            .Ok(output) => {
+                next_wf.status = "completed"
+                next_wf.output = output.clone()
+                next_wf.error = ""
+                next_wf.until_ms = .None
+                next_wf.signal_wait = ""
+                next_wf.completed_at_ms = .Some(now_ms)
+                let saved: ActorRecord = wf_persist(mut rt, rec_effects.clone(), next_wf.clone(), now_ms)?
+                return .Ok(wf_history(saved, next_wf))
+            },
+            .Err(e) => {
+                if e.code == SUSPEND_CODE || wfc.suspended {
+                    wf = next_wf.clone()
+                    if wfc.park_until is .Some(until) && now_ms < until {
+                        next_wf.status = "sleeping"
+                        next_wf.error = ""
+                        let saved: ActorRecord = wf_persist(mut rt, rec_effects.clone(), next_wf.clone(), now_ms)?
+                        return .Ok(wf_history(saved, next_wf))
+                    }
+                    if wfc.signal_wait.len() > 0u64 && !(wfc.park_until is .Some(_)) {
+                        next_wf.status = "sleeping"
+                        next_wf.error = ""
+                        let saved: ActorRecord = wf_persist(mut rt, rec_effects.clone(), next_wf.clone(), now_ms)?
+                        return .Ok(wf_history(saved, next_wf))
+                    }
+                    if wfc.signal_wait.len() > 0u64 {
+                        let has_sig: bool = wf_signal_payload(next_wf.signals.clone(), wfc.signal_wait.clone()) is .Some(_)
+                        if !has_sig {
+                            next_wf.status = "sleeping"
+                            next_wf.error = ""
+                            let saved: ActorRecord = wf_persist(mut rt, rec_effects.clone(), next_wf.clone(), now_ms)?
+                            return .Ok(wf_history(saved, next_wf))
+                        }
+                    }
+                    next_wf.status = "running"
+                    wf = next_wf
+                    count_attempt = false
+                    continue
+                }
+                next_wf.error = e.message.clone()
+                let can_retry: bool = next_wf.attempts < def.workflow_max_attempts
+                if can_retry {
+                    let shift: u64 = if next_wf.attempts > 20u64 { 20u64 } else { next_wf.attempts }
+                    let mult: u64 = 1u64 << shift
+                    let raw: u64 = if def.workflow_retry_base_ms > std.u64.MAX / mult { std.u64.MAX } else { def.workflow_retry_base_ms * mult }
+                    let delay: u64 = if raw > def.workflow_retry_cap_ms { def.workflow_retry_cap_ms } else { raw }
+                    next_wf.status = "sleeping"
+                    next_wf.until_ms = .Some(if now_ms > std.u64.MAX - delay { std.u64.MAX } else { now_ms + delay })
+                    let saved: ActorRecord = wf_persist(mut rt, rec_effects.clone(), next_wf.clone(), now_ms)?
+                    return .Ok(wf_history(saved, next_wf))
+                }
+                next_wf.status = "failed"
+                next_wf.completed_at_ms = .Some(now_ms)
+                let err_ctx: ActorCtx = ActorSystem.hook_context(rt.sys.clone(), actor_type.clone(), actor_id.clone(), "workflowError", e.message.clone(), now_ms)?
+                err_ctx.state = next_wf.state.clone()
+                let err_hook: fn(mut ActorCtx, str) -> Result<(), ActorError> = behavior.on_workflow_error
+                match err_hook(mut err_ctx, e.message.clone()) {
+                    .Ok(_) => {},
+                    .Err(_) => {},
+                }
+                let saved: ActorRecord = wf_persist(mut rt, rec_effects.clone(), next_wf.clone(), now_ms)?
+                return .Ok(wf_history(saved, next_wf))
+            },
+        }
+    }
+}
+
+/// Deliver a signal to an actor workflow and wake it.
+pub fn ActorRuntime.signal_workflow(mut rt: ActorRuntime, actor_type: str, actor_id: str, signal_id: str, payload: str, now_ms: u64) -> Result<ActorWorkflowHistory, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    ActorSystem.load(mut rt.sys)?
+    let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+    }
+    let wf: WorkflowRun = match rec.workflow.clone() {
+        .Some(w) => w,
+        .None => return .Err(ActorError.not_found("workflow has not started for actor ${actor_id}")),
+    }
+    if wf.status == "completed" || wf.status == "failed" || wf.status == "cancelled" {
+        return .Err(ActorError.conflict("workflow is already finished"))
+    }
+    let seq: u64 = wf.next_signal_seq
+    wf.next_signal_seq = seq + 1u64
+    wf.signals.push(WorkflowSignal { id: signal_id.clone(), payload: payload.clone(), seq })
+    let waiting: bool = wf.signal_wait == signal_id || wf.signal_wait.len() == 0u64
+    if waiting {
+        wf.status = "pending"
+        wf.until_ms = .None
+    }
+    let _saved: ActorRecord = wf_persist(mut rt, rec.clone(), wf.clone(), now_ms)?
+    if waiting {
+        if wf.until_ms is .Some(until) {
+            if now_ms < until {
+                let r: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) { .Some(x) => x, .None => rec };
+                return .Ok(wf_history(r, wf))
+            }
+        }
+        return ActorRuntime.resume_workflow(mut rt, actor_type, actor_id, now_ms)
+    }
+    let r2: ActorRecord = match get_record(rt.sys, actor_type, actor_id) { .Some(x) => x, .None => rec }
+    .Ok(wf_history(r2, wf))
+}
+
+/// Cancel an in-flight workflow.
+pub fn ActorRuntime.cancel_workflow(mut rt: ActorRuntime, actor_type: str, actor_id: str, now_ms: u64) -> Result<ActorWorkflowHistory, ActorError> needs { std.sys.Fs } {
+    ActorSystem.load(mut rt.sys)?
+    let rec: ActorRecord = match get_record(rt.sys, actor_type.clone(), actor_id.clone()) {
+        .Some(r) => r,
+        .None => return .Err(ActorError.not_found("actor not found: ${actor_id}")),
+    }
+    let wf: WorkflowRun = match rec.workflow.clone() {
+        .Some(w) => w,
+        .None => return .Err(ActorError.not_found("workflow has not started for actor ${actor_id}")),
+    }
+    if wf.status == "completed" || wf.status == "failed" {
+        return .Err(ActorError.conflict("workflow is already finished"))
+    }
+    wf.status = "cancelled"
+    wf.error = "cancelled"
+    wf.until_ms = .None
+    wf.signal_wait = ""
+    wf.completed_at_ms = .Some(now_ms)
+    let saved: ActorRecord = wf_persist(mut rt, rec, wf.clone(), now_ms)?
+    .Ok(wf_history(saved, wf))
+}
+
+/// Resume workflows whose sleep or retry deadline is due, and fire due cron jobs.
+pub fn ActorRuntime.tick_workflows(mut rt: ActorRuntime, now_ms: u64) -> Result<Vec<ActorWorkflowHistory>, ActorError> needs { std.sys.Clock, std.sys.Fs } {
+    ActorSystem.load(mut rt.sys)?
+    let out: Vec<ActorWorkflowHistory> = []
+    let pairs: Vec<(str, str)> = []
+    for entry in rt.sys.actors.entries() {
+        let rec: ActorRecord = entry.1.clone()
+        let due: bool = match rec.workflow.clone() {
+            .Some(wf) => {
+                if wf.status == "completed" || wf.status == "failed" || wf.status == "cancelled" {
+                    false
+                } else if wf.signal_wait.len() > 0u64 {
+                    wf_signal_payload(wf.signals.clone(), wf.signal_wait.clone()) is .Some(_)
+                } else {
+                    match wf.until_ms {
+                        .Some(until) => now_ms >= until,
+                        .None => true,
+                    }
+                }
+            },
+            .None => false,
+        }
+        if due {
+            pairs.push((rec.actor_type.clone(), rec.actor_id.clone()))
+        }
+    }
+    for pair in pairs {
+        match ActorRuntime.resume_workflow(mut rt, pair.0.clone(), pair.1.clone(), now_ms) {
+            .Ok(h) => out.push(h),
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(out)
+}

@@ -1,0 +1,743 @@
+namespace durable.actors
+
+fn rt_u64(s: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(s.clone())? } catch {
+        std.Malformed { .. } => fallback,
+        std.Overflow { .. } => fallback,
+    }
+}
+
+fn lc_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "get" {
+        return .Ok("${ctx.state.clone()}|${ctx.vars.clone()}|${ctx.key.len()}")
+    }
+    .Ok(ctx.state.clone())
+}
+
+fn lc_on_migrate(mut ctx: ActorCtx, is_new: bool) -> Result<(), ActorError> {
+    if is_new {
+        ctx.set_state("migrated:new")
+    } else {
+        ctx.set_state("${ctx.state.clone()}:migrated".clone())
+    }
+    .Ok(())
+}
+
+fn lc_on_create(mut ctx: ActorCtx) -> Result<(), ActorError> {
+    ctx.set_state("${ctx.state.clone()}:created:${ctx.input.clone()}".clone())
+    .Ok(())
+}
+
+fn lc_create_vars(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    .Ok("{\"v\":\"${ctx.state.clone()}\"}".clone())
+}
+
+fn lc_on_wake(mut ctx: ActorCtx) -> Result<(), ActorError> {
+    ctx.set_state("${ctx.state.clone()}:woke".clone())
+    .Ok(())
+}
+
+fn lc_on_sleep(mut ctx: ActorCtx) -> Result<(), ActorError> {
+    ctx.set_state("${ctx.state.clone()}:slept".clone())
+    .Ok(())
+}
+
+fn lc_on_destroy(mut ctx: ActorCtx) -> Result<(), ActorError> {
+    ctx.set_state("destroyed")
+    .Ok(())
+}
+
+test "rivet keys and lifecycle hooks run in order across wake and sleep" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let behavior: ActorBehavior = ActorBehavior {
+            on_migrate: lc_on_migrate,
+            on_create: lc_on_create,
+            on_fork: lc_on_create,
+            on_wake: lc_on_wake,
+            on_sleep: lc_on_sleep,
+            on_destroy: lc_on_destroy,
+            ..ActorBehavior.with_create_vars(ActorBehavior.actions(lc_handler), lc_create_vars)
+        }
+        let def: ActorDef = ActorDef { actor_type: "LcActor", initial_state: "init", vars_initial: "{\"v\":\"seed\"}", ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, behavior)?
+        let key: Vec<str> = ["tenant-a", "1"]
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "LcActor", key.clone(), "hello", 100u64)?
+        assert a.actor_id == actor_id_from_key("LcActor", key.clone())
+        let got: ActorCallResult = a.action(mut rt, "get", "", 110u64, CallOptions.default(), lc_handler)?
+        assert got.ok
+        assert std.text.starts_with(got.output.clone(), "migrated:new:created:hello:woke|")
+        assert std.text.ends_with(got.output.clone(), "|2")
+        let slept: ActorView = a.sleep(mut rt, 120u64)?
+        assert !slept.awake
+        let got2: ActorCallResult = a.action(mut rt, "get", "", 130u64, CallOptions.default(), lc_handler)?
+        assert got2.ok
+        assert std.text.contains(got2.output.clone(), "slept:migrated:woke")
+        let destroyed: bool = a.destroy(mut rt, 140u64)?
+        assert destroyed
+        match ActorRuntime.get(mut rt, "LcActor", key) {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+        let again: ActorRef = ActorRuntime.get_or_create(mut rt, "LcActor", ["tenant-a", "1"], "new", 150u64)?
+        let got3: ActorCallResult = again.action(mut rt, "get", "", 160u64, CallOptions.default(), lc_handler)?
+        assert got3.ok && std.text.starts_with(got3.output.clone(), "migrated:new:created:new:woke|")
+    }
+}
+
+fn conc_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "slow" {
+        ctx.sleep(1000u64)?
+        ctx.set_state("slow-done")
+        return .Ok("slow")
+    }
+    if ctx.method == "ping" {
+        let cur: u64 = rt_u64(ctx.state.clone(), 0u64)
+        ctx.set_state("${cur + 1u64}".clone())
+        return .Ok("pong")
+    }
+    .Ok(ctx.state.clone())
+}
+
+test "rivet actor actions run concurrently while another action waits" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "Conc", initial_state: "0", ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior.actions(conc_handler))?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "Conc", [], "", 100u64)?
+        let slow: ActorCallResult = a.action(mut rt, "slow", "", 100u64, CallOptions.default(), conc_handler)?
+        assert slow.status == "waiting"
+        let ping: ActorCallResult = a.action(mut rt, "ping", "", 150u64, CallOptions.default(), conc_handler)?
+        assert ping.ok && ping.output.clone() == "pong"
+        let done: Vec<ActorCallResult> = ActorRuntime.tick(mut rt, 1200u64, conc_handler)?
+        assert done.len() == 1u64 && done[0].ok && done[0].output.clone() == "slow"
+        let view: ActorView = a.view(rt)?
+        assert view.status == "idle"
+    }
+}
+
+fn db_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "exec" {
+        let _ = ActorCtx.db_exec_script(mut ctx, "CREATE TABLE IF NOT EXISTS notes(body TEXT)")?
+        let n: i64 = ActorCtx.db_exec(mut ctx, "INSERT INTO notes(body) VALUES(?)", [SqlValue.text(ctx.input.clone())])?
+        return .Ok("${n}")
+    }
+    if ctx.method == "count" {
+        let n: i64 = ActorCtx.db_scalar_i64(mut ctx, "SELECT COUNT(*) FROM notes", [])?
+        return .Ok("${n}")
+    }
+    .Ok("ok")
+}
+
+test "actor scoped sqlite persists per actor and fork copies it" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_file("/rivet-sql")
+        let def: ActorDef = ActorDef { actor_type: "Note", initial_state: "0", ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior.actions(db_handler))?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "Note", ["n"], "", 10u64)?
+        let one: ActorCallResult = a.action(mut rt, "exec", "hello", 20u64, CallOptions.default(), db_handler)?
+        assert one.ok && one.output.clone() == "1"
+        let two: ActorCallResult = a.action(mut rt, "exec", "world", 30u64, CallOptions.default(), db_handler)?
+        assert two.ok && two.output.clone() == "1"
+        let count: ActorCallResult = a.action(mut rt, "count", "", 40u64, CallOptions.default(), db_handler)?
+        assert count.ok && count.output.clone() == "2"
+        let fork: ActorFork = ActorSystem.fork(mut rt.sys, "Note", a.actor_id.clone(), "n-fork", 50u64)?
+        assert fork.actor_id == "n-fork"
+        let fcount: i64 = actor_scalar_i64("/rivet-sql", "Note", "n-fork", "SELECT COUNT(*) FROM notes", [])?
+        assert fcount == 2i64
+        let _ = ActorRuntime.destroy_actor(mut rt, "Note", a.actor_id.clone(), 60u64)?
+        match actor_scalar_i64("/rivet-sql", "Note", "n-fork", "SELECT COUNT(*) FROM notes", []) {
+            .Ok(n) => assert n == 2i64,
+            .Err(_) => assert false,
+        }
+    }
+}
+
+fn wf_step_loud(input: str) -> Result<str, ActorError> {
+    .Ok("${input.clone()}!".clone())
+}
+
+fn wf_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    let a: str = ctx.step("one", ctx.input.clone(), wf_step_loud)?
+    let b: str = ctx.step("two", a.clone(), wf_step_loud)?
+    ctx.sleep("pause", 1000u64)?
+    let sig: str = ctx.wait_for("approval", "go", .None)?
+    ctx.set_state("approved")
+    .Ok("done:${b}${sig}".clone())
+}
+
+fn wf_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    .Ok(ctx.state.clone())
+}
+
+test "actor workflow replays steps, sleeps, waits for signals and survives restart" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_file("/rivet-wf")
+        let def: ActorDef = ActorDef { actor_type: "Flow", initial_state: "start", workflow: true, workflow_retry_base_ms: 10u64, workflow_retry_cap_ms: 100u64, ..ActorDef.default() }
+        let behavior: ActorBehavior = ActorBehavior { run: wf_run, ..ActorBehavior.actions(wf_handler) }
+        let _ = ActorRuntime.define(mut rt, def, behavior)?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "Flow", ["f1"], "hello", 100u64)?
+        let h1: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "Flow", a.actor_id.clone(), "hello", 100u64)?
+        assert h1.status == "sleeping"
+        assert h1.steps.len() == 3u64
+        let slept_view: ActorView = a.view(rt)?
+        assert slept_view.workflow_status == "sleeping"
+        let hr: ActorWorkflowHistory = ActorRuntime.resume_workflow(mut rt, "Flow", a.actor_id.clone(), 1200u64)?
+        assert hr.status == "sleeping"
+        let hs: ActorWorkflowHistory = ActorRuntime.signal_workflow(mut rt, "Flow", a.actor_id.clone(), "go", "yes", 1300u64)?
+        assert hs.status == "completed"
+        assert hs.output.clone() == "done:hello!!yes"
+        assert hs.state.clone() == "approved"
+        let reopened: ActorRuntime = ActorRuntime.new_file("/rivet-wf")
+        let h2: ActorWorkflowHistory = ActorRuntime.workflow_history(mut reopened, "Flow", a.actor_id.clone())?
+        assert h2.status == "completed" && h2.output.clone() == "done:hello!!yes"
+    }
+}
+
+fn cron_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "hit" {
+        let cur: u64 = rt_u64(ctx.state.clone(), 0u64)
+        ctx.set_state("${cur + 1u64}".clone())
+        return .Ok("hit:${cur + 1u64}".clone())
+    }
+    if ctx.method == "plan" {
+        let _id: str = ctx.schedule_after(500u64, "hit", "")
+        return .Ok("planned")
+    }
+    .Ok(ctx.state.clone())
+}
+
+test "one shot schedules and cron jobs fire with fire info and history" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "Cron", initial_state: "0", ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior.actions(cron_handler))?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "Cron", ["c"], "", 0u64)?
+        let planned: ActorCallResult = a.action(mut rt, "plan", "", 10u64, CallOptions.default(), cron_handler)?
+        assert planned.ok
+        let _job: CronJob = ActorRuntime.cron_every(mut rt, "Cron", a.actor_id.clone(), "every", 60000u64, "hit", "", 0u64)?
+        assert ActorRuntime.cron_list(rt, "Cron", a.actor_id.clone()).len() == 1u64
+        let one_shot: Vec<ActorCallResult> = ActorRuntime.tick(mut rt, 599u64, cron_handler)?
+        assert one_shot.len() == 1u64
+        let fire1: Vec<ActorCallResult> = ActorRuntime.tick(mut rt, 60000u64, cron_handler)?
+        assert fire1.len() == 1u64
+        let hist: Vec<CronRun> = ActorRuntime.cron_history(rt, "Cron", a.actor_id.clone(), "every", 10u64)
+        assert hist.len() == 1u64 && hist[0].result.clone() == "completed"
+        let deleted: bool = ActorRuntime.cron_delete(mut rt, "Cron", a.actor_id.clone(), "every", 60001u64)?
+        assert deleted
+        assert ActorRuntime.cron_get(rt, "Cron", a.actor_id.clone(), "every") is .None
+    }
+}
+
+fn ev_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "emit" {
+        ctx.broadcast("room", "hello")
+        return .Ok("sent")
+    }
+    .Ok(ctx.state.clone())
+}
+
+fn ev_on_event(mut ctx: ActorCtx, event: str, payload: str) -> Result<str, ActorError> {
+    ctx.set_state("${event.clone()}:${payload.clone()}".clone())
+    .Ok("got:${payload.clone()}".clone())
+}
+
+fn ev_connect(mut ctx: ActorCtx, params: str) -> Result<(), ActorError> {
+    ctx.set_state("connected:${params.clone()}".clone())
+    .Ok(())
+}
+
+test "connections, events and connect hooks store per connection queues" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "Room", initial_state: "", events: ["chat"], ..ActorDef.default() }
+        let base: ActorBehavior = ActorBehavior {
+            on_connect: ev_connect,
+            on_before_connect: ev_connect,
+            ..ActorBehavior.with_event_handler(ActorBehavior.actions(ev_handler), ev_on_event)
+        }
+        let _ = ActorRuntime.define(mut rt, def, base)?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "Room", ["r"], "", 10u64)?
+        let conn: ConnectionRecord = ActorRuntime.connect(mut rt, "Room", a.actor_id.clone(), "conn-1", "auth", 20u64)?
+        assert conn.id == "conn-1"
+        let sent: ActorCallResult = a.action(mut rt, "emit", "", 30u64, CallOptions.default(), ev_handler)?
+        assert sent.ok
+        let evs: Vec<EventRecord> = ActorRuntime.events_for(rt, "conn-1")
+        assert evs.len() == 1u64 && evs[0].event.clone() == "room"
+        let got: ActorCallResult = ActorRuntime.deliver_connection_event(mut rt, "conn-1", "chat", "hi", 40u64, ev_handler)?
+        assert got.ok && got.output.clone() == "got:hi"
+        let st: str = a.state(rt)?
+        assert st.clone() == "chat:hi"
+        let closed: bool = ActorRuntime.disconnect(mut rt, "conn-1", 50u64)?
+        assert closed
+        assert ActorRuntime.connections_for(rt, "Room", a.actor_id.clone()).len() == 0u64
+    }
+}
+
+fn state_sleep_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "prepare" {
+        ctx.set_state("prepared")
+        ctx.sleep_ms(1000u64)?
+        ctx.set_state("${ctx.state.clone()}+done".clone())
+        return .Ok(ctx.state.clone())
+    }
+    if ctx.method == "slow" {
+        ctx.set_state("slow")
+        ctx.sleep_ms(1000u64)?
+        ctx.set_state("${ctx.state.clone()}+done".clone())
+        return .Ok(ctx.state.clone())
+    }
+    if ctx.method == "ping" {
+        ctx.set_state("${ctx.state.clone()}+ping".clone())
+        return .Ok(ctx.state.clone())
+    }
+    .Ok(ctx.state.clone())
+}
+
+test "actor state changes before waits persist and concurrent actions keep prior state" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "StatefulWait", initial_state: "init", ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior.actions(state_sleep_handler))?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "StatefulWait", ["one"], "", 50u64)?
+        let prep: ActorCallResult = a.action(mut rt, "prepare", "", 100u64, CallOptions.default(), state_sleep_handler)?
+        assert prep.status == "waiting"
+        assert a.state(rt.clone())? == "prepared"
+        let done: Vec<ActorCallResult> = ActorRuntime.tick(mut rt, 1200u64, state_sleep_handler)?
+        assert done.len() == 1u64 && done[0].ok && done[0].output.clone() == "prepared+done"
+        let b: ActorRef = ActorRuntime.get_or_create(mut rt, "StatefulWait", ["two"], "", 50u64)?
+        let slow: ActorCallResult = b.action(mut rt, "slow", "", 2000u64, CallOptions.default(), state_sleep_handler)?
+        assert slow.status == "waiting"
+        let ping: ActorCallResult = b.action(mut rt, "ping", "", 2050u64, CallOptions.default(), state_sleep_handler)?
+        assert ping.ok && ping.output.clone() == "slow+ping"
+        let done2: Vec<ActorCallResult> = ActorRuntime.tick(mut rt, 3100u64, state_sleep_handler)?
+        assert done2.len() == 1u64 && done2[0].ok && done2[0].output.clone() == "slow+ping+done"
+    }
+}
+
+fn wf_sql_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    ctx.db_exec_script("CREATE TABLE IF NOT EXISTS items(name TEXT)")?
+    let _ = ctx.db_exec("INSERT INTO items(name) VALUES(?)", [SqlValue.text(ctx.input.clone())])?
+    let n: i64 = ctx.db_scalar_i64("SELECT COUNT(*) FROM items", [])?
+    let rows: Vec<Vec<SqlValue>> = ctx.db_query("SELECT name FROM items", [])?
+    ctx.set_state("count=${n}".clone())
+    .Ok("rows:${rows.len()}:${n}".clone())
+}
+
+test "workflow sql effects run once and survive restart" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_file("/rivet-wf-sql")
+        let def: ActorDef = ActorDef { actor_type: "SqlFlow", initial_state: "idle", workflow: true, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior { run: wf_sql_run, ..ActorBehavior.actions(wf_handler) })?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "SqlFlow", ["s1"], "", 10u64)?
+        let h: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "SqlFlow", a.actor_id.clone(), "alpha", 20u64)?
+        if h.status != "completed" || h.output.clone() != "rows:1:1" {
+            assert "${h.status}|${h.error}|${h.output}@#@" == ""
+        }
+        assert h.state.clone() == "count=1"
+        let check: i64 = actor_scalar_i64("/rivet-wf-sql", "SqlFlow", a.actor_id.clone(), "SELECT COUNT(*) FROM items", [])?
+        assert check == 1i64
+        let reopened: ActorRuntime = ActorRuntime.new_file("/rivet-wf-sql")
+        let _ = ActorRuntime.define(mut reopened, ActorDef { actor_type: "SqlFlow", initial_state: "idle", workflow: true, ..ActorDef.default() }, ActorBehavior { run: wf_sql_run, ..ActorBehavior.actions(wf_handler) })?
+        let h2: ActorWorkflowHistory = ActorRuntime.workflow_history(mut reopened, "SqlFlow", a.actor_id.clone())?
+        assert h2.status == "completed" && h2.output.clone() == "rows:1:1"
+        assert actor_scalar_i64("/rivet-wf-sql", "SqlFlow", a.actor_id.clone(), "SELECT COUNT(*) FROM items", [])? == 1i64
+    }
+}
+
+fn wf_fail_always(input: str) -> Result<str, ActorError> {
+    .Err(ActorError.new("boom", "always fails:${input.clone()}".clone()))
+}
+
+fn wf_retry_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    let r: WorkflowTryResult = ctx.try_step("fail", "x", wf_fail_always)?
+    if !r.ok {
+        return .Err(ActorError.new("boom", r.error.clone()))
+    }
+    .Ok("ok")
+}
+
+test "workflow retries respect max attempts and do not rerun failed steps" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "RetryFlow", initial_state: "start", workflow: true, workflow_max_attempts: 2u64, workflow_retry_base_ms: 10u64, workflow_retry_cap_ms: 20u64, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior { run: wf_retry_run, ..ActorBehavior.actions(wf_handler) })?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "RetryFlow", ["r1"], "", 100u64)?
+        let h1: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "RetryFlow", a.actor_id.clone(), "", 100u64)?
+        assert h1.status == "sleeping"
+        let h2: ActorWorkflowHistory = ActorRuntime.resume_workflow(mut rt, "RetryFlow", a.actor_id.clone(), 130u64)?
+        assert h2.status == "failed"
+        assert h2.error.clone() == "always fails:x"
+        assert h2.steps.len() == 1u64 && h2.steps[0].attempts == 1u64
+    }
+}
+
+fn wf_side_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "vars" {
+        return .Ok(ctx.vars.clone())
+    }
+    if ctx.method == "hit" {
+        let cur: u64 = rt_u64(ctx.state.clone(), 0u64)
+        ctx.set_state("${cur + 1u64}".clone())
+        return .Ok("hit")
+    }
+    .Ok(ctx.state.clone())
+}
+
+fn wf_side_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    ctx.broadcast("room", "from-wf")
+    let id: str = ctx.schedule_after(500u64, "hit", "")
+    ctx.set_vars("{\"k\":\"v\"}")
+    let a: str = ctx.step("one", "hello", wf_step_loud)?
+    let b: str = ctx.step("two", a.clone(), wf_step_loud)?
+    .Ok("${b}:${id}".clone())
+}
+
+test "workflow side effects broadcast and schedule run once and vars persist" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "SideFlow", initial_state: "0", workflow: true, events: ["room"], ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior { run: wf_side_run, ..ActorBehavior.actions(wf_side_handler) })?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "SideFlow", ["side"], "", 10u64)?
+        let _conn: ConnectionRecord = ActorRuntime.connect(mut rt, "SideFlow", a.actor_id.clone(), "conn-wf", "", 15u64)?
+        let h: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "SideFlow", a.actor_id.clone(), "", 20u64)?
+        assert h.status == "completed"
+        assert h.steps.len() == 5u64
+        let evs: Vec<EventRecord> = ActorRuntime.events_for(rt.clone(), "conn-wf")
+        assert evs.len() == 1u64 && evs[0].payload.clone() == "from-wf"
+        assert ActorRuntime.scheduled_for(rt.clone(), "SideFlow", a.actor_id.clone()).len() == 1u64
+        let vars: ActorCallResult = a.action(mut rt, "vars", "", 30u64, CallOptions.default(), wf_side_handler)?
+        assert vars.ok && vars.output.clone() == "{\"k\":\"v\"}"
+        let fired: Vec<ActorCallResult> = ActorRuntime.tick(mut rt, 1000u64, wf_side_handler)?
+        assert fired.len() == 1u64
+        assert a.state(rt)? == "1"
+    }
+}
+
+fn wf_signal_timeout_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    let v: str = ctx.wait_for("approval", "go", .Some(5000u64))?
+    .Ok("got:${v}".clone())
+}
+
+test "signal before wait deadline wakes workflow immediately" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "SignalFlow", initial_state: "start", workflow: true, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior { run: wf_signal_timeout_run, ..ActorBehavior.actions(wf_handler) })?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "SignalFlow", ["sig"], "", 10u64)?
+        let h1: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "SignalFlow", a.actor_id.clone(), "", 20u64)?
+        assert h1.status == "sleeping"
+        let h2: ActorWorkflowHistory = ActorRuntime.signal_workflow(mut rt, "SignalFlow", a.actor_id.clone(), "go", "yes", 100u64)?
+        assert h2.status == "completed" && h2.output.clone() == "got:yes"
+    }
+}
+
+fn ro_mutate_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "vars" {
+        ctx.set_vars("{\"v\":99}")
+        return .Ok("ok")
+    }
+    if ctx.method == "vars_value" {
+        return .Ok(ctx.vars.clone())
+    }
+    if ctx.method == "sleep" {
+        ctx.sleep_self()
+        return .Ok("ok")
+    }
+    if ctx.method == "destroy" {
+        ctx.destroy()
+        return .Ok("ok")
+    }
+    if ctx.method == "schedule" {
+        let _ = ctx.schedule_after(100u64, "noop", "")
+        return .Ok("ok")
+    }
+    if ctx.method == "cron" {
+        let _ = ctx.cron_every("job", 60000u64, "noop", "")?
+        return .Ok("ok")
+    }
+    if ctx.method == "event" {
+        ctx.broadcast("ro", "bad")
+        return .Ok("ok")
+    }
+    .Ok(ctx.state.clone())
+}
+
+test "read-only guards block every mutation helper without applying effects" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "Ro", initial_state: "init", vars_initial: "{\"v\":0}", ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior.actions(ro_mutate_handler))?
+        let methods: Vec<str> = ["vars", "sleep", "destroy", "schedule", "cron", "event"]
+        for i in 0..methods.len() {
+            let method: str = methods[i].clone()
+            let now: u64 = 100u64 + i * 20u64
+            let a: ActorRef = ActorRuntime.get_or_create(mut rt, "Ro", [method.clone()], "", now)?
+            let _conn: ConnectionRecord = ActorRuntime.connect(mut rt, "Ro", a.actor_id.clone(), "conn-ro-${i}".clone(), "", now)?
+            let bad: ActorCallResult = a.action(mut rt, method.clone(), "", now, CallOptions.read_only(.None), ro_mutate_handler)?
+            assert !bad.ok && bad.error_code == READ_ONLY_SIDE_EFFECT
+            let blocked: ActorView = a.view(rt.clone())?
+            assert blocked.blocked && blocked.state.clone() == "init" && blocked.awake
+            assert ActorRuntime.events_for(rt.clone(), "conn-ro-${i}".clone()).len() == 0u64
+            assert ActorRuntime.scheduled_for(rt.clone(), "Ro", a.actor_id.clone()).len() == 0u64
+            assert ActorRuntime.cron_list(rt.clone(), "Ro", a.actor_id.clone()).len() == 0u64
+            assert ActorSystem.revert(mut rt.sys, "Ro", a.actor_id.clone(), now + 1u64)?
+            let vars: ActorCallResult = a.action(mut rt, "vars_value", "", now + 2u64, CallOptions.default(), ro_mutate_handler)?
+            assert vars.ok && vars.output.clone() == "{\"v\":0}"
+            let view: ActorView = a.view(rt.clone())?
+            assert view.awake && !view.blocked && view.state.clone() == "init"
+        }
+    }
+}
+
+fn wf_many_waits_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    ctx.sleep("s1", 100u64)?
+    ctx.sleep("s2", 100u64)?
+    ctx.sleep("s3", 100u64)?
+    let sig: str = ctx.wait_for("approval", "go", .None)?
+    .Ok("done:${sig}".clone())
+}
+
+test "workflow sleeps and signals do not use retry attempts" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "ManyWaits", initial_state: "0", workflow: true, workflow_max_attempts: 1u64, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior { run: wf_many_waits_run, ..ActorBehavior.actions(wf_handler) })?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "ManyWaits", ["w"], "", 0u64)?
+        let h0: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "ManyWaits", a.actor_id.clone(), "", 0u64)?
+        assert h0.status == "sleeping"
+        let _ = ActorRuntime.tick_workflows(mut rt, 100u64)?
+        let _ = ActorRuntime.tick_workflows(mut rt, 200u64)?
+        let _ = ActorRuntime.tick_workflows(mut rt, 300u64)?
+        let done: ActorWorkflowHistory = ActorRuntime.signal_workflow(mut rt, "ManyWaits", a.actor_id.clone(), "go", "yes", 300u64)?
+        assert done.status == "completed" && done.output.clone() == "done:yes"
+    }
+}
+
+fn wf_merge_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "bump" {
+        ctx.set_state("${ctx.state.clone()}|action".clone())
+        return .Ok(ctx.state.clone())
+    }
+    .Ok(ctx.state.clone())
+}
+
+fn wf_merge_wake(mut ctx: ActorCtx) -> Result<(), ActorError> {
+    ctx.set_state("${ctx.state.clone()}:woke".clone())
+    .Ok(())
+}
+
+fn wf_merge_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    ctx.sleep("pause", 1000u64)?
+    .Ok("final:${ctx.state.clone()}".clone())
+}
+
+test "workflow resume wakes the actor and keeps action state changes" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let root: str = "/rivet-wf-merge"
+        let rt: ActorRuntime = ActorRuntime.new_file(root.clone())
+        let def: ActorDef = ActorDef { actor_type: "MergeFlow", initial_state: "init", workflow: true, ..ActorDef.default() }
+        let behavior: ActorBehavior = ActorBehavior { on_wake: wf_merge_wake, run: wf_merge_run, ..ActorBehavior.actions(wf_merge_handler) }
+        let _ = ActorRuntime.define(mut rt, def, behavior)?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "MergeFlow", ["m"], "", 10u64)?
+        let h: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "MergeFlow", a.actor_id.clone(), "", 10u64)?
+        assert h.status == "sleeping"
+        let bumped: ActorCallResult = a.action(mut rt, "bump", "", 200u64, CallOptions.default(), wf_merge_handler)?
+        assert bumped.ok && bumped.output.clone() == "init:woke|action"
+        let reopened: ActorRuntime = ActorRuntime.new_file(root.clone())
+        let _ = ActorRuntime.define(mut reopened, ActorDef { actor_type: "MergeFlow", initial_state: "init", workflow: true, ..ActorDef.default() }, ActorBehavior { on_wake: wf_merge_wake, run: wf_merge_run, ..ActorBehavior.actions(wf_merge_handler) })?
+        let done: ActorWorkflowHistory = ActorRuntime.resume_workflow(mut reopened, "MergeFlow", a.actor_id.clone(), 1200u64)?
+        assert done.status == "completed"
+        assert done.output.clone() == "final:init:woke|action:woke"
+        assert done.state.clone() == "init:woke|action:woke"
+    }
+}
+
+fn cron_handler_idle(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    let cur: u64 = rt_u64(ctx.state.clone(), 0u64)
+    ctx.set_state("${cur + 1u64}".clone())
+    .Ok(ctx.state.clone())
+}
+
+test "cron lease recovers after a crash and timezone shifts the schedule" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let zoned: u64 = cron_next_for_expression("0 9 * * *", "UTC+8", 1767225600000u64)
+        assert zoned == 1767229200000u64
+        let utc: u64 = cron_next_for_expression("0 9 * * *", "UTC", 1767225600000u64)
+        assert utc == 1767258000000u64
+        let root: str = "/rivet-cron-lease"
+        let rt: ActorRuntime = ActorRuntime.new_file(root.clone())
+        let def: ActorDef = ActorDef { actor_type: "CronLease", initial_state: "0", ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def.clone(), ActorBehavior.actions(cron_handler_idle))?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "CronLease", ["c"], "", 0u64)?
+        let _job: CronJob = ActorRuntime.cron_every(mut rt, "CronLease", a.actor_id.clone(), "job", 60000u64, "hit", "", 0u64)?
+        let crashed: ActorRecord = match get_record(rt.sys, "CronLease", a.actor_id.clone()) { .Some(r) => r, .None => ActorRecord.new(def.clone(), a.actor_id.clone(), 0u64) }
+        assert crashed.actor_type == "CronLease"
+        for i in 0..crashed.cron_jobs.len() {
+            if crashed.cron_jobs[i].name == "job" {
+                crashed.cron_jobs[i].running = true
+                crashed.cron_jobs[i].last_run_at_ms = 60000u64
+                crashed.cron_jobs[i].run_lease_until_ms = 120000u64
+            }
+        }
+        put_record(mut rt.sys, crashed.clone())
+        ActorRuntime.save(mut rt)?
+        let reopened: ActorRuntime = ActorRuntime.new_file(root.clone())
+        let _ = ActorRuntime.define(mut reopened, def.clone(), ActorBehavior.actions(cron_handler_idle))?
+        let skipped: Vec<ActorCallResult> = ActorRuntime.tick(mut reopened, 61000u64, cron_handler_idle)?
+        assert skipped.len() == 0u64
+        let fired: Vec<ActorCallResult> = ActorRuntime.tick(mut reopened, 120000u64, cron_handler_idle)?
+        assert fired.len() == 1u64
+        let hist: Vec<CronRun> = ActorRuntime.cron_history(reopened.clone(), "CronLease", a.actor_id.clone(), "job", 10u64)
+        assert hist.len() == 1u64
+        match ActorRuntime.cron_get(reopened.clone(), "CronLease", a.actor_id.clone(), "job") {
+            .Some(job) => assert !job.running && job.run_lease_until_ms == 0u64 && job.next_run_at_ms == 180000u64,
+            .None => assert false,
+        }
+    }
+}
+
+fn blocked_control_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "wait_sleep" {
+        ctx.sleep_self()
+        let hook: WebhookHandle = ctx.new_promise("gate")?
+        let v: str = ctx.await_promise(hook.id.clone())?
+        return .Ok(v)
+    }
+    if ctx.method == "wait_destroy" {
+        ctx.destroy()
+        let hook: WebhookHandle = ctx.new_promise("gate")?
+        let v: str = ctx.await_promise(hook.id.clone())?
+        return .Ok(v)
+    }
+    .Ok(ctx.state.clone())
+}
+
+test "sleep and destroy requests wait for the idle boundary" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "Ctrl", initial_state: "0", ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior.actions(blocked_control_handler))?
+        let sleeper: ActorRef = ActorRuntime.get_or_create(mut rt, "Ctrl", ["s"], "", 10u64)?
+        let first: ActorCallResult = sleeper.action(mut rt, "wait_sleep", "", 10u64, CallOptions.default(), blocked_control_handler)?
+        assert first.status == "waiting"
+        assert sleeper.view(rt.clone())?.awake
+        let p1: Vec<PromiseRecord> = ActorSystem.promises_for(rt.sys.clone(), "Ctrl", sleeper.actor_id.clone())
+        assert p1.len() == 1u64
+        let _ = ActorSystem.complete_promise(mut rt.sys, p1[0].id.clone(), "go", 20u64)?
+        let _ = ActorRuntime.tick(mut rt, 20u64, blocked_control_handler)?
+        assert !sleeper.view(rt.clone())?.awake
+        let doomed: ActorRef = ActorRuntime.get_or_create(mut rt, "Ctrl", ["d"], "", 30u64)?
+        let second: ActorCallResult = doomed.action(mut rt, "wait_destroy", "", 30u64, CallOptions.default(), blocked_control_handler)?
+        assert second.status == "waiting"
+        assert doomed.view(rt.clone())?.status == "waiting"
+        let p2: Vec<PromiseRecord> = ActorSystem.promises_for(rt.sys.clone(), "Ctrl", doomed.actor_id.clone())
+        let _ = ActorSystem.complete_promise(mut rt.sys, p2[0].id.clone(), "bye", 40u64)?
+        let _ = ActorRuntime.tick(mut rt, 40u64, blocked_control_handler)?
+        match ActorRuntime.get(mut rt, "Ctrl", ["d"]) {
+            .Ok(_) => assert false,
+            .Err(_) => {},
+        }
+    }
+}
+
+fn cache_state_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    .Ok(ctx.state.clone())
+}
+
+fn cache_connect_hook(mut ctx: ActorCtx, params: str) -> Result<(), ActorError> {
+    let _ = params
+    ctx.set_state("conn")
+    .Ok(())
+}
+
+fn cache_disconnect_hook(mut ctx: ActorCtx, params: str) -> Result<(), ActorError> {
+    let _ = params
+    ctx.set_state("disc")
+    .Ok(())
+}
+
+test "cache clears after connect and disconnect hook mutations" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "Cached", initial_state: "init", ..ActorDef.default() }
+        let behavior: ActorBehavior = ActorBehavior {
+            on_connect: cache_connect_hook,
+            on_disconnect: cache_disconnect_hook,
+            ..ActorBehavior.actions(cache_state_handler)
+        }
+        let _ = ActorRuntime.define(mut rt, def, behavior)?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "Cached", ["c"], "", 10u64)?
+        let c1: ActorCallResult = a.action(mut rt, "get", "", 11u64, CallOptions.read_only(.None), cache_state_handler)?
+        assert c1.output.clone() == "init" && !c1.cached
+        let c2: ActorCallResult = a.action(mut rt, "get", "", 12u64, CallOptions.read_only(.None), cache_state_handler)?
+        assert c2.output.clone() == "init" && c2.cached
+        let _ = ActorRuntime.connect(mut rt, "Cached", a.actor_id.clone(), "conn-cache", "", 20u64)?
+        let c3: ActorCallResult = a.action(mut rt, "get", "", 21u64, CallOptions.read_only(.None), cache_state_handler)?
+        assert c3.output.clone() == "conn" && !c3.cached
+        let _ = ActorRuntime.disconnect(mut rt, "conn-cache", 30u64)?
+        let c4: ActorCallResult = a.action(mut rt, "get", "", 31u64, CallOptions.read_only(.None), cache_state_handler)?
+        assert c4.output.clone() == "disc" && !c4.cached
+    }
+}
+
+fn bundle_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    let n: u64 = rt_u64(ctx.state.clone(), 0u64) + 1u64
+    ctx.set_state("${n}".clone())
+    .Ok("${n}".clone())
+}
+
+test "record bundles, legacy snapshot load, and lazy sqlite fork" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let root: str = "/bundle-actors"
+        let rt: ActorRuntime = ActorRuntime.new_file(root.clone())
+        let def: ActorDef = ActorDef { actor_type: "Bundle", initial_state: "0", ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def.clone(), ActorBehavior.actions(bundle_handler))?
+        let a1: ActorRef = ActorRuntime.get_or_create(mut rt, "Bundle", ["one"], "", 1u64)?
+        let a2: ActorRef = ActorRuntime.get_or_create(mut rt, "Bundle", ["two"], "", 2u64)?
+        let _ = a1.action(mut rt, "tick", "", 3u64, CallOptions.default(), bundle_handler)?
+        let _ = a2.action(mut rt, "tick", "", 4u64, CallOptions.default(), bundle_handler)?
+        assert std.sys.Fs.exists("${root}/meta.json".clone()) ?? false
+        assert std.sys.Fs.exists("${root}/events.json".clone()) ?? false
+        assert !(std.sys.Fs.exists("${root}/actors.json".clone()) ?? false)
+        let p2: str = actor_record_path(root.clone(), "Bundle", a2.actor_id.clone())
+        assert std.sys.Fs.exists(p2.clone()) ?? false
+        let marker_text: str = "not a json record"
+        std.sys.Fs.write_atomic(p2.clone(), std.bytes.of_str(marker_text.clone()).view_of()) ?? ()
+        let _ = a1.action(mut rt, "tick", "", 5u64, CallOptions.default(), bundle_handler)?
+        assert (std.sys.Fs.read_text(p2.clone()) ?? "") == marker_text
+        let mem: ActorSystem = ActorSystem.new_memory()
+        ActorSystem.register(mut mem, def.clone())?
+        let _ = ActorSystem.call(mut mem, "Bundle", "legacy", "tick", "", 1u64, CallOptions.default(), bundle_handler)?
+        let rec: ActorRecord = match get_record(mem, "Bundle", "legacy") { .Some(r) => r, .None => ActorRecord.new(def.clone(), "legacy", 0u64) }
+        assert rec.state == "1"
+        let snap: SystemSnapshot = SystemSnapshot { defs: mem.defs.clone(), actors: [rec.clone()], schedules: [], vars: [], connections: [], events: [], connection_events: [] }
+        let legacy_root: str = "/legacy-actors"
+        std.sys.Fs.make_dir_all(legacy_root.clone()) ?? ()
+        std.sys.Fs.write_atomic("${legacy_root}/actors.json".clone(), std.bytes.of_str(std.json.encode(snap)).view_of()) ?? ()
+        let loaded: ActorSystem = ActorSystem.new_file(legacy_root.clone())
+        ActorSystem.load(mut loaded)?
+        assert ActorSystem.state_of(loaded, "Bundle", "legacy")? == "1"
+        let sql_root: str = "/lazy-fork-sql"
+        let srt: ActorRuntime = ActorRuntime.new_file(sql_root.clone())
+        let sdef: ActorDef = ActorDef { actor_type: "Note", initial_state: "0", ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut srt, sdef, ActorBehavior.actions(db_handler))?
+        let parent: ActorRef = ActorRuntime.get_or_create(mut srt, "Note", ["parent"], "", 1u64)?
+        let _ = parent.action(mut srt, "exec", "hello", 2u64, CallOptions.default(), db_handler)?
+        let fork: ActorFork = ActorSystem.fork(mut srt.sys, "Note", parent.actor_id.clone(), "child", 3u64)?
+        let child_db: str = actor_db_path(sql_root.clone(), "Note", fork.actor_id.clone())
+        let child_marker: str = "${child_db.clone()}.fork".clone()
+        assert (std.sys.Fs.exists(child_marker.clone()) ?? false) && !(std.sys.Fs.exists(child_db.clone()) ?? false)
+        let child_count: i64 = actor_scalar_i64(sql_root.clone(), "Note", fork.actor_id.clone(), "SELECT COUNT(*) FROM notes", [])?
+        assert child_count == 1i64
+        assert (std.sys.Fs.exists(child_db.clone()) ?? false) && !(std.sys.Fs.exists(child_marker.clone()) ?? false)
+        let tx_root: str = "/actor-tx"
+        actor_transaction(tx_root.clone(), "Tx", "t", "CREATE TABLE items(n INTEGER); INSERT INTO items VALUES(1);")?
+        let failed: Result<(), ActorError> = actor_transaction(tx_root.clone(), "Tx", "t", "INSERT INTO items VALUES(2); INSERT INTO missing_table VALUES(3);")
+        assert failed is .Err(_)
+        let total: i64 = actor_scalar_i64(tx_root.clone(), "Tx", "t", "SELECT COUNT(*) FROM items", [])?
+        assert total == 1i64
+        let dispatched: ActorCallResult = ActorRuntime.dispatch(mut rt, "Bundle", a1.actor_id.clone(), "tick", "", 6u64, CallOptions.default())?
+        assert dispatched.ok && dispatched.output.clone() == "3"
+    }
+}

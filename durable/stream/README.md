@@ -294,8 +294,9 @@ grants shown in the root README when you consume it from a workspace.
   left to the embedding server (the `http.App` layer or `HostExchange` is the
   seam).
 - Actor-scoped paths map `/actors/{type}/{id}/streams/{path}` to
-  `actors/{type}/{id}/{path}`. The server does not check that the actor exists
-  or authorize per actor.
+  `actors/{type}/{id}/{path}`. The standalone stream server does not check that
+  the actor exists or authorize per actor. `HostExchange` adds an actor
+  existence check, optional bearer auth, and event projection.
 - `durable.host.HostExchange` shares the exchange with host routes and the
   worker body plan; streams still use the `durable.stream` export functions.
 - TLS is not built in; terminate TLS in front of the server or wrap the

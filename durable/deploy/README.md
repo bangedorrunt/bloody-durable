@@ -74,7 +74,10 @@ uses a generic actor handler (`get`/`state`, `set`, `echo`, `add`, and a
 fallback that stores the input), configures agents, serves `HostExchange` on
 `listen`, and starts `durable.stream.ws_serve(ws_port)` when `ws_port` is not
 zero. With empty `storage`, actor and stream state stay in memory. With a
-path, actors use `<storage>/actors.json` and streams use `<storage>/streams`.
+path, actors and sessions use the actor bundle under `<storage>` (`meta.json`,
+`events.json`, `records/`, `actors/` SQLite) and streams use
+`<storage>/streams`. `serve_app` provides `ToolExecutor.Empty`; custom tools
+need your own host layer.
 
 The HTTP listener binds before the worker and WebSocket tasks start, so a busy
 port returns an error instead of hanging. `serve_app` needs the host services
