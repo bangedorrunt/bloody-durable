@@ -21,11 +21,11 @@ Storage is memory or local files. The pinned source and status live in
 | Lifecycle | `ActorBehavior` hooks, `wake_actor`, `sleep_actor`, `destroy_actor`, `migrate_actor` | [Actors guide: lifecycle hooks](durable-actors.md#lifecycle-hooks) | Hooks are stored Blood functions. `ActorRuntime` runs hook order on create, wake, sleep, destroy, fork, and migrate. |
 | Events, connections, realtime | `connect`, `disconnect`, `deliver_connection_event`, `ctx.broadcast`, `ctx.send_event`, `events_for`; `durable.stream` for SSE and WebSocket | [Actors guide: connections and events](durable-actors.md#connections-events-and-realtime) | Connections and event queues persist. `HostExchange` projects actor events to actor-scoped streams with idempotent `Stream-Seq`. `durable.stream` adds append-only logs, long-poll, SSE, and a WebSocket bridge. |
 | Schedule | `ctx.schedule_after`, `ctx.schedule_at`, `cron_every`, `cron_set`, `ActorRuntime.tick`; cron history and CRUD | [Actors guide: schedules and cron](durable-actors.md#schedules-and-cron) | A scheduler drives time with explicit `now_ms`. Five-field UTC cron and fixed intervals are built in. |
-| SQLite | `ActorCtx.db_*` effects, `WorkflowContext.db_*` effects, `actor_*` helpers, `fork` copies database files | [Actors guide: SQLite](durable-actors.md#sqlite) | Each actor gets `<root>/actors/<type>/<id>.sqlite`. SQL effects record once and replay. No Drizzle ORM or profiling UI. |
-| Workflows | `ActorDef.workflow`, `WorkflowContext`, `start_workflow`, `resume_workflow`, `signal_workflow`, `cancel_workflow`, `tick_workflows`, `workflow_history` | [Workflows guide](durable-workflows.md) | Workflows are actor mode `run`. A host drives due runs with `tick`. The older `durable.workflow` package stays for legacy code. |
+| SQLite | `ActorCtx.db_*` effects, `WorkflowContext.db_*` effects, `actor_*` helpers, `fork` copies database files | [Actors guide: SQLite](durable-actors.md#sqlite) | Each actor gets `<root>/actors/<type>/<id>.sqlite`. Actor SQL effects record once and replay; workflow SQL saves a pending effect before running and is at least once across crashes. No Drizzle ORM or profiling UI. |
+| Workflows | `ActorDef.workflow`, `WorkflowContext`, `start_workflow`, `resume_workflow`, `signal_workflow`, `queue_send`, `cancel_workflow`, `tick_workflows`, `workflow_history`, `workflow_inspect` | [Workflows guide](durable-workflows.md) | Workflows are actor mode `run`. Steps support retries, backoff, and timeouts; effects use scopes and occurrences; queues, join, race, scoped loops, rollback callbacks, progress events, and inspection are included. A host drives due runs with `tick`. The older `durable.workflow` package stays for legacy code. |
 | Fork and phantom calls | `ActorSystem.fork`, `ActorFork`, `CallOptions.phantom_id` | [Actors guide: state and vars](durable-actors.md#state-and-vars) | Fork copies the record, vars, and SQLite files, then wakes the copy with `onFork`. |
 | Testing | `blood test durable.actors`, `examples/rivet_live` | [Testing and verification](testing-and-verification.md) | Blood tests and a live runnable example. No `rivetkit` test harness. |
-| Request handlers, HTTP server, requests | `durable.host.HostExchange`, `durable.stream.DurableStreamsApp` and `DurableStreamsExchange` | [Host services guide](host-services.md) | `HostExchange` serves actor call, view, history, promise, webhook, fork, delete, tick, session, and legacy agent routes. It loads persisted state and ticks on each route. No OpenAPI or custom router layer. |
+| Request handlers, HTTP server, requests | `durable.host.HostExchange`, `durable.stream.DurableStreamsApp` and `DurableStreamsExchange` | [Host services guide](host-services.md) | `HostExchange` serves actor call, view, history, promise, webhook, workflow, queue, fork, delete, tick, session, and legacy agent routes. It loads persisted state, ticks on each route, and drives workflows. Register `HostWorkflowHandler` for workflow code. No OpenAPI or custom router layer. |
 | Authentication, JWT, permissions, CORS | `HostExchange` bearer token (actor, session, and agent routes); actor-scoped stream routes require an existing actor; stream subscription tokens, JWKS, and webhook signatures | [Host services guide](host-services.md) and [Durable streams guide](durable-streams.md#subscriptions-and-webhooks) | The host owns JWT issuance, per-actor policy, CORS, and tenant rules. |
 | Durable agents, agent SDKs, secure code execution, MCP | `durable.host` durable `AgentSession` actors, `ToolExecutor`, session routes, and LLM helpers; actor workflows, streams, and statecharts | [Host services guide](host-services.md#agent-sessions) | Sessions persist actor state, replay request ids, steer, spawn child sessions, mirror turns to SQLite, and project delta/message events. Legacy turns use the Engine journal. No model gateway, sandbox, code generator, MCP client, or token streaming. |
 | Deploy, workers, pools, limits, observability | Build a Blood binary; `durable.deploy` reads a `golem.yaml` subset and writes a local plan; actor history and workflow history | [Getting started](getting-started.md) and [Durable execution guide](durable-execution.md) | No cloud control plane, autoscaling pool, or hosted metrics service. |
@@ -40,7 +40,7 @@ jobs in Blood.
 | --- | --- |
 | Agents | [Host services guide](host-services.md#agent-sessions), [Workflows guide](durable-workflows.md), [XState guide](xstate.md). `durable.host` runs durable sessions with tools, steering, child sessions, and streamed events. |
 | Agent coordination | Actor keys and actions, actor workflows with signals, actor events, and `durable.stream`. No network actor mesh. |
-| Workflows and background jobs | [Workflows guide](durable-workflows.md) and [Recipes](recipes.md). Steps, sleeps, signals, retries, SQL effects, cron, and retry history. |
+| Workflows and background jobs | [Workflows guide](durable-workflows.md) and [Recipes](recipes.md). Steps, per-step retries/backoff/timeouts, sleeps, signals, durable queues, join/race/scoped loops, rollback compensation, SQL effects, progress events, inspection, cron, and retry history. |
 | Realtime and multiplayer | Actor connections and events, `durable.stream` SSE and JSON mode, subscriptions, and the WebSocket bridge. |
 | Human-in-the-loop and webhooks | Workflow signals and waits, actor promises and webhooks, `HostExchange` webhook routes, and HTTP steps in Blood. |
 | Coding agents and sandboxes | No local guide. Run the sandbox outside this library and call it through a durable step. |
@@ -58,10 +58,14 @@ jobs in Blood.
 | Connection and event | `connect`, `disconnect`, `deliver_connection_event`, `ctx.broadcast`, `ctx.send_event`, `events_for` |
 | Schedule and cron | `ctx.schedule_after`, `ctx.schedule_at`, `ActorRuntime.cron_*`, `ActorRuntime.tick` |
 | SQLite | `ctx.db_*`, `WorkflowContext.db_*`, `actor_*`, `fork` |
-| Workflow | `ActorDef.workflow`, `WorkflowContext`, `start_workflow`, `resume_workflow`, `signal_workflow`, `workflow_history` |
-| Durable step and replay | `WorkflowContext.step`, `try_step`, `ActorCtx.durable_step`, `host_call`, SQL effects |
+| Workflow | `ActorDef.workflow`, `WorkflowContext`, `start_workflow`, `resume_workflow`, `signal_workflow`, `queue_send`, `workflow_history`, `workflow_inspect` |
+| Durable step and replay | `WorkflowContext.step`, `step_with`, `try_step`, `try_step_with`, `ActorCtx.durable_step`, `host_call`, SQL effects |
 | Sleep | `WorkflowContext.sleep`, `sleep_until`, `ActorCtx.sleep`, `sleep_ms`, `ActorRuntime.tick` |
 | Signal | `WorkflowContext.wait_for`, `signal_workflow`, `ActorCtx.new_promise`, `await_promise` |
+| Queue | `WorkflowContext.queue_next*`, `ActorRuntime.queue_send`, `ActorCtx.queue_send` |
+| Join, race, loop | `WorkflowContext.join`, `race`, `scoped_loop`, `WorkflowBranch`, `WorkflowLoopAction` |
+| Retry and timeout | `WorkflowStepOptions`, `step_with`, `try_step_with` |
+| Rollback | `WorkflowContext.checkpoint`, `rollback_checkpoint`, `rollback`, `step_rollback` |
 | HTTP request handler | `durable.host.HostExchange`, `durable.stream.DurableStreamsApp` |
 | Agent session | `durable.host.ActorHost` session routes, `AgentSession` actor, `ToolExecutor` |
 | Realtime | `durable.stream` SSE, long-poll, WebSocket, subscriptions; actor events |
@@ -82,8 +86,9 @@ actions, steps, or workflows:
 - **Fork and phantom calls:** `ActorSystem.fork`, `CallOptions.phantom_id`. Fork copies SQLite on first database use.
 - **Read-only cache:** `CallOptions.read_only`, TTL, cache invalidation, and
   side-effect blocking.
-- **Checkpoints and rollback:** actor workflow `checkpoint` and `rollback`;
-  legacy saga rollback in `durable.workflow`.
+- **Checkpoints and rollback:** actor workflow `checkpoint`, `rollback_checkpoint`,
+  `rollback`, and `step_rollback` callbacks; legacy saga rollback in
+  `durable.workflow`.
 - **Streams reader and writer:** `DurableReader`, `DurableWriter`, HTTP
   variants, producer epochs, and gap repair.
 - **Host, deploy, and agent helpers:** `durable.host` HTTP routes, durable

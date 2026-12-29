@@ -158,10 +158,12 @@ the captured expectations with a clear explanation in the change.
   and file recovery.
 - For host tests, use `http.call_exchange` with `ActorHost.New`,
   `HostExchange`, `DurableStreamsShared.New`, `http.Client.Stub`,
-  `ToolExecutor.Empty` (or a test `ToolExecutor` layer), `std.sys.Clock.Test`,
+  `ToolExecutor.Empty` (or a test `ToolExecutor` layer),
+  `HostWorkflowHandler.Empty` (or a test workflow layer), `std.sys.Clock.Test`,
   `std.sys.MemFs`, and `std.tasks.Tasks = std.tasks.Tasks.Deterministic`.
   Cover actor calls, views, history, idempotency, auth,
-  tick/fork/delete, restart reload, webhooks, actor-scoped stream auth and
+  tick/fork/delete, workflow start/resume/signal/queue/history/inspect routes
+  and workflow event projection, restart reload, webhooks, actor-scoped stream auth and
   projection, session replay/divergence/steer/abort/child spawn/SQLite mirror
   repair, bounded history and steer caps, bounded abort slots and flag pruning,
   bounded SQLite turn mirror, multi-batch projection drain, schedule helper

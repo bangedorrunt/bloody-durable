@@ -481,6 +481,51 @@ fn trim_completed(list: Vec<CompletedCall>, max_len: u64) -> Vec<CompletedCall> 
     kept
 }
 
+pub fn emit_actor_event(mut sys: ActorSystem, actor_type: str, actor_id: str, event: str, payload: str, conn_id: Option<str>, now_ms: u64) {
+    let seq: u64 = sys.next_event_seq
+    sys.next_event_seq = seq + 1u64
+    let ev: EventRecord = EventRecord {
+        seq,
+        actor_type: actor_type.clone(),
+        actor_id: actor_id.clone(),
+        event: event.clone(),
+        payload: payload.clone(),
+        conn_id: conn_id.clone(),
+        at_ms: now_ms,
+    }
+    sys.events.push(ev.clone())
+    sys.events = trim_events(sys.events.clone(), MAX_ACTOR_EVENTS)
+    let targets: Vec<str> = []
+    match conn_id.clone() {
+        .Some(cid) => {
+            targets.push(cid.clone())
+            if !std.text.starts_with(event.clone(), "actor.") && !std.text.starts_with(event.clone(), "workflow.") {
+                targets.push("actor:${actor_type}:${actor_id}".clone())
+            }
+        },
+        .None => {
+            if !std.text.starts_with(event.clone(), "workflow.") {
+                for j in 0..sys.connections.len() {
+                    let c: ConnectionRecord = sys.connections[j].clone()
+                    if c.actor_type == actor_type && c.actor_id == actor_id {
+                        targets.push(c.id.clone())
+                    }
+                }
+            }
+        },
+    }
+    for t in 0..targets.len() {
+        let cid: str = targets[t].clone()
+        let existing: Vec<EventRecord> = match sys.connection_events.lookup_str(cid.clone()) {
+            .Some(list) => list.clone(),
+            .None => [],
+        }
+        let next: Vec<EventRecord> = existing.clone()
+        next.push(ev.clone())
+        sys.connection_events.insert(cid, trim_events(next, MAX_CONNECTION_EVENTS))
+    }
+}
+
 fn apply_ctx_effects(mut sys: ActorSystem, rec_in: ActorRecord, ctx: ActorCtx, now_ms: u64) -> ActorRecord {
     let rec: ActorRecord = rec_in.clone()
     if ctx.vars_changed {
@@ -488,46 +533,7 @@ fn apply_ctx_effects(mut sys: ActorSystem, rec_in: ActorRecord, ctx: ActorCtx, n
     }
     for i in 0..ctx.pending_events.len() {
         let emit: EventEmit = ctx.pending_events[i].clone()
-        let seq: u64 = sys.next_event_seq
-        sys.next_event_seq = seq + 1u64
-        let ev: EventRecord = EventRecord {
-            seq,
-            actor_type: rec.actor_type.clone(),
-            actor_id: rec.actor_id.clone(),
-            event: emit.event.clone(),
-            payload: emit.payload.clone(),
-            conn_id: emit.conn_id.clone(),
-            at_ms: now_ms,
-        }
-        sys.events.push(ev.clone())
-        sys.events = trim_events(sys.events.clone(), MAX_ACTOR_EVENTS)
-        let targets: Vec<str> = []
-        match emit.conn_id.clone() {
-            .Some(cid) => {
-                targets.push(cid.clone())
-                if !std.text.starts_with(emit.event.clone(), "actor.") {
-                    targets.push("actor:${rec.actor_type}:${rec.actor_id}".clone())
-                }
-            },
-            .None => {
-                for j in 0..sys.connections.len() {
-                    let c: ConnectionRecord = sys.connections[j].clone()
-                    if c.actor_type == rec.actor_type && c.actor_id == rec.actor_id {
-                        targets.push(c.id.clone())
-                    }
-                }
-            },
-        }
-        for t in 0..targets.len() {
-            let cid: str = targets[t].clone()
-            let existing: Vec<EventRecord> = match sys.connection_events.lookup_str(cid.clone()) {
-                .Some(list) => list.clone(),
-                .None => [],
-            }
-            let next: Vec<EventRecord> = existing.clone()
-            next.push(ev.clone())
-            sys.connection_events.insert(cid, trim_events(next, MAX_CONNECTION_EVENTS))
-        }
+        emit_actor_event(mut sys, rec.actor_type.clone(), rec.actor_id.clone(), emit.event.clone(), emit.payload.clone(), emit.conn_id.clone(), now_ms)
     }
     let max_schedules: u64 = match find_def(sys, rec.actor_type.clone()) {
         .Some(d) => d.options.max_schedules,
@@ -567,6 +573,12 @@ fn apply_ctx_effects(mut sys: ActorSystem, rec_in: ActorRecord, ctx: ActorCtx, n
             rec.cron_jobs.push(mut_job.clone())
         }
     }
+    for i in 0..ctx.pending_queue_messages.len() {
+        if rec.workflow_queues.len() < MAX_WORKFLOW_QUEUE_MESSAGES {
+            rec.workflow_queues.push(ctx.pending_queue_messages[i].clone())
+        }
+    }
+    rec.next_queue_seq = ctx.next_queue_seq
     rec.clone()
 }
 
@@ -836,6 +848,9 @@ fn build_ctx(rec: ActorRecord, active: ActiveCall, sys: ActorSystem) -> ActorCtx
         vars_changed: false,
         pending_schedules: [],
         pending_cron_jobs: [],
+        pending_queue_messages: [],
+        queue_len: rec.workflow_queues.len(),
+        next_queue_seq: rec.next_queue_seq,
         max_schedules,
         schedule_count,
     }

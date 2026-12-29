@@ -64,20 +64,36 @@ without calling `f` again. A changed input for the same name returns a
 divergence error.
 
 `ctx.try_step(name, input, f)` records a failed result as data. It returns
-`WorkflowTryResult { ok, value, error }` instead of failing the run. A replay
-returns the recorded failure without calling `f` again.
+`WorkflowTryResult { ok, value, error, code }` instead of failing the run. A
+replay returns the recorded failure without calling `f` again.
+
+`ctx.step_with(name, input, opts, f)` and `ctx.try_step_with(...)` accept
+`WorkflowStepOptions { max_retries, retry_backoff_base_ms,
+retry_backoff_max_ms, timeout_ms, retry_on_timeout }`. Retry waits park the
+run until the computed wake time. A timeout deadline is fixed from workflow
+`now_ms` and stays fixed on replay. `WorkflowStepOptions.with_retries` and
+`WorkflowStepOptions.with_timeout` build common settings.
 
 For side work, `ctx.db_exec`, `ctx.db_exec_script`, `ctx.db_migrate`,
 `ctx.db_query`, `ctx.db_scalar_i64`, and `ctx.db_scalar_text` record SQL
-effects. Each SQL effect runs once. A replay returns the stored result.
+effects. A replay returns the stored result. The runtime saves a pending SQL
+effect before it runs the statement and saves the result after. A crash
+between those saves repeats the statement, so workflow SQL is at least once;
+write idempotent SQL when a retry matters.
 
 `ctx.broadcast(event, payload)` and `ctx.schedule_after(delay_ms, action,
 input)` record effects too. Each broadcasts once and schedules once across
 replays.
 
-Steps and SQL effects use call counters stored in the workflow context, not
-names inferred from the effect list. This keeps replay stable when a workflow
-adds more calls in later versions.
+Steps, waits, and SQL effects key records by kind, scope, name, and
+occurrence. A loop iteration or branch gets its own scope, so repeated step
+and sleep names do not collide. Sequential calls with the same name get
+increasing occurrences. SQL effects still use per-run call counters stored in
+the workflow context, not names inferred from the effect list. This keeps
+replay stable when a workflow adds more calls in later versions.
+
+Step input, sleep duration or deadline, signal name or timeout, SQL request,
+and queue wait settings reject changes on replay with a divergence error.
 
 ## Sleep and signals
 
@@ -95,6 +111,32 @@ the wait returns `signal_timeout`.
 and resumes the workflow when it waits for that signal. Signals stay on the
 run until the workflow consumes them.
 
+## Queues
+
+`ctx.queue_next(name, queue)` waits for one message from a named actor queue.
+`ctx.queue_next_timeout(name, queue, timeout_ms)` returns `.None` after the
+timeout. `ctx.queue_next_batch(name, queue, max, timeout_ms)` takes up to `max`
+messages. `ctx.queue_next_any(name, queues, timeout_ms)` and
+`ctx.queue_next_batch_any(name, queues, max, timeout_ms)` watch several queues.
+
+The queue belongs to the actor record. `ActorRuntime.queue_send(rt, type, id,
+queue, body, now_ms)` stores a message and wakes a workflow that waits on that
+queue. `queue_send_with` and `start_workflow_with`, `resume_workflow_with`,
+`signal_workflow_with`, and `tick_workflows_with` take a run closure so a host
+can run workflows with its own handler. `ActorCtx.queue_send` adds a message
+from an ordinary action.
+
+## Join, race, and loops
+
+`ctx.join(name, branches)` runs `Vec<WorkflowBranch>` in order and returns
+`Vec<WorkflowBranchResult>`. `WorkflowBranch.new(name, input, run)` makes a
+branch. `ctx.race(name, branches)` returns the first completed
+`WorkflowBranchResult`; losing branches keep their wait state on replay.
+`ctx.scoped_loop(name, max_iterations, body)` calls
+`body(ctx, index) -> Result<WorkflowLoopAction, ActorError>` with a fresh
+effect scope per iteration until the body returns `.Break` or the limit is
+reached. Branches and loop bodies use nested effect scopes.
+
 ## State and vars
 
 `ctx.state` and `ctx.set_state` change workflow state. `ctx.vars` and
@@ -108,8 +150,9 @@ Use version checks to keep old runs compatible after code changes.
 
 `ActorRuntime.tick(rt, now_ms, handler)` calls `ActorSystem.tick` for legacy
 timers and schedules, calls `tick_workflows` for due workflows, and fires due
-cron jobs. `tick_workflows(rt, now_ms)` resumes workflows whose sleep, retry, or
-timeout is due. `resume_workflow` also checks the deadline and signal wait.
+cron jobs. `tick_workflows(rt, now_ms)` resumes workflows whose sleep, retry,
+queue, or signal wait is ready or whose timeout is due. `resume_workflow` also
+checks the deadline, signal wait, and queue messages.
 
 After a restart, create a new `ActorRuntime.new_file(root)`, define the same
 actor defs and behaviors, then call `tick`, `resume_workflow`, or
@@ -127,18 +170,28 @@ Only a real run attempt counts toward the limit. Replay loops after a step,
 SQL effect, or sleep do not use up attempts.
 
 When a run fails and attempts remain, the workflow sleeps until the retry time.
-Only real attempts count; replay after a step, SQL effect, or sleep does not.
 A failed step recorded by `try_step` replays as failed without calling the
 step function again. When attempts are used up, the workflow status becomes
 `failed`, the error text is stored, and `behavior.on_workflow_error` runs with
 the failure message.
 
-## Rollback and checkpoints
+## Rollback and compensation
 
-`ctx.checkpoint(name, input)` records an effect count under a name. `ctx.rollback(name)`
-drops effects recorded after that checkpoint so later code runs them again.
-`ctx.rollback` returns `true` when it finds the checkpoint and `false` otherwise.
+`ctx.checkpoint(name, input)` records an effect count under a name.
+`ctx.rollback_checkpoint(name, input)` is an alias. `ctx.rollback(name)` drops
+effects recorded after that checkpoint, runs recorded compensation callbacks
+for completed rollback steps after the checkpoint in reverse order, and
+returns `true` when it finds the checkpoint. It returns `false` otherwise.
 Checkpoints persist in the actor record.
+
+`ctx.step_rollback(name, input, handler, f)` runs a step and registers
+`handler: fn(str) -> Result<str, ActorError>` for its output. On terminal
+failure the runtime calls every uncompensated rollback handler in reverse
+effect order, records each result as a `compensate` effect with status,
+output, and any error, and appends rollback failure text to the workflow
+error. Callbacks receive only the step output and return an output string;
+they cannot call host services directly. Callbacks stay best effort for
+external systems: the runtime records the result after the callback returns.
 
 The legacy [`durable.workflow`](../../durable/workflow/README.md) package keeps
 the older `WfCtx`, registry, joins, and LIFO saga API over `durable.execution`.
@@ -147,10 +200,23 @@ Use it for existing code. New workflows should use the actor workflow runtime.
 ## History and inspection
 
 `ActorRuntime.workflow_history(rt, type, id)` returns
-`ActorWorkflowHistory { actor_type, actor_id, version, status, input, state,
-output, error, steps }`. Each step has name, kind, status, output, error,
-attempts, and time. Status values are `pending`, `running`, `sleeping`,
-`completed`, `failed`, and `cancelled`.
+`ActorWorkflowHistory` with actor type and id, version, status, input, state,
+output, error, steps, attempts, start and completion times, wait deadline,
+signal wait, queue wait, checkpoints, and queue length. Each step has name,
+kind, status, output, error, attempts, time, input, scope, occurrence,
+until/deadline times, and rollback/compensated flags. Status values are
+`pending`, `running`, `sleeping`, `completed`, `failed`, and `cancelled`.
+`ActorRuntime.workflow_inspect(rt, type, id)` returns `WorkflowInspection`:
+history, pending signals, queued messages, next signal sequence, and rollback
+records.
+
+The runtime emits `workflow.started`, `workflow.step`, `workflow.sleeping`,
+`workflow.queue`, `workflow.completed`, `workflow.failed`, and
+`workflow.cancelled` actor events. Host projection writes them to
+`actors/{type}/{id}/events` and event-named streams such as
+`actors/{type}/{id}/workflow.step`. `workflow.step` payloads carry `name`,
+`kind`, `scope`, `occurrence`, `status`, `attempts`, `error`, `output`,
+`until_ms`, and `at_ms`.
 
 `ActorRef.view(rt)` shows `workflow_status` and `workflow_until_ms`.
 `cancel_workflow(rt, type, id, now_ms)` stops an unfinished run.
@@ -163,14 +229,22 @@ actions to inspect progress, apply admin changes, or return workflow state.
 
 ## Limits
 
-- `run_workflow` is not a hosted worker. A host must call `tick` or
-  `resume_workflow` with time.
+- A host drives time with `tick`, `tick_workflows`, or host tick. There is no
+  hosted worker, dashboard, control plane, JavaScript worker, network actor
+  mesh, JWT issuer, permission cards, WASM sandbox, or measured actor density.
 - A handler replays from the start at each effect and wait. Keep local work
   deterministic and use `step`, SQL effects, or explicit counters for
   external work.
-- There is no hosted dashboard, control plane, or JavaScript worker.
-- Rollback uses the recorded checkpoint counts. It does not undo external side
-  effects that already ran. Record a compensation step for those.
+- Bounds: `MAX_WORKFLOW_EFFECTS` 4096, `MAX_WORKFLOW_REPLAY_STEPS` 8192,
+  `MAX_WORKFLOW_QUEUE_MESSAGES` 4096, `MAX_WORKFLOW_QUEUE_MESSAGE_SIZE`
+  1048576 bytes, `MAX_WORKFLOW_CHECKPOINTS` 256, `MAX_WORKFLOW_BRANCHES` 64,
+  `MAX_WORKFLOW_LOOP_ITERATIONS` 1000000, and `MAX_WORKFLOW_SIGNALS` 256.
+  Older checkpoints are trimmed past 256.
+- Workflow SQL saves a pending effect before execution and a result after. A
+  crash between those saves repeats the statement, so use idempotent SQL.
+- Rollback drops recorded effects and calls callbacks. It does not undo
+  external side effects. Callbacks take only the step output and run in the
+  process.
 
 ## Testing
 
@@ -180,7 +254,10 @@ blood run examples_rivet_live.main
 ```
 
 `rivet_tests.blood` covers workflow steps, sleep, signals, signal deadlines,
-SQL effects, retry attempt counting, state merge at waits, side-effect replay,
-state, vars, and restarts. The live example adds bundle files, lazy SQLite
-fork, transaction, and read-only cache checks.
+queues, join/race/scoped loops, step retries/backoff/timeouts, rollback
+compensation, wait divergence, progress events, inspection, SQL effects,
+retry attempt counting, state merge at waits, side-effect replay, state, vars,
+and restarts. The live example runs a file-backed runtime through queue wake,
+loop scopes, compensation, join/race, progress events, restarts, bundle files,
+lazy SQLite fork, transaction, and read-only cache checks.
 `durable/workflow/verify_tests.blood` covers the legacy workflow engine model.

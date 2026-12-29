@@ -106,7 +106,8 @@ put effects in `durable.actors`.
   `DurableStreamsShared.New` plus `DurableStreamsExchange`, for socket-free
   HTTP tests. For host tests, use `http.call_exchange` with `ActorHost.New`,
   `HostExchange`, `DurableStreamsShared.New`, `http.Client.Stub`,
-  `ToolExecutor.Empty` (or a test `ToolExecutor` layer), `std.sys.Clock.Test`,
+  `ToolExecutor.Empty` (or a test `ToolExecutor` layer),
+  `HostWorkflowHandler.Empty` (or a test workflow layer), `std.sys.Clock.Test`,
   and `std.sys.MemFs`.
 - Preserve existing public API names and error codes unless the task is an
   intentional API change.
@@ -141,6 +142,7 @@ For a focused change, run the package suite first (`blood test xstate`,
 | Using `durable.execution` or legacy `durable.workflow` for new workflows | Use actor workflow mode (`ActorDef.workflow`, `ActorBehavior.run`) |
 | Expecting `tick`, cron, schedules, or workflows to fire without a driver | Call `ActorRuntime.tick` or serve through `HostExchange` / `ActorHost.tick` |
 | Missing `ToolExecutor` when wiring `ActorHost.New` | Provide `ToolExecutor.Empty` for chat or a custom `ToolExecutor` layer |
+| Missing `HostWorkflowHandler` when wiring `ActorHost.New` | Provide `HostWorkflowHandler.Empty` for no workflows or a layer that runs them |
 | Expecting abort to stop an in-flight prompt call | Abort marks the snapshot aborted; run one prompt at a time or add cooperative checks in your tools |
 | Calling a step effect again on retry | Use `ctx.step` / `run_effect`; replay returns the recorded result |
 | Reading the wall clock inside an engine | Pass `now_ms` from the caller |

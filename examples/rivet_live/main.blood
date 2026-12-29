@@ -44,6 +44,75 @@ fn flow_run(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.acto
     .Ok("done:${item}:${decision}:${n}".clone())
 }
 
+fn double_step(input: str) -> Result<str, durable.actors.ActorError> {
+    let n: u64 = parse_u64(input, 0u64)
+    .Ok("${n * 2u64}".clone())
+}
+
+fn charge_step(input: str) -> Result<str, durable.actors.ActorError> {
+    .Ok("charged:${input}".clone())
+}
+
+fn refund_cb(output: str) -> Result<str, durable.actors.ActorError> {
+    .Ok("refunded:${output}".clone())
+}
+
+fn fail_step(input: str) -> Result<str, durable.actors.ActorError> {
+    .Err(durable.actors.ActorError.new("boom", "failed:${input}".clone()))
+}
+
+fn pipeline_loop_body(mut ctx: durable.actors.WorkflowContext, i: u64) -> Result<durable.actors.WorkflowLoopAction, durable.actors.ActorError> {
+    let _v: str = ctx.step("double", "${i}".clone(), double_step)?
+    if i >= 2u64 { .Ok(.Break) } else { .Ok(.Continue) }
+}
+
+fn pipeline_run(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.actors.ActorError> {
+    let _ = ctx.checkpoint("start", "")
+    ctx.scoped_loop("loop", 10u64, pipeline_loop_body)?
+    let _ = ctx.step_rollback("charge", "payment", refund_cb, charge_step)?
+    let got: Option<durable.actors.WorkflowQueueMessage> = ctx.queue_next("next", "jobs")?
+    match got {
+        .Some(m) => .Ok("pipeline:${m.body}".clone()),
+        .None => .Ok("pipeline:none"),
+    }
+}
+
+fn compensation_run(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.actors.ActorError> {
+    let _ = ctx.checkpoint("before", "")
+    let _ = ctx.step_rollback("charge", "order-7", refund_cb, charge_step)?
+    let _ = ctx.step("fail", "x", fail_step)?
+    .Ok("unreachable")
+}
+
+fn branch_work(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.actors.ActorError> {
+    let v: str = ctx.step("work", ctx.input.clone(), upper_step)?
+    .Ok("${ctx.input}:${v}".clone())
+}
+
+fn slow_branch(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.actors.ActorError> {
+    ctx.sleep("nap", 500u64)?
+    .Ok("slow")
+}
+
+fn fast_branch(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.actors.ActorError> {
+    ctx.sleep("nap", 50u64)?
+    .Ok("fast")
+}
+
+fn branch_run(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.actors.ActorError> {
+    let branches_a: Vec<durable.actors.WorkflowBranch> = [
+        durable.actors.WorkflowBranch.new("a", "a", branch_work),
+        durable.actors.WorkflowBranch.new("b", "b", branch_work),
+    ]
+    let joined: Vec<durable.actors.WorkflowBranchResult> = ctx.join("join", branches_a)?
+    let branches_b: Vec<durable.actors.WorkflowBranch> = [
+        durable.actors.WorkflowBranch.new("slow", "", slow_branch),
+        durable.actors.WorkflowBranch.new("fast", "", fast_branch),
+    ]
+    let winner: durable.actors.WorkflowBranchResult = ctx.race("race", branches_b)?
+    .Ok("${joined[0].output}|${joined[1].output}|${winner.name}:${winner.output}".clone())
+}
+
 fn define_all(mut rt: durable.actors.ActorRuntime) -> Result<(), durable.actors.ActorError> needs { std.sys.Fs } {
     let greet_def: durable.actors.ActorDef = durable.actors.ActorDef {
         actor_type: "Greeter", initial_state: "0", ..durable.actors.ActorDef.default()
@@ -56,7 +125,19 @@ fn define_all(mut rt: durable.actors.ActorRuntime) -> Result<(), durable.actors.
     let flow_behavior: durable.actors.ActorBehavior = durable.actors.ActorBehavior {
         run: flow_run, ..durable.actors.ActorBehavior.actions(flow_handler)
     }
-    durable.actors.ActorRuntime.define(mut rt, flow_def, flow_behavior)
+    durable.actors.ActorRuntime.define(mut rt, flow_def, flow_behavior)?
+    let pipe_def: durable.actors.ActorDef = durable.actors.ActorDef {
+        actor_type: "Pipeline", initial_state: "idle", workflow: true, ..durable.actors.ActorDef.default()
+    }
+    let _ = durable.actors.ActorRuntime.define(mut rt, pipe_def, durable.actors.ActorBehavior { run: pipeline_run, ..durable.actors.ActorBehavior.actions(flow_handler) })?
+    let comp_def: durable.actors.ActorDef = durable.actors.ActorDef {
+        actor_type: "CompFlow", initial_state: "idle", workflow: true, workflow_max_attempts: 1u64, ..durable.actors.ActorDef.default()
+    }
+    let _ = durable.actors.ActorRuntime.define(mut rt, comp_def, durable.actors.ActorBehavior { run: compensation_run, ..durable.actors.ActorBehavior.actions(flow_handler) })?
+    let branch_def: durable.actors.ActorDef = durable.actors.ActorDef {
+        actor_type: "BranchFlow", initial_state: "idle", workflow: true, ..durable.actors.ActorDef.default()
+    }
+    durable.actors.ActorRuntime.define(mut rt, branch_def, durable.actors.ActorBehavior { run: branch_run, ..durable.actors.ActorBehavior.actions(flow_handler) })
 }
 
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, durable.actors.ActorError } {
@@ -103,11 +184,67 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys
     assert done.state.clone() == "approved:yes"
     std.sys.Stdio.eprintln("4. signal: workflow=${done.status}, output=${done.output.clone()}, state=${done.state.clone()}")
 
+    let pipe: durable.actors.ActorRef = durable.actors.ActorRuntime.get_or_create(
+        mut reopened, "Pipeline", ["queue"], "", 63000u64)?
+    let p1: durable.actors.ActorWorkflowHistory = durable.actors.ActorRuntime.start_workflow(
+        mut reopened, "Pipeline", pipe.actor_id.clone(), "", 63000u64)?
+    assert p1.status == "sleeping" && p1.queue_wait.len() == 1u64 && p1.steps.len() == 5u64
+    let p_insp: durable.actors.WorkflowInspection = durable.actors.ActorRuntime.workflow_inspect(
+        mut reopened, "Pipeline", pipe.actor_id.clone())?
+    assert p_insp.queue.len() == 0u64 && p_insp.history.status == "sleeping"
+    let _qmsg: durable.actors.WorkflowQueueMessage = durable.actors.ActorRuntime.queue_send(
+        mut reopened, "Pipeline", pipe.actor_id.clone(), "jobs", "go", 64000u64)?
+    let p2: durable.actors.ActorWorkflowHistory = durable.actors.ActorRuntime.workflow_history(
+        mut reopened, "Pipeline", pipe.actor_id.clone())?
+    assert p2.status == "completed" && p2.output.clone() == "pipeline:go" && p2.queue_len == 0u64
+    assert p2.steps[0].scope != p2.steps[1].scope
+    std.sys.Stdio.eprintln("5. queue + loop: pipeline=${p2.status}, output=${p2.output.clone()}, steps=${p2.steps.len()}")
+
+    let comp: durable.actors.ActorRef = durable.actors.ActorRuntime.get_or_create(
+        mut reopened, "CompFlow", ["refund"], "", 65000u64)?
+    let c1: durable.actors.ActorWorkflowHistory = durable.actors.ActorRuntime.start_workflow(
+        mut reopened, "CompFlow", comp.actor_id.clone(), "", 65000u64)?
+    assert c1.status == "failed" && c1.error.clone() == "failed:x"
+    let refund_found: bool = false
+    for i in 0..c1.steps.len() {
+        if c1.steps[i].kind == "compensate" {
+            assert c1.steps[i].output.clone() == "refunded:charged:order-7"
+            refund_found = true
+        }
+    }
+    assert refund_found
+    std.sys.Stdio.eprintln("6. compensation: workflow=${c1.status}, steps=${c1.steps.len()}, refund recorded")
+
+    let branch_actor: durable.actors.ActorRef = durable.actors.ActorRuntime.get_or_create(
+        mut reopened, "BranchFlow", ["race"], "", 66000u64)?
+    let b1: durable.actors.ActorWorkflowHistory = durable.actors.ActorRuntime.start_workflow(
+        mut reopened, "BranchFlow", branch_actor.actor_id.clone(), "", 66000u64)?
+    assert b1.status == "sleeping" && b1.until_ms is .Some(66050u64)
+    let ticked_wf: Vec<durable.actors.ActorWorkflowHistory> = durable.actors.ActorRuntime.tick_workflows(
+        mut reopened, 66100u64)?
+    assert ticked_wf.len() == 1u64 && ticked_wf[0].status == "completed"
+    assert ticked_wf[0].output.clone() == "a:A|b:B|fast:fast"
+    std.sys.Stdio.eprintln("7. join + race: workflow=${ticked_wf[0].status}, output=${ticked_wf[0].output.clone()}")
+
     let final_rt: durable.actors.ActorRuntime = durable.actors.ActorRuntime.new_file(ROOT)
     define_all(mut final_rt)?
     let hist: durable.actors.ActorWorkflowHistory = durable.actors.ActorRuntime.workflow_history(
         mut final_rt, "Flow", flow.actor_id.clone())?
     assert hist.status == "completed"
+    let p_hist: durable.actors.ActorWorkflowHistory = durable.actors.ActorRuntime.workflow_history(
+        mut final_rt, "Pipeline", pipe.actor_id.clone())?
+    assert p_hist.status == "completed" && p_hist.output.clone() == "pipeline:go"
+    let b_hist: durable.actors.ActorWorkflowHistory = durable.actors.ActorRuntime.workflow_history(
+        mut final_rt, "BranchFlow", branch_actor.actor_id.clone())?
+    assert b_hist.status == "completed" && b_hist.output.clone() == "a:A|b:B|fast:fast"
+    let progress_events: u64 = 0u64
+    for i in 0..final_rt.sys.events.len() {
+        let ev: durable.actors.EventRecord = final_rt.sys.events[i].clone()
+        if ev.actor_id == pipe.actor_id.clone() && ev.event == "workflow.step" {
+            progress_events = progress_events + 1u64
+        }
+    }
+    assert progress_events >= 5u64
     let rows: i64 = durable.actors.actor_scalar_i64(
         ROOT.clone(), "Flow", flow.actor_id.clone(), "SELECT COUNT(*) FROM notes", [])?
     assert rows == 1i64
@@ -120,7 +257,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys
         flow.clone(), mut final_rt, "state", "", 63000u64,
         durable.actors.CallOptions.default(), flow_handler)?
     assert flow_state.ok && std.text.contains(flow_state.output.clone(), "approved:yes")
-    std.sys.Stdio.eprintln("5. restart check: sqlite rows=${rows}, events=${events.len()}, cron runs=${cron_runs.len()}, actor state=${flow_state.output.clone()}")
+    std.sys.Stdio.eprintln("8. restart check: sqlite rows=${rows}, events=${events.len()}, cron runs=${cron_runs.len()}, lineage events=${progress_events}, actor state=${flow_state.output.clone()}")
 
     assert std.sys.Fs.exists("${ROOT}/meta.json".clone()) ?? false
     assert std.sys.Fs.exists("${ROOT}/events.json".clone()) ?? false
@@ -153,6 +290,6 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys
         flow.clone(), mut final_rt, "state", "", 65010u64,
         durable.actors.CallOptions.read_only(.Some(60000u64)), flow_handler)?
     assert c1.ok && !c1.cached && c2.ok && c2.cached
-    std.sys.Stdio.eprintln("6. bundles + fork: lazy db copied=${fork_rows}, fork rows=${fork_after}, original rows=${original_after}, fork state=${fork_view.state.clone()}, read-only cache=${c2.cached}")
+    std.sys.Stdio.eprintln("9. bundles + fork: lazy db copied=${fork_rows}, fork rows=${fork_after}, original rows=${original_after}, fork state=${fork_view.state.clone()}, read-only cache=${c2.cached}")
     std.sys.Stdio.eprintln("ok: rivet live test passed")
 }

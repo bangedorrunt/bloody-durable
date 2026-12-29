@@ -76,8 +76,9 @@ fallback that stores the input), configures agents, serves `HostExchange` on
 zero. With empty `storage`, actor and stream state stay in memory. With a
 path, actors and sessions use the actor bundle under `<storage>` (`meta.json`,
 `events.json`, `records/`, `actors/` SQLite) and streams use
-`<storage>/streams`. `serve_app` provides `ToolExecutor.Empty`; custom tools
-need your own host layer.
+`<storage>/streams`. `serve_app` provides `ToolExecutor.Empty` and
+`HostWorkflowHandler.Empty`; custom tools and workflow actors need your own
+host layers.
 
 The HTTP listener binds before the worker and WebSocket tasks start, so a busy
 port returns an error instead of hanging. `serve_app` needs the host services

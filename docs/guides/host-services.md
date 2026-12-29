@@ -39,6 +39,7 @@ provide {
     http.DnsLookup,
     AppHandler,
     durable.host.ToolExecutor.Empty,
+    durable.host.HostWorkflowHandler.Empty,
     durable.stream.DurableStreamsShared.New("", seed, base.clone()),
     durable.stream.DurableStreamsWorker,
     durable.host.ActorHost.New("/var/lib/app", base, [], .None),
@@ -73,17 +74,23 @@ provide {
 `ActorHost.New(root, base_url, agents, auth_token)` keeps state in memory when
 `root` is empty. With a root, actors and sessions use the actor bundle
 (`meta.json`, `events.json`, `records/`, and `actors/` SQLite files), and agent
-journals live in `<root>/agents`. `ActorHost.New` needs a `ToolExecutor` layer
-and `std.tasks.Tasks`; use `ToolExecutor.Empty` for chat-only agents. Provide
+journals live in `<root>/agents`. `ActorHost.New` needs `HostHandler`,
+`HostWorkflowHandler`, `ToolExecutor`, and `std.tasks.Tasks`. Use
+`HostWorkflowHandler.Empty` when no workflow actors are registered, or a layer
+that implements `run(mut ctx: WorkflowContext)`. Use `ToolExecutor.Empty` for
+chat-only agents. Provide
 `PoolTasks` (or another scheduler with `width() > 1`) so `/abort` can cancel an
 in-flight model HTTP call. `auth_token` is `.None`
 or `.Some(token)`. A set token requires `Authorization: Bearer <token>` on
 `/actors/*` routes, session routes, and `/agents/*` routes. Webhook routes use
 the unguessable promise id instead.
 
-`HostExchange` calls `ActorHost.tick` before each host route. The host also
-exposes `POST /__host/tick` for an explicit scheduler loop. Read routes load
-persisted state first, so views and session snapshots survive a restart.
+`HostExchange` calls `ActorHost.tick` before each host route. Host tick drives
+legacy timers, schedules, cron jobs, and due workflows. The host also exposes
+`POST /__host/tick` for an explicit scheduler loop. Read routes load persisted
+state first, so views, workflow history, and session snapshots survive a
+restart. Workflow progress events project to actor streams under
+`actors/{type}/{id}/events` and event-named paths such as `workflow.step`.
 `ActorHost.pending_events` and `mark_events_projected` own the stream
 projection cursor.
 
@@ -97,7 +104,14 @@ projection cursor.
 | `GET /actors/{type}/{id}/promises` | Return the actor's `PromiseRecord` list, including webhook URLs. |
 | `POST /webhooks/{name}/{promise_id}` | Complete a promise with the request body, resume the waiting actor, and return `{ "completed": true, "results": [...] }`. `404` when the promise id is unknown. |
 | `GET /webhooks/{name}/{promise_id}` | Return the promise record or `404`. |
-| `POST /__host/tick` | Run `ActorHost.tick` at the current time and return counts. |
+| `POST /__host/tick` | Run `ActorHost.tick` at the current time and return counts; also resumes due workflows. |
+| `POST /actors/{type}/{id}/workflow` | Start or resume a workflow with the request body as input. Returns `ActorWorkflowHistory`. |
+| `POST /actors/{type}/{id}/workflow/resume` | Resume a due or ready workflow. |
+| `GET /actors/{type}/{id}/workflow` | Return `ActorWorkflowHistory` or `404`. |
+| `GET /actors/{type}/{id}/workflow/inspect` | Return `WorkflowInspection` with history, signals, queue, and rollback data. |
+| `POST /actors/{type}/{id}/workflow/signals/{signal_id}` | Deliver a signal with the request body as payload and wake the workflow. |
+| `POST /actors/{type}/{id}/workflow/cancel` | Cancel an unfinished workflow. |
+| `POST /actors/{type}/{id}/queues/{queue}` | Store a workflow queue message and wake a waiting workflow. Returns `202` with `WorkflowQueueMessage`. |
 | `POST /actors/{type}/{id}/fork` | Fork the actor to the requested id or a generated phantom id. |
 | `DELETE /actors/{type}/{id}` | Delete the actor record and its SQLite files. |
 | `POST /agents/{agent_id}/runs/{run_id}/turns/{turn}` | Run or replay one legacy agent turn. The body is the user message. |

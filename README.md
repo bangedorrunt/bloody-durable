@@ -37,8 +37,9 @@ schedules, promises, and SQLite belong to that actor.
 function. The workflow shares the actor key, state, actions, SQLite, events,
 and schedules.
 - **Host:** an HTTP seam around `ActorSystem`. `HostExchange` calls your
-handler, runs `tick`, serves session routes, and projects actor events into
-streams. Wire a `ToolExecutor` layer for session tools.
+`HostHandler`, runs `tick`, serves actor workflow, queue, and session routes,
+and projects actor events into streams. Wire a `HostWorkflowHandler` layer for
+workflow code and a `ToolExecutor` layer for session tools.
 - **Agent session:** an actor (`AgentSession`) that stores the turn history,
 replays request ids, runs the model and tool loop, and broadcasts delta and
 message events to actor streams. Child sessions are separate actors linked
@@ -53,6 +54,7 @@ actor workflow mode.
 ## Documentation
 
 - [Documentation hub](docs/README.md) — all guides and references.
+- [Changelog](CHANGELOG.md) — release history.
 - [Getting started](docs/guides/getting-started.md) — install, run the
   workspace, and choose a package.
 - [Golden-path example](examples/golden_path/README.md) — one actor with
@@ -112,8 +114,10 @@ manifest, and CLI are documented in [`durable/deploy`](durable/deploy/README.md)
 Rivet Actors and Workflows in one runtime on plain Blood handlers.
 `ActorRuntime` adds keys, parallel actions, lifecycle hooks, connections,
 events, one-shot schedules, five-field UTC cron, per-actor SQLite effects,
-and actor workflows with steps, sleeps, signals, retries, SQL effects, and
-history. Golem complements add idempotency keys, read-only caches with TTL,
+and actor workflows with steps, per-step retries/backoff/timeouts, sleeps,
+signals, durable queues, join/race/scoped loops, rollback callbacks, SQL
+effects, progress events, inspection, and history. Golem complements add
+idempotency keys, read-only caches with TTL,
 promises and webhook URLs, snapshots, update by snapshot or replay, revert,
 fork with `phantom_id` routing, sqlite file copy, and retry policies. The
 legacy `ActorSystem` core keeps single-call FIFO queues and direct oplog
@@ -170,12 +174,15 @@ bumps, sequence-gap repair and bounded retries.
 ### durable.host
 
 An in-process HTTP host on `http.Exchange`: `ActorHost.New` holds actor state,
-sessions, and agent journals; `HostExchange` serves `POST /actors/{type}/{id}/call/{method}`,
+sessions, and agent journals and needs a `HostWorkflowHandler` layer; `HostExchange` serves `POST /actors/{type}/{id}/call/{method}`,
 `GET /actors/{type}/{id}` and `/history` and `/promises`,
-`POST /actors/{type}/{id}/fork`, `DELETE /actors/{type}/{id}`,
-`GET/POST /webhooks/{name}/{promise_id}`, and the legacy agent run routes.
+`POST /actors/{type}/{id}/fork`, `DELETE /actors/{type}/{id}`, workflow
+routes (`/workflow`, `/workflow/resume`, `/workflow/inspect`,
+`/workflow/signals/{signal_id}`, `/workflow/cancel`, and
+`/queues/{queue}`), `GET/POST /webhooks/{name}/{promise_id}`, and the legacy
+agent run routes. `HostWorkflowHandler` supplies workflow code.
 `ActorHost.tick`, `pending_events`, and `mark_events_projected` own
-host-driven time and event projection. Sessions use
+host-driven time, workflow ticks, and event projection. Sessions use
 `POST /agents/{agent_id}/sessions/{session_id}/prompt` (`Idempotency-Key`
 replays the turn), `/steer`, `/abort`, `/children`, and
 `GET /agents/{agent_id}/sessions/{session_id}`. A `ToolExecutor` layer
@@ -283,7 +290,7 @@ plane, JavaScript runtime, or network actor mesh.
   topics translated to these Blood APIs.
 - [Golem mapping](docs/guides/golem-mapping.md) — Golem 1.6 / Blood for Golem
   docs mapped to actors, stream reader/writer, workflows, and host seams.
-- [Upstream docs parity](docs/guides/upstream-parity.md) — all 25 tracked
+- [Upstream docs parity](docs/guides/upstream-parity.md) — all 33 tracked
   surfaces, status values, upstream guide links, and known gaps.
 - [`parity`](parity/README.md) — versioned sync contract for Golem, Rivet
   Actors, Durable Streams, and XState. The contract lives in
@@ -293,7 +300,7 @@ plane, JavaScript runtime, or network actor mesh.
 
 ## Verification
 
-All 534 workspace tests pass. Each package has `pkg/verify` models with conformance
+All 540 workspace tests pass. Each package has `pkg/verify` models with conformance
 SUTs over the real implementation, broken SUTs, planted-bug mutation gates (`verify.breaks`),
 honest survives, and property tests:
 

@@ -40,6 +40,33 @@ pub fn ActorCtx.send_event(mut ctx: ActorCtx, conn_id: str, event: str, payload:
     ctx.side_effects = ctx.side_effects + 1u64
 }
 
+/// Enqueue one named workflow queue message. Returns `refused` when the queue is full.
+pub fn ActorCtx.queue_send(mut ctx: ActorCtx, queue: str, body: str) -> Result<WorkflowQueueMessage, ActorError> {
+    ActorCtx.assert_no_read_only_side_effect(ctx.clone())?
+    if queue.len() == 0u64 {
+        return .Err(ActorError.bad_value("queue name is required"))
+    }
+    if body.len() > MAX_WORKFLOW_QUEUE_MESSAGE_SIZE {
+        return .Err(ActorError.refused("queue message exceeds max_queue_message_size"))
+    }
+    if ctx.queue_len + ctx.pending_queue_messages.len() >= MAX_WORKFLOW_QUEUE_MESSAGES {
+        return .Err(ActorError.refused("workflow queue is full"))
+    }
+    let idx: u64 = ctx.pending_queue_messages.len()
+    let id: str = opaque_id("q", [ctx.actor_type.clone(), ctx.actor_id.clone(), queue.clone(), ctx.call_key.clone(), "${idx}"])
+    let msg: WorkflowQueueMessage = WorkflowQueueMessage {
+        id,
+        queue: queue.clone(),
+        body: body.clone(),
+        seq: ctx.next_queue_seq,
+        enqueued_at_ms: ctx.now_ms,
+    }
+    ctx.next_queue_seq = ctx.next_queue_seq + 1u64
+    ctx.pending_queue_messages.push(msg.clone())
+    ctx.side_effects = ctx.side_effects + 1u64
+    .Ok(msg)
+}
+
 /// Request actor sleep for the next idle boundary.
 pub fn ActorCtx.sleep_self(mut ctx: ActorCtx) {
     ctx.sleep_requested = true

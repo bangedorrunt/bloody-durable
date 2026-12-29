@@ -11,6 +11,13 @@ const ACTOR_PROMISES_ROUTE: u32 = 108u32
 const TICK_ROUTE: u32 = 109u32
 const ACTOR_FORK_ROUTE: u32 = 110u32
 const ACTOR_DELETE_ROUTE: u32 = 111u32
+const WORKFLOW_START_ROUTE: u32 = 117u32
+const WORKFLOW_RESUME_ROUTE: u32 = 118u32
+const WORKFLOW_HISTORY_ROUTE: u32 = 119u32
+const WORKFLOW_INSPECT_ROUTE: u32 = 120u32
+const WORKFLOW_SIGNAL_ROUTE: u32 = 121u32
+const WORKFLOW_CANCEL_ROUTE: u32 = 122u32
+const WORKFLOW_QUEUE_SEND_ROUTE: u32 = 123u32
 
 @derive(std.Json)
 struct ProjectedActorEvent {
@@ -281,6 +288,102 @@ fn handle_actor_fork(mut req: http.Request, now_ms: u64) -> http.Response needs 
     }
 }
 
+fn handle_workflow_start(req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let actor_type: str = host_param(req, 0u64)
+    let actor_id: str = host_param(req, 1u64)
+    let input: str = std.text.from_utf8_lossy(req.body_bytes())
+    match ActorHost.workflow_start(actor_type, actor_id, input, now_ms) {
+        .Ok(h) => http.Response.json(200u16, h).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_workflow_resume(req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let actor_type: str = host_param(req, 0u64)
+    let actor_id: str = host_param(req, 1u64)
+    match ActorHost.workflow_resume(actor_type, actor_id, now_ms) {
+        .Ok(h) => http.Response.json(200u16, h).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_workflow_history(req: http.Request) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let actor_type: str = host_param(req, 0u64)
+    let actor_id: str = host_param(req, 1u64)
+    match ActorHost.workflow_history(actor_type, actor_id) {
+        .Ok(h) => http.Response.json(200u16, h).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_workflow_inspect(req: http.Request) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let actor_type: str = host_param(req, 0u64)
+    let actor_id: str = host_param(req, 1u64)
+    match ActorHost.workflow_inspect(actor_type, actor_id) {
+        .Ok(i) => http.Response.json(200u16, i).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_workflow_signal(req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let actor_type: str = host_param(req, 0u64)
+    let actor_id: str = host_param(req, 1u64)
+    let signal_id: str = host_param(req, 2u64)
+    let payload: str = std.text.from_utf8_lossy(req.body_bytes())
+    match ActorHost.workflow_signal(actor_type, actor_id, signal_id, payload, now_ms) {
+        .Ok(h) => http.Response.json(200u16, h).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_workflow_cancel(req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let actor_type: str = host_param(req, 0u64)
+    let actor_id: str = host_param(req, 1u64)
+    match ActorHost.workflow_cancel(actor_type, actor_id, now_ms) {
+        .Ok(h) => http.Response.json(200u16, h).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
+fn handle_queue_send(req: http.Request, now_ms: u64) -> http.Response needs { durable.host.ActorHost } {
+    match host_auth_error(req) {
+        .Some(res) => return res,
+        .None => { },
+    }
+    let actor_type: str = host_param(req, 0u64)
+    let actor_id: str = host_param(req, 1u64)
+    let queue: str = host_param(req, 2u64)
+    let body: str = std.text.from_utf8_lossy(req.body_bytes())
+    match ActorHost.queue_send(actor_type, actor_id, queue, body, now_ms) {
+        .Ok(m) => http.Response.json(202u16, m).with_header("Cache-Control", "no-store"),
+        .Err(e) => host_json_error(e.status, e.code, e.message),
+    }
+}
+
 fn handle_actor_delete(req: http.Request) -> http.Response needs { durable.host.ActorHost } {
     match host_auth_error(req) {
         .Some(res) => return res,
@@ -418,6 +521,13 @@ pub layer HostExchange: http.Exchange needs { ActorHost, durable.stream.DurableS
         b.add(http.Method.Post, "/actors/{actor_type}/{actor_id}/call/{method}", ACTOR_CALL_ROUTE)?
         b.add(http.Method.Get, "/actors/{actor_type}/{actor_id}", ACTOR_VIEW_ROUTE)?
         b.add(http.Method.Get, "/actors/{actor_type}/{actor_id}/history", ACTOR_HISTORY_ROUTE)?
+        b.add(http.Method.Post, "/actors/{actor_type}/{actor_id}/workflow", WORKFLOW_START_ROUTE)?
+        b.add(http.Method.Post, "/actors/{actor_type}/{actor_id}/workflow/resume", WORKFLOW_RESUME_ROUTE)?
+        b.add(http.Method.Get, "/actors/{actor_type}/{actor_id}/workflow", WORKFLOW_HISTORY_ROUTE)?
+        b.add(http.Method.Get, "/actors/{actor_type}/{actor_id}/workflow/inspect", WORKFLOW_INSPECT_ROUTE)?
+        b.add(http.Method.Post, "/actors/{actor_type}/{actor_id}/workflow/signals/{signal_id}", WORKFLOW_SIGNAL_ROUTE)?
+        b.add(http.Method.Post, "/actors/{actor_type}/{actor_id}/workflow/cancel", WORKFLOW_CANCEL_ROUTE)?
+        b.add(http.Method.Post, "/actors/{actor_type}/{actor_id}/queues/{queue}", WORKFLOW_QUEUE_SEND_ROUTE)?
         b.add(http.Method.Get, "/actors/{actor_type}/{actor_id}/promises", ACTOR_PROMISES_ROUTE)?
         b.add(http.Method.Post, "/webhooks/{webhook_name}/{promise_id}", WEBHOOK_POST_ROUTE)?
         b.add(http.Method.Get, "/webhooks/{webhook_name}/{promise_id}", WEBHOOK_GET_ROUTE)?
@@ -481,6 +591,20 @@ pub layer HostExchange: http.Exchange needs { ActorHost, durable.stream.DurableS
             handle_actor_fork(mut req, now_ms)
         } else if rid == ACTOR_DELETE_ROUTE {
             handle_actor_delete(req)
+        } else if rid == WORKFLOW_START_ROUTE {
+            handle_workflow_start(req, now_ms)
+        } else if rid == WORKFLOW_RESUME_ROUTE {
+            handle_workflow_resume(req, now_ms)
+        } else if rid == WORKFLOW_HISTORY_ROUTE {
+            handle_workflow_history(req)
+        } else if rid == WORKFLOW_INSPECT_ROUTE {
+            handle_workflow_inspect(req)
+        } else if rid == WORKFLOW_SIGNAL_ROUTE {
+            handle_workflow_signal(req, now_ms)
+        } else if rid == WORKFLOW_CANCEL_ROUTE {
+            handle_workflow_cancel(req, now_ms)
+        } else if rid == WORKFLOW_QUEUE_SEND_ROUTE {
+            handle_queue_send(req, now_ms)
         } else if rid == SESSION_PROMPT_ROUTE {
             handle_session_prompt(mut req, now_ms)
         } else if rid == SESSION_STEER_ROUTE {

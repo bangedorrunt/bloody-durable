@@ -81,12 +81,15 @@ Think in this order:
    promises, and actions. If the job needs a long run, use workflow mode on
    the same actor.
 2. **Record side effects.** Use `ctx.step`, SQL effects, or an idempotency key
-   for work that must run once. Handlers replay to the last saved effect.
+   for external work. Handlers replay to the last saved effect. Workflow SQL
+   saves a pending effect before running and is at least once across crashes.
 3. **Let a host drive time.** Call `ActorRuntime.tick` or serve through
    `durable.host`, which ticks and loads persisted state for each route.
 4. **Serve through a host seam.** `HostExchange` calls your `HostHandler`,
-   provides session routes, and projects actor events into streams. Provide a
-   `ToolExecutor` layer for session tools; use `ToolExecutor.Empty` for chat.
+   provides workflow, queue, and session routes, and projects actor events into
+   streams. Provide a `HostWorkflowHandler` layer for workflow code
+   (`HostWorkflowHandler.Empty` when none) and a `ToolExecutor` layer for
+   session tools; use `ToolExecutor.Empty` for chat.
 5. **Use streams for transport and replay.** Actor events reach stream paths;
    use `durable.stream` for SSE, WebSocket, subscriptions, and long logs.
 6. **Use the execution engine for custom workers.** `durable.execution` owns
@@ -130,8 +133,9 @@ The packages share storage primitives and serve distinct layers:
 - `durable.host` serves actor routes, webhooks, durable agent sessions, legacy
   agent turns, LLM helpers, and streams on one `HostExchange`; it depends on
   `durable.actors`, `durable.execution`, and `durable.stream`. It drives
-  `ActorHost.tick`, checks actor existence and auth for actor stream paths,
-  projects actor events into streams, and needs a `ToolExecutor` layer for
+  `ActorHost.tick`, drives due workflows, checks actor existence and auth for
+  actor stream paths, projects actor events into streams, and needs a
+  `HostWorkflowHandler` layer for workflows and a `ToolExecutor` layer for
   session tools.
 - `durable.deploy` parses `golem.yaml`, builds deploy plans and manifests, and
   runs a config-driven server using `durable.host`, `durable.stream`, and
@@ -227,7 +231,8 @@ retries, SQL effects, and history, read the
 ### Agent session
 
 An agent session is a durable actor of type `AgentSession`. Add an `AgentDef`
-to `ActorHost.New` and a `ToolExecutor` layer, then call
+to `ActorHost.New` and provide `HostWorkflowHandler` plus a `ToolExecutor`
+layer, then call
 `POST /agents/{agent_id}/sessions/{session_id}/prompt` with an
 `Idempotency-Key`. Repeat the same key to replay the stored reply; change the
 input to get `409 history_diverged`. Use `/steer`, `/abort`, and `/children`

@@ -64,6 +64,8 @@ service-layer pattern.
 ```blood
 provide {
     AppHandler,
+    durable.host.ToolExecutor.Empty,
+    durable.host.HostWorkflowHandler.Empty,
     durable.host.ActorHost.New("/var/lib/app", "http://127.0.0.1:8081", [], .None),
     durable.host.HostExchange,
     durable.stream.DurableStreamsShared.New("", seed, "http://127.0.0.1:8081"),
@@ -81,14 +83,20 @@ provide {
 
 `ActorHost.New(root, base_url, agents, auth_token)` takes `root = ""` for
 in-memory state, a base URL for webhook URLs, a `Vec<AgentDef>`, and
-`.None` or `.Some(token)`. A token requires `Authorization: Bearer <token>` on
-`/actors/*` and `/agents/*`; webhooks use the unguessable promise id.
+`.None` or `.Some(token)`. Provide `HostWorkflowHandler` for workflow actors
+(`HostWorkflowHandler.Empty` when none are registered). A token requires
+`Authorization: Bearer <token>` on `/actors/*` and `/agents/*`; webhooks use
+the unguessable promise id.
 
 ### 3. Routes and status codes
 
 - `POST /actors/{type}/{id}/call/{method}` — `200` result, `202` queued or
   waiting, `409` blocked or refused, `422` other actor error.
 - `GET /actors/{type}/{id}` and `/history` — `200` or `404`.
+- `POST /actors/{type}/{id}/workflow`, `/workflow/resume`,
+  `/workflow/signals/{signal_id}`, `/workflow/cancel`, and
+  `/queues/{queue}`; `GET /workflow` and `/workflow/inspect` — workflow
+  history and inspection.
 - `GET /actors/{type}/{id}/promises` — `200` list with webhook URLs.
 - `POST /webhooks/{name}/{promise_id}` — complete promise and resume actor;
   `200` with `{ "completed": true, "results": [...] }` or `404`.

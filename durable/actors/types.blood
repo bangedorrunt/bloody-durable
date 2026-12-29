@@ -16,6 +16,13 @@ pub const MAX_CACHE_ENTRIES: u64 = 256u64
 pub const MAX_OPLOG_STORED_ENTRIES: u64 = 2048u64
 pub const MAX_CRON_HISTORY: u64 = 100u64
 pub const MAX_WORKFLOW_SIGNALS: u64 = 256u64
+pub const MAX_WORKFLOW_EFFECTS: u64 = 4096u64
+pub const MAX_WORKFLOW_REPLAY_STEPS: u64 = 8192u64
+pub const MAX_WORKFLOW_QUEUE_MESSAGES: u64 = 4096u64
+pub const MAX_WORKFLOW_QUEUE_MESSAGE_SIZE: u64 = 1048576u64
+pub const MAX_WORKFLOW_CHECKPOINTS: u64 = 256u64
+pub const MAX_WORKFLOW_BRANCHES: u64 = 64u64
+pub const MAX_WORKFLOW_LOOP_ITERATIONS: u64 = 1000000u64
 pub const MAX_CONNECTIONS: u64 = 1024u64
 pub const MAX_TERMINAL_SCHEDULES: u64 = 256u64
 pub const CRON_DEFAULT_LEASE_MS: u64 = 60000u64
@@ -285,6 +292,13 @@ pub struct WorkflowEffect {
     pub error: str,
     pub attempts: u64,
     pub at_ms: u64,
+    pub scope: str = "",
+    pub occurrence: u64 = 0,
+    pub until_ms: Option<u64> = .None,
+    pub deadline_ms: Option<u64> = .None,
+    pub rollback: bool = false,
+    pub compensated: bool = false,
+    pub error_code: str = "",
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -295,10 +309,34 @@ pub struct WorkflowSignal {
 }
 
 @derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowQueueMessage {
+    pub id: str,
+    pub queue: str,
+    pub body: str,
+    pub seq: u64,
+    pub enqueued_at_ms: u64,
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkflowEffectCursor {
+    pub kind: str,
+    pub scope: str,
+    pub name: str,
+    pub next: u64,
+}
+
+pub struct WorkflowRollbackHandler {
+    pub key: str,
+    pub rollback: fn(str) -> Result<str, ActorError>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
 pub struct WorkflowCheckpoint {
     pub name: str,
     pub input: str,
     @std.Json(default: true) pub effect_count: u64,
+    pub scope: str = "",
+    pub occurrence: u64 = 0,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -319,6 +357,7 @@ pub struct WorkflowRun {
     pub started_at_ms: u64,
     pub completed_at_ms: Option<u64>,
     pub signal_wait: str,
+    pub queue_wait: Vec<str> = [],
 }
 
 pub fn WorkflowRun.new(input: str, state: str, version: str, now_ms: u64) -> WorkflowRun {
@@ -339,11 +378,12 @@ pub fn WorkflowRun.new(input: str, state: str, version: str, now_ms: u64) -> Wor
         started_at_ms: now_ms,
         completed_at_ms: .None,
         signal_wait: "",
+        queue_wait: [],
     }
 }
 
-/// Context handed to an actor `run` workflow. Steps record results; `sleep`
-/// and `wait_for` park the run; state and SQLite survive restarts.
+/// Context handed to an actor `run` workflow. Steps record results; `sleep`,
+/// queue waits and signals park the run; state and SQLite survive rests.
 pub struct WorkflowContext {
     pub actor: ActorCtx,
     @std.Json(default: true) pub state_changed: bool,
@@ -361,6 +401,7 @@ pub struct WorkflowContext {
     pub pending_checkpoints: Vec<WorkflowCheckpoint>,
     pub park_until: Option<u64>,
     pub signal_wait: str,
+    pub queue_wait: Vec<str>,
     pub steps: Vec<WorkflowEffect>,
     pub cancelled: bool,
     pub current_effect: str,
@@ -372,12 +413,77 @@ pub struct WorkflowContext {
     pub failure: str,
     pub retry_after_ms: Option<u64>,
     pub signal_seq: u64,
+    pub scope: str,
+    pub cursors: Vec<WorkflowEffectCursor>,
+    pub rollback_handlers: Vec<WorkflowRollbackHandler>,
+    pub loop_index: u64,
+    pub queues: Vec<WorkflowQueueMessage>,
 }
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct WorkflowTryResult {
     pub ok: bool,
     pub value: str,
+    pub error: str,
+    pub code: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowStepOptions {
+    pub max_retries: u64 = 0,
+    pub retry_backoff_base_ms: u64 = 0,
+    pub retry_backoff_max_ms: u64 = 0,
+    pub timeout_ms: Option<u64> = .None,
+    pub retry_on_timeout: bool = true,
+}
+
+pub fn WorkflowStepOptions.default() -> WorkflowStepOptions {
+    WorkflowStepOptions {
+        max_retries: 0u64,
+        retry_backoff_base_ms: 0u64,
+        retry_backoff_max_ms: 0u64,
+        timeout_ms: .None,
+        retry_on_timeout: true,
+    }
+}
+
+pub fn WorkflowStepOptions.with_retries(max_retries: u64, base_ms: u64, max_ms: u64) -> WorkflowStepOptions {
+    WorkflowStepOptions { max_retries, retry_backoff_base_ms: base_ms, retry_backoff_max_ms: max_ms, ..WorkflowStepOptions.default() }
+}
+
+pub fn WorkflowStepOptions.with_timeout(timeout_ms: u64, retry_on_timeout: bool) -> WorkflowStepOptions {
+    WorkflowStepOptions { timeout_ms: .Some(timeout_ms), retry_on_timeout, ..WorkflowStepOptions.default() }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowRollbackResult {
+    pub name: str,
+    pub ok: bool,
+    pub output: str,
+    pub error: str,
+}
+
+@derive(std.Eq, Copy)
+pub enum WorkflowLoopAction {
+    Continue,
+    Break,
+}
+
+pub struct WorkflowBranch {
+    pub name: str,
+    pub input: str,
+    pub run: fn(mut WorkflowContext) -> Result<str, ActorError>,
+}
+
+pub fn WorkflowBranch.new(name: str, input: str, run: fn(mut WorkflowContext) -> Result<str, ActorError>) -> WorkflowBranch {
+    WorkflowBranch { name: name.clone(), input: input.clone(), run }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowBranchResult {
+    pub name: str,
+    pub ok: bool,
+    pub output: str,
     pub error: str,
 }
 
@@ -390,6 +496,13 @@ pub struct WorkflowHistoryEntry {
     pub error: str,
     pub attempts: u64,
     pub at_ms: u64,
+    pub input: str = "",
+    pub scope: str = "",
+    pub occurrence: u64 = 0,
+    pub until_ms: Option<u64> = .None,
+    pub deadline_ms: Option<u64> = .None,
+    pub rollback: bool = false,
+    pub compensated: bool = false,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -403,6 +516,25 @@ pub struct ActorWorkflowHistory {
     pub output: str,
     pub error: str,
     pub steps: Vec<WorkflowHistoryEntry>,
+    pub attempts: u64 = 0,
+    pub started_at_ms: u64 = 0,
+    pub completed_at_ms: Option<u64> = .None,
+    pub until_ms: Option<u64> = .None,
+    pub signal_wait: str = "",
+    pub queue_wait: Vec<str> = [],
+    pub checkpoints: Vec<WorkflowCheckpoint> = [],
+    pub queue_len: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct WorkflowInspection {
+    pub actor_type: str,
+    pub actor_id: str,
+    pub history: ActorWorkflowHistory,
+    pub signals: Vec<WorkflowSignal>,
+    pub queue: Vec<WorkflowQueueMessage>,
+    pub next_signal_seq: u64,
+    pub rollback: Vec<str>,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -671,6 +803,8 @@ pub struct ActorRecord {
     pub fork_mode: str,
     pub phantom_id: Option<str>,
     @std.Json(default: true) pub workflow: Option<WorkflowRun>,
+    @std.Json(default: true) pub workflow_queues: Vec<WorkflowQueueMessage>,
+    @std.Json(default: true) pub next_queue_seq: u64,
     @std.Json(default: true) pub cron_jobs: Vec<CronJob>,
     @std.Json(default: true) pub cron_history: Vec<CronRun>,
     @std.Json(default: true) pub started: bool,
@@ -711,6 +845,8 @@ pub fn ActorRecord.new(def: ActorDef, actor_id: str, now_ms: u64) -> ActorRecord
         fork_mode: "",
         phantom_id: .None,
         workflow: .None,
+        workflow_queues: [],
+        next_queue_seq: 0u64,
         cron_jobs: [],
         cron_history: [],
         started: false,
@@ -865,6 +1001,9 @@ pub struct ActorCtx {
     pub vars_changed: bool,
     pub pending_schedules: Vec<ScheduledCall>,
     pub pending_cron_jobs: Vec<CronJob>,
+    pub pending_queue_messages: Vec<WorkflowQueueMessage>,
+    pub queue_len: u64,
+    pub next_queue_seq: u64,
     pub max_schedules: u64,
     pub schedule_count: u64,
 }

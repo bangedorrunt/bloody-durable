@@ -102,6 +102,7 @@ test "host actor API calls, views, history and errors" {
     provide {
         HostCounterHandler,
         ToolExecutor.Empty,
+        HostWorkflowHandler.Empty,
             ActorHost.New("", "http://local", [], .None),
         std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
@@ -146,6 +147,7 @@ test "host webhook delivery resumes a waiting actor" {
     provide {
         HostPromiseHandler,
         ToolExecutor.Empty,
+        HostWorkflowHandler.Empty,
             ActorHost.New("", "http://local", [], .None),
         std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
@@ -186,6 +188,7 @@ test "host bearer auth guards actor and agent routes but not webhooks" {
     provide {
         HostCounterHandler,
         ToolExecutor.Empty,
+        HostWorkflowHandler.Empty,
             ActorHost.New("", "http://local", [host_agent_def()], .Some("secret")),
         std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
@@ -214,6 +217,7 @@ test "host agent turns journal replies and replay recorded turns" {
     provide {
         HostCounterHandler,
         ToolExecutor.Empty,
+        HostWorkflowHandler.Empty,
             ActorHost.New("", "http://local", [host_agent_def()], .None),
         std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
@@ -257,6 +261,7 @@ test "host exchange routes actor-scoped durable streams alongside host routes" {
     provide {
         HostCounterHandler,
         ToolExecutor.Empty,
+        HostWorkflowHandler.Empty,
             ActorHost.New("", "http://local", [], .None),
         std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
@@ -294,6 +299,7 @@ test "host tick fires schedules and fork and delete routes work" {
     provide {
         HostCounterHandler,
         ToolExecutor.Empty,
+        HostWorkflowHandler.Empty,
             ActorHost.New("", "http://local", [], .None),
         std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
@@ -327,6 +333,7 @@ test "host view loads file-backed state after restart" {
         provide {
             HostCounterHandler,
             ToolExecutor.Empty,
+            HostWorkflowHandler.Empty,
             ActorHost.New("/host-restart", "http://local", [], .None),
             std.tasks.Tasks = std.tasks.Tasks.Deterministic,
             HostExchange,
@@ -340,6 +347,7 @@ test "host view loads file-backed state after restart" {
         provide {
             HostCounterHandler,
             ToolExecutor.Empty,
+            HostWorkflowHandler.Empty,
             ActorHost.New("/host-restart", "http://local", [], .None),
             std.tasks.Tasks = std.tasks.Tasks.Deterministic,
             HostExchange,
@@ -358,6 +366,7 @@ test "actor-scoped streams require auth when configured" {
     provide {
         HostCounterHandler,
         ToolExecutor.Empty,
+        HostWorkflowHandler.Empty,
         ActorHost.New("", "http://local", [], .Some("secret")),
         std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
@@ -381,6 +390,7 @@ test "agent session persists turns, replays, steers, spawns children and streams
         provide {
             HostCounterHandler,
             ToolExecutor.Empty,
+            HostWorkflowHandler.Empty,
             ActorHost.New("/host-sessions", "http://local", [host_agent_def()], .None),
             std.tasks.Tasks = std.tasks.Tasks.Deterministic,
             HostExchange,
@@ -430,6 +440,7 @@ test "agent session persists turns, replays, steers, spawns children and streams
         provide {
             HostCounterHandler,
             ToolExecutor.Empty,
+            HostWorkflowHandler.Empty,
             ActorHost.New("/host-sessions", "http://local", [host_agent_def()], .None),
             std.tasks.Tasks = std.tasks.Tasks.Deterministic,
             HostExchange,
@@ -459,6 +470,7 @@ test "session message history and steering keep bounded newest state" {
     provide {
         HostCounterHandler,
         ToolExecutor.Empty,
+        HostWorkflowHandler.Empty,
         ActorHost.New("", "http://local", [host_agent_def()], .None),
         std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
@@ -507,6 +519,7 @@ test "host projects every queued actor event batch in one host route" {
     provide {
         HostCounterHandler,
         ToolExecutor.Empty,
+        HostWorkflowHandler.Empty,
         ActorHost.New("", "http://local", [], .None),
         std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
@@ -561,6 +574,7 @@ test "agent session runs the tool loop through ToolExecutor" {
     provide {
         HostCounterHandler,
         SessionToolSwitch,
+        HostWorkflowHandler.Empty,
         ActorHost.New("", "http://local", [host_agent_def()], .None),
         std.tasks.Tasks = std.tasks.Tasks.Deterministic,
         HostExchange,
@@ -578,5 +592,85 @@ test "agent session runs the tool loop through ToolExecutor" {
         assert snap.status == 200u16
         let snap_body: str = snap.body_text()?
         assert std.text.contains(snap_body.clone(), "\"role\":\"tool\"") && std.text.contains(snap_body.clone(), "tool-result:")
+    }
+}
+
+fn host_flow_step(s: str) -> Result<str, durable.actors.ActorError> {
+    .Ok("v:${s}".clone())
+}
+
+fn host_flow_run(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.actors.ActorError> {
+    if ctx.workflow == "QFlow" {
+        match ctx.queue_next("next", "in")? {
+            .Some(m) => return .Ok("q:${m.body}".clone()),
+            .None => return .Ok("q:none"),
+        }
+    }
+    if ctx.workflow == "SFlow" {
+        let v: str = ctx.wait_for("go", "approve", .None)?
+        return .Ok("sig:${v}".clone())
+    }
+    let v: str = ctx.step("echo", ctx.input.clone(), host_flow_step)?
+    .Ok("wf:${v}".clone())
+}
+
+layer HostWorkflowTestHandler: HostWorkflowHandler {
+    fn run(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.actors.ActorError> {
+        host_flow_run(mut ctx)
+    }
+}
+
+test "host workflow routes start, inspect, queue wake and project events" {
+    provide {
+        HostCounterHandler,
+        ToolExecutor.Empty,
+        HostWorkflowTestHandler,
+        ActorHost.New("", "http://local", [], .None),
+        std.tasks.Tasks = std.tasks.Tasks.Deterministic,
+        HostExchange,
+        durable.stream.DurableStreamsShared.New("", TEST_SEED, "http://local"),
+        http.Client.Stub(http.ClientStubConfig.empty()),
+        std.sys.Clock.Test,
+        std.sys.MemFs,
+    } {
+        ActorHost.register(durable.actors.ActorDef { actor_type: "Flow", initial_state: "s", workflow: true, ..durable.actors.ActorDef.default() })?
+        ActorHost.register(durable.actors.ActorDef { actor_type: "QFlow", initial_state: "s", workflow: true, ..durable.actors.ActorDef.default() })?
+        ActorHost.register(durable.actors.ActorDef { actor_type: "SFlow", initial_state: "s", workflow: true, ..durable.actors.ActorDef.default() })?
+        let created: durable.actors.ActorCallResult = ActorHost.call("Flow", "f1", "noop", "", durable.actors.CallOptions.default(), 10u64)?
+        assert created.ok
+        let started: http.TestRes = http.call_exchange(http.TestReq.post("/actors/Flow/f1/workflow").body_text("hello"))
+        assert started.status == 200u16
+        let started_body: str = started.body_text()?
+        assert std.text.contains(started_body.clone(), "wf:v:hello") && std.text.contains(started_body.clone(), "\"status\":\"completed\"")
+        let hist: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Flow/f1/workflow"))
+        assert hist.status == 200u16 && std.text.contains(hist.body_text()?, "wf:v:hello")
+        let insp: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Flow/f1/workflow/inspect"))
+        assert insp.status == 200u16 && std.text.contains(insp.body_text()?, "next_signal_seq")
+        let stream: http.TestRes = http.call_exchange(http.TestReq.get("/actors/Flow/f1/streams/workflow.step"))
+        assert stream.status == 200u16
+        let stream_body: str = stream.body_text()?
+        assert std.text.contains(stream_body.clone(), "workflow.step") && std.text.contains(stream_body.clone(), "echo")
+        let qcreated: durable.actors.ActorCallResult = ActorHost.call("QFlow", "q1", "noop", "", durable.actors.CallOptions.default(), 10u64)?
+        assert qcreated.ok
+        let qstart: http.TestRes = http.call_exchange(http.TestReq.post("/actors/QFlow/q1/workflow").body_text("x"))
+        assert qstart.status == 200u16 && std.text.contains(qstart.body_text()?, "queue_wait")
+        let qsend: http.TestRes = http.call_exchange(http.TestReq.post("/actors/QFlow/q1/queues/in").body_text("job"))
+        assert qsend.status == 202u16 && std.text.contains(qsend.body_text()?, "job")
+        let qhist: http.TestRes = http.call_exchange(http.TestReq.get("/actors/QFlow/q1/workflow"))
+        assert qhist.status == 200u16 && std.text.contains(qhist.body_text()?, "q:job")
+        let missing: http.TestRes = http.call_exchange(http.TestReq.get("/actors/QFlow/nope/workflow"))
+        assert missing.status == 404u16
+        let screated: durable.actors.ActorCallResult = ActorHost.call("SFlow", "s1", "noop", "", durable.actors.CallOptions.default(), 10u64)?
+        assert screated.ok
+        let sstart: http.TestRes = http.call_exchange(http.TestReq.post("/actors/SFlow/s1/workflow").body_text("x"))
+        assert sstart.status == 200u16 && std.text.contains(sstart.body_text()?, "signal_wait")
+        let ssignal: http.TestRes = http.call_exchange(http.TestReq.post("/actors/SFlow/s1/workflow/signals/approve").body_text("yes"))
+        assert ssignal.status == 200u16 && std.text.contains(ssignal.body_text()?, "sig:yes")
+        let sresume: http.TestRes = http.call_exchange(http.TestReq.post("/actors/SFlow/s1/workflow/resume"))
+        assert sresume.status == 200u16 && std.text.contains(sresume.body_text()?, "completed")
+        let _ccreated: durable.actors.ActorCallResult = ActorHost.call("SFlow", "s2", "noop", "", durable.actors.CallOptions.default(), 10u64)?
+        let _cstart: http.TestRes = http.call_exchange(http.TestReq.post("/actors/SFlow/s2/workflow").body_text("x"))
+        let scancel: http.TestRes = http.call_exchange(http.TestReq.post("/actors/SFlow/s2/workflow/cancel"))
+        assert scancel.status == 200u16 && std.text.contains(scancel.body_text()?, "cancelled")
     }
 }

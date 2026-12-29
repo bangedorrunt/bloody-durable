@@ -69,8 +69,9 @@ See [Durable workflows guide](durable-workflows.md).
 
 ## Agent session with tools and subagents
 
-Add an `AgentDef` to `ActorHost.New`, provide a `ToolExecutor` layer, and send
-prompts with an idempotency key:
+Add an `AgentDef` to `ActorHost.New`, provide `HostWorkflowHandler` (use
+`HostWorkflowHandler.Empty` when no workflow actors are registered) and a
+`ToolExecutor` layer, and send prompts with an idempotency key:
 
 ```sh
 curl -X POST http://127.0.0.1:8081/agents/echo/sessions/s1/steer -d 'be brief'
@@ -292,7 +293,8 @@ A practical layering:
    `AgentSession` actor on the same runtime.
 2. **Host and projection**: `durable.host` serves actor and session routes,
    drives `tick`, checks actor stream auth and existence, and projects actor
-   events into streams. Provide a `ToolExecutor` layer for tools.
+   events into streams. Provide a `HostWorkflowHandler` layer for workflows and
+   a `ToolExecutor` layer for tools.
 3. **Transport and log**: `durable.stream` stores events, journals, and live
    progress; the HTTP server exposes streams and SSE.
 4. **Low-level job control**: `durable.execution` owns run rows, leases,

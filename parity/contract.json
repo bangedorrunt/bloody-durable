@@ -1,6 +1,6 @@
 {
   "contract_version": "1",
-  "local_version": "0.5.0",
+  "local_version": "0.6.0",
   "updated_at": "2026-12-29",
   "sources": [
     {
@@ -213,7 +213,7 @@
       "tests": [
         "durable/workflow/workflow_tests.blood"
       ],
-      "notes": "LIFO saga compensation lives in the durable workflow layer."
+      "notes": "LIFO saga compensation lives in the durable workflow layer. Actor workflows also expose checkpoint, rollback_checkpoint, rollback, and step_rollback compensation callbacks with automatic terminal compensation."
     },
     {
       "id": "streams.protocol",
@@ -344,13 +344,20 @@
         "ActorHost.New",
         "ActorHost.tick",
         "HostExchange",
-        "HostHandler"
+        "HostHandler",
+        "HostWorkflowHandler",
+        "ActorHost.workflow_start",
+        "ActorHost.workflow_resume",
+        "ActorHost.workflow_signal",
+        "ActorHost.workflow_history",
+        "ActorHost.workflow_inspect",
+        "ActorHost.queue_send"
       ],
       "status": "adapted",
       "tests": [
         "durable/host/host_tests.blood"
       ],
-      "notes": "HostExchange serves POST /actors/{type}/{id}/call/{method}, GET /actors/{type}/{id}, /history and /promises, POST /fork, DELETE /actors/{type}/{id}, POST /__host/tick, GET/POST /webhooks/{name}/{promise_id}, session routes, and legacy agent routes with optional bearer-token auth. Routes load persisted state and tick. JWT issuance, per-actor policies, OpenAPI and a control plane are not included."
+      "notes": "HostExchange serves POST /actors/{type}/{id}/call/{method}, GET /actors/{type}/{id}, /history and /promises, POST /fork, DELETE /actors/{type}/{id}, workflow start/resume/history/inspect/signal/cancel routes, queue send, POST /__host/tick, GET/POST /webhooks/{name}/{promise_id}, session routes, and legacy agent routes with optional bearer-token auth. Routes load persisted state and tick; tick drives due workflows. HostWorkflowHandler runs workflow code. Workflow progress events project to actor streams. JWT issuance, per-actor policies, OpenAPI and a control plane are not included."
     },
     {
       "id": "hosted.agent-runtime",
@@ -569,17 +576,31 @@
         "ActorDef.workflow",
         "WorkflowContext",
         "ActorRuntime.start_workflow",
+        "ActorRuntime.start_workflow_with",
         "ActorRuntime.resume_workflow",
+        "ActorRuntime.resume_workflow_with",
         "ActorRuntime.signal_workflow",
+        "ActorRuntime.queue_send",
         "ActorRuntime.tick_workflows",
-        "ActorRuntime.workflow_history"
+        "ActorRuntime.workflow_history",
+        "ActorRuntime.workflow_inspect",
+        "WorkflowContext.step_with",
+        "WorkflowContext.try_step_with",
+        "WorkflowContext.queue_next",
+        "WorkflowContext.queue_next_batch",
+        "WorkflowContext.queue_next_any",
+        "WorkflowContext.join",
+        "WorkflowContext.race",
+        "WorkflowContext.scoped_loop",
+        "WorkflowContext.step_rollback",
+        "WorkflowContext.rollback_checkpoint"
       ],
       "status": "full",
       "tests": [
         "durable/actors/rivet_tests.blood",
         "examples/rivet_live/main.blood"
       ],
-      "notes": "Workflows are actor mode run and share keys, state, vars, SQLite, actions, events, and schedules. Steps, try_step, sleep, wait_for, retries, checkpoints, signals, SQL effects, broadcast, schedules, history, cancel, and restart recovery are covered. A host drives due runs with tick."
+      "notes": "Workflows are actor mode run and share keys, state, vars, SQLite, actions, events, and schedules. Effects key by scope, name, and occurrence so repeated names in loops and branches stay distinct. Steps, try_step, step_with, try_step_with, retries, backoff, timeouts, sleep, wait_for, queues with timeout/batch/multi-queue waits, join, race, scoped_loop, rollback callbacks, automatic terminal compensation, progress events, inspection, bounded effects/checkpoints/queues/branches, signals, SQL effects with a pending-save at-least-once crash window, broadcast, schedules, history, cancel, and restart recovery are covered. A host drives due runs with tick."
     },
     {
       "id": "actor.testing",

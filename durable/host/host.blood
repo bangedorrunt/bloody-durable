@@ -25,6 +25,19 @@ pub service HostHandler {
     fn handle(mut ctx: durable.actors.ActorCtx) -> Result<str, durable.actors.ActorError>;
 }
 
+/// Workflow handler service. Implement a layer that runs each registered
+/// workflow actor type; the host calls it whenever a workflow resumes.
+pub service HostWorkflowHandler {
+    fn run(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.actors.ActorError>;
+}
+
+pub layer HostWorkflowHandler.Empty(): HostWorkflowHandler {
+    fn run(mut ctx: durable.actors.WorkflowContext) -> Result<str, durable.actors.ActorError> {
+        let _ = ctx
+        .Err(durable.actors.ActorError.bad_value("host workflow handler is not configured"))
+    }
+}
+
 /// In-process host for durable actors, promises and journaled agents. The host
 /// keeps the actor system and agent journal across HTTP requests and calls the
 /// provided [[HostHandler]] for every actor invocation.
@@ -40,6 +53,13 @@ pub service ActorHost {
     fn agent_turn(agent_id: str, run_id: str, turn: u64, input: str, now_ms: u64) -> Result<AgentTurn, HostError>;
     fn agent_run(agent_id: str, run_id: str) -> Result<AgentRun, HostError>;
     fn tick(now_ms: u64) -> Result<Vec<durable.actors.ActorCallResult>, HostError>;
+    fn workflow_start(actor_type: str, actor_id: str, input: str, now_ms: u64) -> Result<durable.actors.ActorWorkflowHistory, HostError>;
+    fn workflow_resume(actor_type: str, actor_id: str, now_ms: u64) -> Result<durable.actors.ActorWorkflowHistory, HostError>;
+    fn workflow_signal(actor_type: str, actor_id: str, signal_id: str, payload: str, now_ms: u64) -> Result<durable.actors.ActorWorkflowHistory, HostError>;
+    fn workflow_cancel(actor_type: str, actor_id: str, now_ms: u64) -> Result<durable.actors.ActorWorkflowHistory, HostError>;
+    fn workflow_history(actor_type: str, actor_id: str) -> Result<durable.actors.ActorWorkflowHistory, HostError>;
+    fn workflow_inspect(actor_type: str, actor_id: str) -> Result<durable.actors.WorkflowInspection, HostError>;
+    fn queue_send(actor_type: str, actor_id: str, queue: str, body: str, now_ms: u64) -> Result<durable.actors.WorkflowQueueMessage, HostError>;
     fn fork(actor_type: str, actor_id: str, new_id: str, now_ms: u64) -> Result<durable.actors.ActorFork, HostError>;
     fn delete(actor_type: str, actor_id: str) -> Result<bool, HostError>;
     fn pending_events(limit: u64) -> Vec<durable.actors.EventRecord>;
@@ -90,10 +110,75 @@ fn promise_impl(mut st: HostState, promise_id: str) -> Option<durable.actors.Pro
     durable.actors.ActorSystem.promise_status(st.actors, promise_id)
 }
 
-fn tick_impl(mut st: HostState, now_ms: u64) -> Result<Vec<durable.actors.ActorCallResult>, HostError> needs { std.sys.Fs, HostHandler } {
-    match durable.actors.ActorSystem.tick(mut st.actors, now_ms, { mut ctx: durable.actors.ActorCtx => HostHandler.handle(mut ctx) }) {
-        .Ok(reps) => .Ok(reps),
-        .Err(e) => .Err(host_error_from_actor(e)),
+fn host_rt(st: HostState) -> durable.actors.ActorRuntime {
+    durable.actors.ActorRuntime { sys: st.actors.clone(), behaviors: Map.new() }
+}
+
+fn tick_impl(mut st: HostState, now_ms: u64) -> Result<Vec<durable.actors.ActorCallResult>, HostError> needs { std.sys.Fs, std.sys.Clock, HostHandler, HostWorkflowHandler } {
+    let reps: Vec<durable.actors.ActorCallResult> = match durable.actors.ActorSystem.tick(mut st.actors, now_ms, { mut ctx: durable.actors.ActorCtx => HostHandler.handle(mut ctx) }) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(host_error_from_actor(e)),
+    }
+    let rt: durable.actors.ActorRuntime = host_rt(st.clone())
+    match durable.actors.ActorRuntime.tick_workflows_with(mut rt, now_ms, { mut ctx: durable.actors.WorkflowContext => HostWorkflowHandler.run(mut ctx) }) {
+        .Ok(_) => { st.actors = rt.sys.clone(); .Ok(reps) },
+        .Err(e) => { st.actors = rt.sys.clone(); .Err(host_error_from_actor(e)) },
+    }
+}
+
+fn workflow_start_impl(mut st: HostState, actor_type: str, actor_id: str, input: str, now_ms: u64) -> Result<durable.actors.ActorWorkflowHistory, HostError> needs { std.sys.Fs, std.sys.Clock, HostWorkflowHandler } {
+    let rt: durable.actors.ActorRuntime = host_rt(st.clone())
+    match durable.actors.ActorRuntime.start_workflow_with(mut rt, actor_type, actor_id, input, now_ms, { mut ctx: durable.actors.WorkflowContext => HostWorkflowHandler.run(mut ctx) }) {
+        .Ok(h) => { st.actors = rt.sys.clone(); .Ok(h) },
+        .Err(e) => { st.actors = rt.sys.clone(); .Err(host_error_from_actor(e)) },
+    }
+}
+
+fn workflow_resume_impl(mut st: HostState, actor_type: str, actor_id: str, now_ms: u64) -> Result<durable.actors.ActorWorkflowHistory, HostError> needs { std.sys.Fs, std.sys.Clock, HostWorkflowHandler } {
+    let rt: durable.actors.ActorRuntime = host_rt(st.clone())
+    match durable.actors.ActorRuntime.resume_workflow_with(mut rt, actor_type, actor_id, now_ms, { mut ctx: durable.actors.WorkflowContext => HostWorkflowHandler.run(mut ctx) }) {
+        .Ok(h) => { st.actors = rt.sys.clone(); .Ok(h) },
+        .Err(e) => { st.actors = rt.sys.clone(); .Err(host_error_from_actor(e)) },
+    }
+}
+
+fn workflow_signal_impl(mut st: HostState, actor_type: str, actor_id: str, signal_id: str, payload: str, now_ms: u64) -> Result<durable.actors.ActorWorkflowHistory, HostError> needs { std.sys.Fs, std.sys.Clock, HostWorkflowHandler } {
+    let rt: durable.actors.ActorRuntime = host_rt(st.clone())
+    match durable.actors.ActorRuntime.signal_workflow_with(mut rt, actor_type, actor_id, signal_id, payload, now_ms, { mut ctx: durable.actors.WorkflowContext => HostWorkflowHandler.run(mut ctx) }) {
+        .Ok(h) => { st.actors = rt.sys.clone(); .Ok(h) },
+        .Err(e) => { st.actors = rt.sys.clone(); .Err(host_error_from_actor(e)) },
+    }
+}
+
+fn workflow_cancel_impl(mut st: HostState, actor_type: str, actor_id: str, now_ms: u64) -> Result<durable.actors.ActorWorkflowHistory, HostError> needs { std.sys.Fs } {
+    let rt: durable.actors.ActorRuntime = host_rt(st.clone())
+    match durable.actors.ActorRuntime.cancel_workflow(mut rt, actor_type, actor_id, now_ms) {
+        .Ok(h) => { st.actors = rt.sys.clone(); .Ok(h) },
+        .Err(e) => { st.actors = rt.sys.clone(); .Err(host_error_from_actor(e)) },
+    }
+}
+
+fn workflow_history_impl(mut st: HostState, actor_type: str, actor_id: str) -> Result<durable.actors.ActorWorkflowHistory, HostError> needs { std.sys.Fs } {
+    let rt: durable.actors.ActorRuntime = host_rt(st.clone())
+    match durable.actors.ActorRuntime.workflow_history(mut rt, actor_type, actor_id) {
+        .Ok(h) => { st.actors = rt.sys.clone(); .Ok(h) },
+        .Err(e) => { st.actors = rt.sys.clone(); .Err(host_error_from_actor(e)) },
+    }
+}
+
+fn workflow_inspect_impl(mut st: HostState, actor_type: str, actor_id: str) -> Result<durable.actors.WorkflowInspection, HostError> needs { std.sys.Fs } {
+    let rt: durable.actors.ActorRuntime = host_rt(st.clone())
+    match durable.actors.ActorRuntime.workflow_inspect(mut rt, actor_type, actor_id) {
+        .Ok(i) => { st.actors = rt.sys.clone(); .Ok(i) },
+        .Err(e) => { st.actors = rt.sys.clone(); .Err(host_error_from_actor(e)) },
+    }
+}
+
+fn queue_send_impl(mut st: HostState, actor_type: str, actor_id: str, queue: str, body: str, now_ms: u64) -> Result<durable.actors.WorkflowQueueMessage, HostError> needs { std.sys.Fs, std.sys.Clock, HostWorkflowHandler } {
+    let rt: durable.actors.ActorRuntime = host_rt(st.clone())
+    match durable.actors.ActorRuntime.queue_send_with(mut rt, actor_type, actor_id, queue, body, now_ms, { mut ctx: durable.actors.WorkflowContext => HostWorkflowHandler.run(mut ctx) }) {
+        .Ok(m) => { st.actors = rt.sys.clone(); .Ok(m) },
+        .Err(e) => { st.actors = rt.sys.clone(); .Err(host_error_from_actor(e)) },
     }
 }
 
@@ -429,7 +514,7 @@ fn host_state_new(root: str, base_url: str, move agents: Vec<AgentDef>, move aut
 /// memory; otherwise actors and sessions use the actor bundle under `<root>`
 /// and agent turns live under `<root>/agents`. `auth_token` set to `.Some(token)`
 /// requires a matching bearer token on actor, session, and agent routes.
-pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<AgentDef>, move auth_token: Option<str>): ActorHost needs { HostHandler, ToolExecutor, std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } {
+pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<AgentDef>, move auth_token: Option<str>): ActorHost needs { HostHandler, HostWorkflowHandler, ToolExecutor, std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks } {
     let state: std.sync.Mutex<HostState> = host_state_new(root, base_url, move agents, move auth_token)
     let aborts: std.sync.Mutex<SessionAbortRegistry> = std.sync.Mutex.new(session_aborts_new())
 
@@ -493,6 +578,34 @@ pub layer ActorHost.New(move root: str, move base_url: str, move agents: Vec<Age
 
     fn tick(now_ms: u64) -> Result<Vec<durable.actors.ActorCallResult>, HostError> {
         state.with { mut st: HostState => tick_impl(mut st, now_ms) }
+    }
+
+    fn workflow_start(actor_type: str, actor_id: str, input: str, now_ms: u64) -> Result<durable.actors.ActorWorkflowHistory, HostError> {
+        state.with { mut st: HostState => workflow_start_impl(mut st, actor_type, actor_id, input, now_ms) }
+    }
+
+    fn workflow_resume(actor_type: str, actor_id: str, now_ms: u64) -> Result<durable.actors.ActorWorkflowHistory, HostError> {
+        state.with { mut st: HostState => workflow_resume_impl(mut st, actor_type, actor_id, now_ms) }
+    }
+
+    fn workflow_signal(actor_type: str, actor_id: str, signal_id: str, payload: str, now_ms: u64) -> Result<durable.actors.ActorWorkflowHistory, HostError> {
+        state.with { mut st: HostState => workflow_signal_impl(mut st, actor_type, actor_id, signal_id, payload, now_ms) }
+    }
+
+    fn workflow_cancel(actor_type: str, actor_id: str, now_ms: u64) -> Result<durable.actors.ActorWorkflowHistory, HostError> {
+        state.with { mut st: HostState => workflow_cancel_impl(mut st, actor_type, actor_id, now_ms) }
+    }
+
+    fn workflow_history(actor_type: str, actor_id: str) -> Result<durable.actors.ActorWorkflowHistory, HostError> {
+        state.with { mut st: HostState => workflow_history_impl(mut st, actor_type, actor_id) }
+    }
+
+    fn workflow_inspect(actor_type: str, actor_id: str) -> Result<durable.actors.WorkflowInspection, HostError> {
+        state.with { mut st: HostState => workflow_inspect_impl(mut st, actor_type, actor_id) }
+    }
+
+    fn queue_send(actor_type: str, actor_id: str, queue: str, body: str, now_ms: u64) -> Result<durable.actors.WorkflowQueueMessage, HostError> {
+        state.with { mut st: HostState => queue_send_impl(mut st, actor_type, actor_id, queue, body, now_ms) }
     }
 
     fn fork(actor_type: str, actor_id: str, new_id: str, now_ms: u64) -> Result<durable.actors.ActorFork, HostError> {

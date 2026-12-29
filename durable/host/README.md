@@ -13,8 +13,10 @@ Guides: [host services guide](../../docs/guides/host-services.md),
 
 - **Actor HTTP API**: `HostExchange` serves `POST /actors/{type}/{id}/call/{method}`,
   `GET /actors/{type}/{id}`, `/history`, `/promises`, `POST /fork`,
-  `DELETE /actors/{type}/{id}`, and `POST /__host/tick`. Read routes load
-  persisted state; routes call `ActorHost.tick`.
+  `DELETE /actors/{type}/{id}`, and `POST /__host/tick`. Workflow routes start,
+  resume, inspect, signal, cancel, read history, and send queue messages.
+  Read routes load persisted state; routes call `ActorHost.tick`, which also
+  drives due workflows.
 - **Webhook listener**: `POST /webhooks/{name}/{promise_id}` completes the
   promise, resumes the waiting actor, and returns the resumed call results.
 - **Agent sessions**: `AgentSession` actors store messages, replay request ids,
@@ -42,11 +44,11 @@ Guides: [host services guide](../../docs/guides/host-services.md),
 | File | Role |
 | --- | --- |
 | `types.blood` | `HostError`, `AgentDef`, `AgentTurn`, `AgentTurnRecord`, `AgentRun`, `WebhookDelivery` |
-| `host.blood` | `HostHandler`, `ActorHost` services and layer, tick, fork/delete, projection cursor, event methods, model HTTP call |
+| `host.blood` | `HostHandler`, `HostWorkflowHandler`, `ActorHost` services and layer, workflow/queue host operations, tick, fork/delete, projection cursor, event methods, model HTTP call |
 | `http.blood` | `HostExchange` layer, host and session routes, actor stream auth/existence, event projection |
 | `sessions.blood` | `ToolExecutor`, session snapshots/turns, `AgentSession` handler, steering, child spawn, SQLite turn mirror |
 | `llm.blood` | `LlmMessage`, `LlmTool`, `LlmToolCall`, `LlmReply`, `LlmRetry`, `llm_backoff_ms`, `llm_chat`, `llm_structured`, `llm_tool_loop`, `llm_journaled_tool_loop` |
-| `host_tests.blood` | Loopback tests for actor API, webhooks, auth, tick/fork/delete, restart, stream projection, sessions, abort slots, and tools |
+| `host_tests.blood` | Loopback tests for actor API, workflow and queue routes, webhooks, auth, tick/fork/delete, restart, stream projection, sessions, abort slots, and tools |
 | `llm_tests.blood` | Six tests for backoff, structured output, retries, direct tool loop, and journaled replay |
 
 ## Quick start
@@ -62,6 +64,7 @@ layer AppHandler: durable.host.HostHandler {
 provide {
     AppHandler,
     durable.host.ToolExecutor.Empty,
+    durable.host.HostWorkflowHandler.Empty,
     durable.host.ActorHost.New("", "http://127.0.0.1:8081", [], .None),
     durable.host.HostExchange,
     durable.stream.DurableStreamsShared.New("", [7u8; 32], "http://127.0.0.1:8081"),
@@ -75,9 +78,12 @@ provide {
 }
 ```
 
-`ActorHost.New` needs `HostHandler, ToolExecutor, std.sys.Fs, std.sys.Clock,
-http.Client, std.tasks.Tasks`. Provide `ToolExecutor.Empty` for chat-only
-agents or your own layer with `tools()` and `execute(session_id, call)`.
+`ActorHost.New` needs `HostHandler, HostWorkflowHandler, ToolExecutor,
+std.sys.Fs, std.sys.Clock, http.Client, std.tasks.Tasks`. Provide
+`HostWorkflowHandler.Empty` when no workflow actors are registered, or a layer
+with `run(mut ctx)` that dispatches `ctx.workflow`. Provide
+`ToolExecutor.Empty` for chat-only agents or your own layer with `tools()` and
+`execute(session_id, call)`.
 `PoolTasks` (or another scheduler with `width() > 1`) lets `/abort` cancel an
 in-flight model HTTP call; single-width schedulers stop at the next check.
 
@@ -94,7 +100,14 @@ A full runnable server is in
 | `GET /actors/{type}/{id}/promises` | `200` `Vec<PromiseRecord>` |
 | `POST /actors/{type}/{id}/fork` | `200` fork result, or error |
 | `DELETE /actors/{type}/{id}` | `200` delete result |
-| `POST /__host/tick` | `200` tick counts |
+| `POST /__host/tick` | `200` tick counts; also resumes due workflows |
+| `POST /actors/{type}/{id}/workflow` | `200` `ActorWorkflowHistory`; request body is workflow input |
+| `POST /actors/{type}/{id}/workflow/resume` | `200` `ActorWorkflowHistory` |
+| `GET /actors/{type}/{id}/workflow` | `200` `ActorWorkflowHistory` |
+| `GET /actors/{type}/{id}/workflow/inspect` | `200` `WorkflowInspection` |
+| `POST /actors/{type}/{id}/workflow/signals/{signal_id}` | `200` `ActorWorkflowHistory`; request body is the signal payload |
+| `POST /actors/{type}/{id}/workflow/cancel` | `200` `ActorWorkflowHistory` |
+| `POST /actors/{type}/{id}/queues/{queue}` | `202` `WorkflowQueueMessage`; wakes a workflow waiting on that queue |
 | `POST /webhooks/{name}/{promise_id}` | `200` `WebhookDelivery`, `404` unknown promise |
 | `GET /webhooks/{name}/{promise_id}` | `200` `PromiseRecord`, `404` unknown promise |
 | `POST /agents/{agent_id}/sessions/{session_id}/prompt` | `200` `AgentSessionTurn`; `400` bad input; `401` auth; `409` `history_diverged` or `session_busy`; `502` session error |
@@ -124,7 +137,13 @@ and `<root>/actors/<type>/<id>.sqlite`). Session prompts also insert rows into
 ## Limits
 
 - One `HostHandler` layer handles all actor types and methods. One
-  `ToolExecutor` layer handles all session tools.
+  `HostWorkflowHandler` layer handles all workflow actor types. One
+  `ToolExecutor` layer handles all session tools. The host runs in one process;
+  there is no network actor mesh, hosted control plane, JWT issuer, permission
+  card system, or WASM sandbox, and actor density is not measured.
+- Workflow SQL saves a pending effect before execution. A crash between
+  execution and the result save repeats the statement, so workflow SQL is at
+  least once.
 - One optional bearer token guards actor, session, and agent routes. No JWT
   issuance, per-actor policy, tenant isolation, or custom CORS policy.
 - Actor call input is the raw request body string. JSON fields are not
@@ -158,7 +177,8 @@ and `<root>/actors/<type>/<id>.sqlite`). Session prompts also insert rows into
 blood test durable.host
 ```
 
-The tests cover actor calls, views, history, idempotency keys, errors, webhook
+The tests cover actor calls, views, history, idempotency keys, errors, workflow
+start/resume/signal/cancel/history/inspect routes, queue wake routes, webhook
 completion and actor resume, bearer auth, tick/fork/delete, restart reload,
 actor-scoped stream auth and projection, session replay/divergence/steer/abort/
 child spawn/SQLite mirror/tool loop, session caps, abort slot caps and flag

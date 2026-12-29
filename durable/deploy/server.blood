@@ -101,6 +101,7 @@ pub fn serve_app(config: AppConfig) -> Result<(), str> needs {
         http.PipeLane.None,
         DeployAppHandler,
         durable.host.ToolExecutor.Empty,
+        durable.host.HostWorkflowHandler.Empty,
         durable.host.ActorHost.New(storage.clone(), base.clone(), agents.clone(), config.auth_token.clone()),
     } {
         for i in 0..actor_defs.len() {

@@ -41,12 +41,21 @@ the [Rivet live example](../../examples/rivet_live/main.blood). Read the
   `actor_transaction` run direct helpers. Databases live at
   `<root>/actors/<type>/<id>.sqlite`.
 - **Workflows:** set `ActorDef.workflow = true` and `ActorBehavior.run`.
-  `WorkflowContext` has `step`, `try_step`, `sleep`, `sleep_until`, `wait_for`,
-  `checkpoint`, `rollback`, `version_at_least`, `set_state`, `set_vars`,
-  `db_*`, `broadcast`, and `schedule_after`. Runtime methods:
-  `start_workflow`, `resume_workflow`, `signal_workflow`, `cancel_workflow`,
-  `tick_workflows`, `workflow_history`. Waits and replay loops do not use
-  retry attempts; failed step results replay from the record.
+  `WorkflowContext` has `step`, `step_with`, `try_step`, `try_step_with`,
+  `step_rollback`, `sleep`, `sleep_until`, `wait_for`, `queue_next`,
+  `queue_next_timeout`, `queue_next_batch`, `queue_next_any`,
+  `queue_next_batch_any`, `join`, `race`, `scoped_loop`, `checkpoint`,
+  `rollback_checkpoint`, `rollback`, `version_at_least`, `set_state`,
+  `set_vars`, `db_*`, `broadcast`, and `schedule_after`. Runtime methods:
+  `start_workflow`, `start_workflow_with`, `resume_workflow`,
+  `resume_workflow_with`, `signal_workflow`, `signal_workflow_with`,
+  `queue_send`, `queue_send_with`, `cancel_workflow`, `tick_workflows`,
+  `tick_workflows_with`, `workflow_history`, `workflow_inspect`. Steps and
+  waits key effects by scope, name, and occurrence so loops and branches can
+  reuse names. `WorkflowStepOptions` adds step retries, backoff, and timeout
+  deadlines. `step_rollback` callbacks compensate rollback steps on explicit
+  rollback or terminal failure. Waits and replay loops do not use retry
+  attempts; failed step results replay from the record.
 - **Retries:** `ActorCtx.retry_with` and `ActorCtx.retry_about` record the
   attempt result and absolute wake time in the actor replay log, so retries
   survive restart.
@@ -60,7 +69,7 @@ the [Rivet live example](../../examples/rivet_live/main.blood). Read the
 | --- | --- |
 | `types.blood` | Errors, defs, behavior hooks, records, contexts, bounds, workflow and cron types |
 | `runtime.blood` | `ActorSystem`, `ActorRuntime`, lifecycle, actions, SQL resume, events, cron, schedules |
-| `workflow.blood` | `WorkflowContext`, workflow runner, signals, retries, history, SQL effects |
+| `workflow.blood` | `WorkflowContext`, workflow runner, signals, queues, join/race/loop, step retries/timeouts, rollback callbacks, history/inspect, progress events, SQL effects |
 | `ctx.blood` | Handler context, replay steps, promises, waits, emits, schedules, cron helpers |
 | `sql.blood` | Per-actor SQLite helpers, lazy fork copy, transactions, deferred SQL effects |
 | `cron.blood` | Five-field UTC cron parser, timezone shift, and next-fire math |
@@ -128,17 +137,26 @@ they return a view.
   schedules, cron jobs, and due workflows.
 - State changes before a wait persist. On resume the runtime keeps changes
   from other actions that ran during the wait.
-- SQL effects and workflow SQL effects run once and replay from the record.
+- Actor SQL effects run once and replay from the record. Workflow SQL
+  effects save a pending effect before execution, then save the result. A
+  crash between execution and the result save repeats the SQL statement, so
+  workflow SQL is at least once; write idempotent SQL.
 - Workflow side-effect broadcasts and schedules record once per call index.
-- A workflow retry counts real attempts, not replay loops. Signals clear a
-  pending wait deadline at once.
+  Steps, sleeps, signals, queue waits, and scoped branch/loop effects use
+  occurrence keys.
+- A workflow retry counts real attempts, not replay loops. Signals and queue
+  messages clear or satisfy pending waits at once.
 - Fork copies the record, vars, and SQLite database on first use. Calls with
   `CallOptions.phantom_id` route to the fork record.
 - Bounds: `MAX_ACTOR_EVENTS` 4096, `MAX_CONNECTION_EVENTS` 4096,
   `MAX_COMPLETED_CALLS` 2048, `MAX_CACHE_ENTRIES` 256,
   `MAX_OPLOG_STORED_ENTRIES` 2048, `MAX_CRON_HISTORY` 100,
-  `MAX_WORKFLOW_SIGNALS` 256, `MAX_CONNECTIONS` 1024, and
-  `MAX_TERMINAL_SCHEDULES` 256. Retained oplog entries keep monotonic `seq`.
+  `MAX_WORKFLOW_SIGNALS` 256, `MAX_WORKFLOW_EFFECTS` 4096,
+  `MAX_WORKFLOW_REPLAY_STEPS` 8192, `MAX_WORKFLOW_QUEUE_MESSAGES` 4096,
+  `MAX_WORKFLOW_QUEUE_MESSAGE_SIZE` 1048576, `MAX_WORKFLOW_CHECKPOINTS` 256,
+  `MAX_WORKFLOW_BRANCHES` 64, `MAX_WORKFLOW_LOOP_ITERATIONS` 1000000,
+  `MAX_CONNECTIONS` 1024, and `MAX_TERMINAL_SCHEDULES` 256. Retained oplog
+  entries keep monotonic `seq`.
   `CRON_DEFAULT_LEASE_MS` is 60000. Disconnect and destroy drop the
   connection event queue; destroy also drops the actor event bucket.
 - `ActorOptions` enforces `max_schedules`, `max_queue_size`,

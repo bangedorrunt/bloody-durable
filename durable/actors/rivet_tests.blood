@@ -820,3 +820,311 @@ test "record bundles, legacy snapshot load, and lazy sqlite fork" {
         assert dispatched.ok && dispatched.output.clone() == "3"
     }
 }
+
+fn wf_tag_step(s: str) -> Result<str, ActorError> {
+    .Ok("v:${s}".clone())
+}
+
+fn wf_double_step(s: str) -> Result<str, ActorError> {
+    let n: u64 = rt_u64(s.clone(), 0u64)
+    .Ok("${n * 2u64}".clone())
+}
+
+fn wf_fail_step(s: str) -> Result<str, ActorError> {
+    .Err(ActorError.new("boom", "failed:${s}".clone()))
+}
+
+fn wf_timeout_step(s: str) -> Result<str, ActorError> {
+    .Err(ActorError.new("timeout", "slow:${s}".clone()))
+}
+
+fn wf_refund_cb(out: str) -> Result<str, ActorError> {
+    .Ok("refund:${out}".clone())
+}
+
+fn wf_queue_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    match ctx.queue_next("next", "jobs")? {
+        .Some(m) => .Ok("got:${m.body}".clone()),
+        .None => .Ok("none"),
+    }
+}
+
+fn wf_queue_any_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    match ctx.queue_next_any("any", ["a", "b"], .None)? {
+        .Some(m) => .Ok("any:${m.body}".clone()),
+        .None => .Ok("any:none"),
+    }
+}
+
+fn wf_action_queue_handler(mut ctx: ActorCtx) -> Result<str, ActorError> {
+    if ctx.method == "send" {
+        let msg: WorkflowQueueMessage = ctx.queue_send("jobs", ctx.input.clone())?
+        return .Ok(msg.id.clone())
+    }
+    .Ok(ctx.state.clone())
+}
+
+fn wf_queue_timeout_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    match ctx.queue_next_timeout("wait", "none", 100u64)? {
+        .Some(m) => .Ok("got:${m.body}".clone()),
+        .None => .Ok("timeout"),
+    }
+}
+
+fn wf_batch_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    ctx.sleep("prep", 100u64)?
+    let msgs: Vec<WorkflowQueueMessage> = ctx.queue_next_batch("batch", "jobs", 2u64, .None)?
+    .Ok("batch:${msgs.len()}".clone())
+}
+
+fn wf_loop_body(mut ctx: WorkflowContext, i: u64) -> Result<WorkflowLoopAction, ActorError> {
+    let _v: str = ctx.step("double", "${i}".clone(), wf_double_step)?
+    if i >= 2u64 {
+        .Ok(.Break)
+    } else {
+        .Ok(.Continue)
+    }
+}
+
+fn wf_loop_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    ctx.scoped_loop("items", 10u64, wf_loop_body)?
+    .Ok("loop-done")
+}
+
+fn wf_branch_work(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    let v: str = ctx.step("work", ctx.input.clone(), wf_tag_step)?
+    .Ok("${ctx.input}:${v}".clone())
+}
+
+fn wf_join_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    let branches: Vec<WorkflowBranch> = [
+        WorkflowBranch.new("a", "a-in", wf_branch_work),
+        WorkflowBranch.new("b", "b-in", wf_branch_work),
+    ]
+    let results: Vec<WorkflowBranchResult> = ctx.join("j", branches)?
+    .Ok("${results[0].output}|${results[1].output}".clone())
+}
+
+fn wf_slow_branch(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    ctx.sleep("nap", 1000u64)?
+    .Ok("slow")
+}
+
+fn wf_fast_branch(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    ctx.sleep("nap", 10u64)?
+    .Ok("fast")
+}
+
+fn wf_race_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    let branches: Vec<WorkflowBranch> = [
+        WorkflowBranch.new("slow", "", wf_slow_branch),
+        WorkflowBranch.new("fast", "", wf_fast_branch),
+    ]
+    let winner: WorkflowBranchResult = ctx.race("r", branches)?
+    .Ok("winner:${winner.name}:${winner.output}".clone())
+}
+
+test "workflow queues wait, wake, time out and batch" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "QueueFlow", initial_state: "s", workflow: true, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior { run: wf_queue_run, ..ActorBehavior.actions(wf_handler) })?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "QueueFlow", ["q1"], "", 10u64)?
+        let h1: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "QueueFlow", a.actor_id.clone(), "", 10u64)?
+        assert h1.status == "sleeping" && h1.queue_wait.len() == 1u64 && h1.queue_wait[0] == "jobs"
+        let insp1: WorkflowInspection = ActorRuntime.workflow_inspect(mut rt, "QueueFlow", a.actor_id.clone())?
+        assert insp1.history.status == "sleeping" && insp1.queue.len() == 0u64
+        let msg: WorkflowQueueMessage = ActorRuntime.queue_send(mut rt, "QueueFlow", a.actor_id.clone(), "jobs", "hello", 20u64)?
+        assert msg.queue == "jobs" && msg.body == "hello" && msg.seq == 0u64
+        let h2: ActorWorkflowHistory = ActorRuntime.workflow_history(mut rt, "QueueFlow", a.actor_id.clone())?
+        assert h2.status == "completed" && h2.output == "got:hello" && h2.queue_len == 0u64
+        let insp2: WorkflowInspection = ActorRuntime.workflow_inspect(mut rt, "QueueFlow", a.actor_id.clone())?
+        assert insp2.queue.len() == 0u64
+        let qdef: ActorDef = ActorDef { actor_type: "QueueTimeout", initial_state: "s", workflow: true, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, qdef, ActorBehavior { run: wf_queue_timeout_run, ..ActorBehavior.actions(wf_handler) })?
+        let qt: ActorRef = ActorRuntime.get_or_create(mut rt, "QueueTimeout", ["qt1"], "", 10u64)?
+        let t1: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "QueueTimeout", qt.actor_id.clone(), "", 10u64)?
+        assert t1.status == "sleeping" && t1.until_ms is .Some(110u64)
+        let t2: ActorWorkflowHistory = ActorRuntime.resume_workflow(mut rt, "QueueTimeout", qt.actor_id.clone(), 50u64)?
+        assert t2.status == "sleeping"
+        let t3: ActorWorkflowHistory = ActorRuntime.resume_workflow(mut rt, "QueueTimeout", qt.actor_id.clone(), 110u64)?
+        assert t3.status == "completed" && t3.output == "timeout"
+        let bdef: ActorDef = ActorDef { actor_type: "BatchFlow", initial_state: "s", workflow: true, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, bdef, ActorBehavior { run: wf_batch_run, ..ActorBehavior.actions(wf_handler) })?
+        let b: ActorRef = ActorRuntime.get_or_create(mut rt, "BatchFlow", ["b1"], "", 100u64)?
+        let b1: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "BatchFlow", b.actor_id.clone(), "", 100u64)?
+        assert b1.status == "sleeping" && b1.until_ms is .Some(200u64)
+        let _m1: WorkflowQueueMessage = ActorRuntime.queue_send(mut rt, "BatchFlow", b.actor_id.clone(), "jobs", "one", 120u64)?
+        let _m2: WorkflowQueueMessage = ActorRuntime.queue_send(mut rt, "BatchFlow", b.actor_id.clone(), "jobs", "two", 121u64)?
+        let insp_b: WorkflowInspection = ActorRuntime.workflow_inspect(mut rt, "BatchFlow", b.actor_id.clone())?
+        assert insp_b.queue.len() == 2u64 && insp_b.history.status == "sleeping"
+        let b2: ActorWorkflowHistory = ActorRuntime.resume_workflow(mut rt, "BatchFlow", b.actor_id.clone(), 200u64)?
+        assert b2.status == "completed" && b2.output == "batch:2" && b2.queue_len == 0u64
+        let adef: ActorDef = ActorDef { actor_type: "QueueAny", initial_state: "s", workflow: true, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, adef, ActorBehavior { run: wf_queue_any_run, ..ActorBehavior.actions(wf_handler) })?
+        let qa: ActorRef = ActorRuntime.get_or_create(mut rt, "QueueAny", ["qa1"], "", 10u64)?
+        let ha1: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "QueueAny", qa.actor_id.clone(), "", 10u64)?
+        assert ha1.status == "sleeping" && ha1.queue_wait.len() == 2u64
+        let _ma: WorkflowQueueMessage = ActorRuntime.queue_send(mut rt, "QueueAny", qa.actor_id.clone(), "b", "from-b", 20u64)?
+        let ha2: ActorWorkflowHistory = ActorRuntime.workflow_history(mut rt, "QueueAny", qa.actor_id.clone())?
+        assert ha2.status == "completed" && ha2.output == "any:from-b"
+        let cdef: ActorDef = ActorDef { actor_type: "QueueAction", initial_state: "s", workflow: true, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, cdef, ActorBehavior { run: wf_queue_run, ..ActorBehavior.actions(wf_action_queue_handler) })?
+        let ca: ActorRef = ActorRuntime.get_or_create(mut rt, "QueueAction", ["ca1"], "", 10u64)?
+        let sent: ActorCallResult = ca.action(mut rt, "send", "queued", 20u64, CallOptions.default(), wf_action_queue_handler)?
+        assert sent.ok
+        let hc: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "QueueAction", ca.actor_id.clone(), "", 30u64)?
+        assert hc.status == "completed" && hc.output == "got:queued" && hc.queue_len == 0u64
+    }
+}
+
+test "workflow loop scopes, join branches, race branches and progress events" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let ldef: ActorDef = ActorDef { actor_type: "LoopFlow", initial_state: "s", workflow: true, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, ldef, ActorBehavior { run: wf_loop_run, ..ActorBehavior.actions(wf_handler) })?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "LoopFlow", ["l1"], "", 10u64)?
+        let h: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "LoopFlow", a.actor_id.clone(), "", 10u64)?
+        assert h.status == "completed" && h.output == "loop-done"
+        assert h.steps.len() == 3u64
+        assert h.steps[0].name == "double" && h.steps[0].output == "0" && h.steps[0].scope != h.steps[1].scope
+        assert h.steps[1].output == "2" && h.steps[2].output == "4"
+        let step_events: u64 = 0u64
+        let started_events: u64 = 0u64
+        let completed_events: u64 = 0u64
+        for i in 0..rt.sys.events.len() {
+            let ev: EventRecord = rt.sys.events[i].clone()
+            if ev.actor_id == a.actor_id.clone() {
+                if ev.event == "workflow.step" { step_events = step_events + 1u64 }
+                if ev.event == "workflow.started" { started_events = started_events + 1u64 }
+                if ev.event == "workflow.completed" { completed_events = completed_events + 1u64 }
+            }
+        }
+        assert step_events == 3u64 && started_events == 1u64 && completed_events == 1u64
+        let jdef: ActorDef = ActorDef { actor_type: "JoinFlow", initial_state: "s", workflow: true, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, jdef, ActorBehavior { run: wf_join_run, ..ActorBehavior.actions(wf_handler) })?
+        let j: ActorRef = ActorRuntime.get_or_create(mut rt, "JoinFlow", ["j1"], "", 10u64)?
+        let hj: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "JoinFlow", j.actor_id.clone(), "", 10u64)?
+        assert hj.status == "completed" && hj.output == "a-in:v:a-in|b-in:v:b-in"
+        let rdef: ActorDef = ActorDef { actor_type: "RaceFlow", initial_state: "s", workflow: true, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, rdef, ActorBehavior { run: wf_race_run, ..ActorBehavior.actions(wf_handler) })?
+        let r: ActorRef = ActorRuntime.get_or_create(mut rt, "RaceFlow", ["r1"], "", 100u64)?
+        let hr1: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "RaceFlow", r.actor_id.clone(), "", 100u64)?
+        assert hr1.status == "sleeping" && hr1.until_ms is .Some(110u64)
+        let ticked: Vec<ActorWorkflowHistory> = ActorRuntime.tick_workflows(mut rt, 120u64)?
+        assert ticked.len() == 1u64 && ticked[0].status == "completed" && ticked[0].output == "winner:fast:fast"
+    }
+}
+
+fn wf_step_retry_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    let _v: str = ctx.step_with("flaky", "x", WorkflowStepOptions.with_retries(2u64, 10u64, 50u64), wf_fail_step)?
+    .Ok("unreachable")
+}
+
+fn wf_timeout_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    let r: WorkflowTryResult = ctx.try_step_with("slow", "y", WorkflowStepOptions.with_timeout(100u64, false), wf_timeout_step)?
+    .Ok("ok:${r.ok}:${r.code}".clone())
+}
+
+test "workflow step retries back off and timeouts return deterministic results" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let def: ActorDef = ActorDef { actor_type: "RetryStepFlow", initial_state: "s", workflow: true, workflow_max_attempts: 1u64, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, def, ActorBehavior { run: wf_step_retry_run, ..ActorBehavior.actions(wf_handler) })?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "RetryStepFlow", ["r1"], "", 100u64)?
+        let h1: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "RetryStepFlow", a.actor_id.clone(), "", 100u64)?
+        assert h1.status == "sleeping" && h1.until_ms is .Some(110u64)
+        let h2: ActorWorkflowHistory = ActorRuntime.resume_workflow(mut rt, "RetryStepFlow", a.actor_id.clone(), 110u64)?
+        assert h2.status == "sleeping" && h2.until_ms is .Some(130u64)
+        let h3: ActorWorkflowHistory = ActorRuntime.resume_workflow(mut rt, "RetryStepFlow", a.actor_id.clone(), 130u64)?
+        assert h3.status == "failed" && h3.error == "failed:x"
+        assert h3.steps.len() == 1u64 && h3.steps[0].status == "failed" && h3.steps[0].attempts == 3u64
+        let tdef: ActorDef = ActorDef { actor_type: "TimeoutStepFlow", initial_state: "s", workflow: true, workflow_max_attempts: 1u64, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, tdef, ActorBehavior { run: wf_timeout_run, ..ActorBehavior.actions(wf_handler) })?
+        let t: ActorRef = ActorRuntime.get_or_create(mut rt, "TimeoutStepFlow", ["t1"], "", 100u64)?
+        let ht: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "TimeoutStepFlow", t.actor_id.clone(), "", 100u64)?
+        assert ht.status == "completed" && ht.output == "ok:false:step_timeout"
+    }
+}
+
+fn wf_auto_rollback_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    let _ = ctx.checkpoint("cp", "start")
+    let _ = ctx.step_rollback("charge", "payment-a", wf_refund_cb, wf_tag_step)?
+    let _ = ctx.step("fail", "x", wf_fail_step)?
+    .Ok("unreachable")
+}
+
+fn wf_explicit_rollback_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    let _ = ctx.checkpoint("cp", "start")
+    let _ = ctx.step_rollback("charge", "payment-b", wf_refund_cb, wf_tag_step)?
+    let rolled: bool = ctx.rollback("cp")?
+    .Ok("rolled:${rolled}".clone())
+}
+
+test "workflow rollback invokes step compensations and records them" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let adef: ActorDef = ActorDef { actor_type: "AutoRollback", initial_state: "s", workflow: true, workflow_max_attempts: 1u64, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, adef, ActorBehavior { run: wf_auto_rollback_run, ..ActorBehavior.actions(wf_handler) })?
+        let a: ActorRef = ActorRuntime.get_or_create(mut rt, "AutoRollback", ["a1"], "", 10u64)?
+        let ha: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "AutoRollback", a.actor_id.clone(), "", 10u64)?
+        assert ha.status == "failed" && ha.error == "failed:x"
+        let comp_found: bool = false
+        let comp_index: u64 = 0u64
+        for i in 0..ha.steps.len() {
+            if ha.steps[i].kind == "compensate" {
+                comp_found = true
+                comp_index = i
+            }
+        }
+        assert comp_found && ha.steps[comp_index].output == "refund:v:payment-a"
+        assert ha.steps[comp_index].status == "completed"
+        let edef: ActorDef = ActorDef { actor_type: "ExplicitRollback", initial_state: "s", workflow: true, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, edef, ActorBehavior { run: wf_explicit_rollback_run, ..ActorBehavior.actions(wf_handler) })?
+        let e: ActorRef = ActorRuntime.get_or_create(mut rt, "ExplicitRollback", ["e1"], "", 10u64)?
+        let he: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "ExplicitRollback", e.actor_id.clone(), "", 10u64)?
+        assert he.status == "completed" && he.output == "rolled:true"
+        assert he.steps.len() == 1u64 && he.steps[0].kind == "compensate" && he.steps[0].output == "refund:v:payment-b"
+    }
+}
+
+fn wf_sleep_short_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    ctx.sleep("nap", 1000u64)?
+    .Ok("short")
+}
+
+fn wf_sleep_long_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    ctx.sleep("nap", 2000u64)?
+    .Ok("long")
+}
+
+fn wf_wait_a_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    let v: str = ctx.wait_for("go", "a", .None)?
+    .Ok(v)
+}
+
+fn wf_wait_b_run(mut ctx: WorkflowContext) -> Result<str, ActorError> {
+    let v: str = ctx.wait_for("go", "b", .None)?
+    .Ok(v)
+}
+
+test "workflow waits reject changed input on replay" {
+    provide { std.sys.Clock.Live, std.sys.MemFs } {
+        let rt: ActorRuntime = ActorRuntime.new_memory()
+        let sdef: ActorDef = ActorDef { actor_type: "SleepDiv", initial_state: "s", workflow: true, workflow_max_attempts: 1u64, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, sdef, ActorBehavior { run: wf_sleep_short_run, ..ActorBehavior.actions(wf_handler) })?
+        let s: ActorRef = ActorRuntime.get_or_create(mut rt, "SleepDiv", ["s1"], "", 0u64)?
+        let hs1: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "SleepDiv", s.actor_id.clone(), "", 0u64)?
+        assert hs1.status == "sleeping" && hs1.until_ms is .Some(1000u64)
+        let hs2: ActorWorkflowHistory = ActorRuntime.resume_workflow_with(mut rt, "SleepDiv", s.actor_id.clone(), 1000u64, |mut c| wf_sleep_long_run(mut c))?
+        assert hs2.status == "failed" && std.text.contains(hs2.error.clone(), "diverged")
+        let wdef: ActorDef = ActorDef { actor_type: "WaitDiv", initial_state: "s", workflow: true, workflow_max_attempts: 1u64, ..ActorDef.default() }
+        let _ = ActorRuntime.define(mut rt, wdef, ActorBehavior { run: wf_wait_a_run, ..ActorBehavior.actions(wf_handler) })?
+        let w: ActorRef = ActorRuntime.get_or_create(mut rt, "WaitDiv", ["w1"], "", 0u64)?
+        let hw1: ActorWorkflowHistory = ActorRuntime.start_workflow(mut rt, "WaitDiv", w.actor_id.clone(), "", 0u64)?
+        assert hw1.status == "sleeping" && hw1.signal_wait == "a"
+        let hw2: ActorWorkflowHistory = ActorRuntime.signal_workflow_with(mut rt, "WaitDiv", w.actor_id.clone(), "a", "yes", 10u64, |mut c| wf_wait_b_run(mut c))?
+        assert hw2.status == "failed" && std.text.contains(hw2.error.clone(), "diverged")
+    }
+}
+

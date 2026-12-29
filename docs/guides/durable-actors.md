@@ -229,12 +229,14 @@ actions, events, schedules, state, and vars. Read the
 ## HTTP request handlers
 
 `durable.host` provides an in-process HTTP host on `http.Exchange` with routes
-for actor calls, views, history, promises, webhooks, fork, delete, tick,
-agent sessions, legacy agent runs, and streams. The host is a seam around the
-library runtime; it does not run a control plane. `HostExchange` calls
-`ActorHost.tick` on actor and session routes and projects actor events into
-actor-scoped streams. `ActorHost.New` needs a `ToolExecutor` layer;
-`ToolExecutor.Empty` covers chat-only agents. See the
+for actor calls, views, history, promises, webhooks, workflow start/resume/
+history/inspect/signal/cancel, queue send, fork, delete, tick, agent sessions,
+legacy agent runs, and streams. The host is a seam around the library runtime;
+it does not run a control plane. `HostExchange` calls `ActorHost.tick` on
+actor and session routes, drives due workflows, and projects actor events into
+actor-scoped streams. `ActorHost.New` needs a `HostWorkflowHandler` layer
+(`HostWorkflowHandler.Empty` when no workflow actors are registered) and a
+`ToolExecutor` layer; `ToolExecutor.Empty` covers chat-only agents. See the
 [host services guide](host-services.md) for session routes, steering, child
 sessions, and stream projection. Bind your own server for custom routes, TLS,
 CORS, or tenant policy.
@@ -260,9 +262,10 @@ blood run examples_rivet_live.main
 
 `rivet_tests.blood` covers keys, lifecycle order, parallel actions, state at
 waits, read-only guards, cache invalidation, durable retry, SQLite effects,
-lazy fork copies, transactions, dispatch, workflow signals and waits, events,
-schedules, cron leases and timezones, bundle saves, legacy snapshot load, and
-restarts. `actors_tests.blood` and `verify_tests.blood` cover the legacy core
+lazy fork copies, transactions, dispatch, workflow signals and waits, queues,
+join/race/scoped loops, step retries/backoff/timeouts, rollback compensation,
+progress events, inspection, events, schedules, cron leases and timezones,
+bundle saves, legacy snapshot load, and restarts. `actors_tests.blood` and `verify_tests.blood` cover the legacy core
 and its state machine model. The live example runs a file-backed runtime
 through keys, cron, connections, workflow SQL, sleep, signal, two restarts,
 bundle files, lazy fork, transaction, and read-only cache.
@@ -272,13 +275,18 @@ bundle files, lazy fork, transaction, and read-only cache.
 - State is a string. Use JSON or per-actor SQLite for typed data.
 - Time is passed as `now_ms`. A host or scheduler must call `tick`.
 - Handlers replay from the start at waits and durable effects. Use steps or
-  SQL effects for external work that must run once.
+  idempotent SQL effects for external work. Actor SQL effects record once;
+  workflow SQL saves a pending effect before running and is at least once
+  across crashes.
 - Idempotency stamps and completed calls are bounded (2048 completed calls,
   64 session request stamps). Actor events cap at 4096, connection events at
   4096, cache entries at 256, stored oplog entries at 2048, and cron history
-  at 100. Pending workflow signals cap at 256, connections at 1024, and
-  terminal schedule records at 256. Older entries drop first. Disconnect drops
-  the connection event queue; destroy also drops the actor event bucket.
+  at 100. Pending workflow signals cap at 256, workflow effects at 4096,
+  replay steps at 8192, queue messages at 4096 with 1 MiB per message,
+  checkpoints at 256, branches at 64, and loop iterations at 1000000.
+  Connections cap at 1024 and terminal schedule records at 256. Older entries
+  drop first. Disconnect drops the connection event queue; destroy also drops
+  the actor event bucket.
 - `ActorOptions` enforces four limits: `max_schedules`, `max_queue_size`,
   `max_queue_message_size`, and `parallel_actions`. Schedule helpers and the
   runtime enforce `max_schedules` for active schedules.
